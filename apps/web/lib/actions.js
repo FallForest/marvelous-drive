@@ -24,7 +24,8 @@ import { runtime } from './runtime.js';
 import { visibleNodes } from './views.js';
 import { moveRoots, planMoves } from './drag-move.js';
 import { openShortcutSettings } from './shortcuts.js';
-import { downloadCenter } from './downloads.js';
+import { downloadCenter, PRIVATE_BLOB_LIMIT } from './downloads.js';
+import { openTransferSettings, transferSettingsFor } from './transfer-settings.js';
 
 /** Resolve a node id against the live tree and the current search page. */
 export function lookupNode(id) {
@@ -90,20 +91,114 @@ export function openPreviewFor(node) {
 }
 
 /**
+ * Whether this browser can stream a response into a file the user chooses.
+ *
+ * Both halves matter: the File System Access API is Chromium-only, and the
+ * picker is refused outside a secure context — where the method can exist and
+ * every call still throw.
+ */
+function canPickSaveFile() {
+  return typeof window !== 'undefined'
+    && typeof window.showSaveFilePicker === 'function'
+    && window.isSecureContext === true
+    // Streaming is the point of this route; a platform without TransformStream
+    // has to fall back to the center's own native/Blob routing.
+    && typeof TransformStream === 'function';
+}
+
+/**
+ * A save-file picker bound to one large private download.
+ *
+ * The picker only opens while the page still holds the click's user activation,
+ * and the first `await` spends it. The private center queues tasks, so the task
+ * may not reach its first step until long after the click: the promise is
+ * therefore opened by the click itself (`begin()`), and the task consumes
+ * *that* dialog through `pick()` instead of opening a second one behind it.
+ *
+ * Once a picker promise exists its rejection is handled immediately: a dialog
+ * closed while the task is still queued must not surface as an
+ * unhandledRejection. A retry after a cancel opens one again inside the retry
+ * click's own gesture; a retry after a transfer failure reuses the chosen handle
+ * and overwrites the same file instead of prompting again.
+ */
+function privateSavePicker(suggestedName) {
+  let handle = null;
+  /** The dialog the click opened, until a transfer consumes it. */
+  let fromClick = null;
+  /** An in-flight picker promise (either the click's or a retry's). */
+  let pending = null;
+  const name = String(suggestedName || 'download');
+
+  const open = () => {
+    if (handle) return Promise.resolve(handle);
+    if (!pending) {
+      let promise;
+      try {
+        promise = window.showSaveFilePicker({ suggestedName: name });
+      } catch (error) {
+        // Outside a user gesture the API may throw instead of rejecting; the
+        // task still has to see an AbortError-shaped cancel, not a crash.
+        promise = Promise.reject(error);
+      }
+      pending = promise;
+      const settle = () => { if (pending === promise) pending = null; };
+      // Handled from the moment it exists: the queued task may not await it for
+      // a while, and a picker closed in the meantime is an answer, not a fault.
+      promise.then((picked) => { handle = picked; settle(); }, settle);
+    }
+    return pending;
+  };
+
+  return {
+    /** Called from the click, synchronously: this is what keeps the gesture. */
+    begin() {
+      fromClick = open();
+      return fromClick;
+    },
+    /** Called by the transfer: consumes the click's dialog exactly once. */
+    pick() {
+      if (fromClick) {
+        const promise = fromClick;
+        fromClick = null;
+        return promise;
+      }
+      return open();
+    },
+  };
+}
+
+/**
  * Downloads one node through the page's download center.
  *
  * The promise still means "the bytes reached the browser and the save was
  * handed over", because the archive flows delete their carrier only after that.
  * Every task, including a failed one, stays in the download panel, so a failure
  * is never just a toast that scrolls away: it carries a retry there.
+ *
+ * A single known large file asks the page to stream its bytes straight to a
+ * file the user picks: holding 64 MiB+ in RAM (and, on mobile, failing) is worse
+ * than one save dialog, and the dialog has to be opened HERE — inside the click
+ * that started this task — because the center may queue the transfer and spend
+ * the activation on a later task. Small or unknown sizes, ZIPs and multi-file
+ * selections keep the center's own native/Blob routing.
  */
 export function downloadOne(node, options) {
   const opts = options || {};
   if (!node || node.kind !== 'file') return Promise.resolve(null);
+  const size = Number(node.size);
+  const pickerRoute = canPickSaveFile()
+    && Number.isFinite(size) && size > PRIVATE_BLOB_LIMIT
+    // A ZIP is built on the server and streamed by the center; never pick here.
+    && node.temporary !== true;
+  const picker = pickerRoute ? privateSavePicker(node.name) : null;
+  if (picker) picker.begin();
   const handle = downloadCenter().start({
     node,
     name: node.name,
     kind: 'file',
+    // Opened already, synchronously, above: the center consumes this dialog on
+    // the task's first step instead of opening one after an await.
+    ...(picker ? { pickFile: () => picker.pick(), prepareRetry: () => picker.begin() } : {}),
     // A ZIP carrier already exists before downloadOne() sees it, so no prepare.
   });
   const run = handle.done.then((result) => {
@@ -741,31 +836,36 @@ export async function deleteSelection(nodes) {
 }
 
 /**
- * Downloads several files one at a time.
+ * Downloads several files at once, through the page's download center.
  *
- * Browsers throttle a burst of `<a download>` clicks, so the 260 ms gap stays.
- * Each file is its own task in the same download panel, so the batch is visible
- * while it runs and every failure has a retry that does not repeat the files
- * that already went through. The summary at the end counts what actually
- * started: "已开始下载 N 个文件" even when half of them failed was the
- * misleading part, and a per-file toast alone scrolls away before the batch is
- * over.
+ * Every file becomes a handle up front and the batch waits on all of them at
+ * the same time: the center owns the real queue (its own limit decides how many
+ * transfers actually run), so awaiting one file before creating the next made
+ * this function the concurrency limit — a batch of ten was ten serial downloads
+ * whatever the user's 同时下载 setting said. Only the first file asks to be
+ * revealed; the rest stay in the panel without stealing focus.
+ *
+ * The gap between browser save dialogs is the delivery layer's job now, not
+ * this loop's: delaying here would stack a second throttle on top of the one
+ * the center already applies. The counters and the summary below are unchanged.
  */
 export async function downloadSelection(nodes) {
   const files = (nodes || []).filter((node) => node.kind === 'file');
   if (!files.length) { toast('选择的项目中没有可下载的文件。', { type: 'warning' }); return; }
+  // Created synchronously, in selection order, so the panel lists the batch in
+  // the order the user picked it regardless of which transfer finishes first.
+  const handles = files.map((node, index) => downloadCenter().start({
+    node, name: node.name, kind: 'file', reveal: index === 0,
+  }));
+  const results = await Promise.all(handles.map((handle) => handle.done));
   const failures = [];
   let started = 0;
-  let first = true;
-  for (const node of files) {
-    const handle = downloadCenter().start({ node, name: node.name, kind: 'file', reveal: first });
-    first = false;
-    const result = await handle.done;
+  for (let index = 0; index < results.length; index += 1) {
+    const result = results[index];
     // A canceled file is not a failure of the batch: the panel still offers it.
-    if (result.state === 'done') started += 1;
-    else if (result.state === 'failed') failures.push({ name: node.name, reason: result.message || '下载失败' });
-    if (result.state === 'done' || result.state === 'canceled') {
-      await new Promise((resolve) => setTimeout(resolve, 260));
+    if (result && result.state === 'done') started += 1;
+    else if (result && result.state === 'failed') {
+      failures.push({ name: files[index].name, reason: result.message || '下载失败' });
     }
   }
   const total = files.length;
@@ -1179,6 +1279,27 @@ function openUpdates() {
   return openUpdatePanel();
 }
 
+/**
+ * The account menu's 传输设置.
+ *
+ * The dialog edits a draft of the two limits; 保存 is the only path that applies
+ * and persists them, and it does so through the shell (runtime.saveTransferSettings)
+ * because only app.js holds the live uploader. The account is read here, at open
+ * time, so the value shown belongs to the signed-in user — never to whoever was
+ * signed in when this module was loaded.
+ */
+export function openTransferSettingsDialog() {
+  const user = store.state.user || null;
+  // The account is captured here, at open time, and carried into the save: a
+  // dialog left open across a sign-in switch must not write its draft onto the
+  // newly signed-in user's key.
+  const openedUserId = user ? user.id : null;
+  return openTransferSettings({
+    settings: transferSettingsFor(openedUserId),
+    onSave: (settings) => runtime.saveTransferSettings(settings, openedUserId),
+  });
+}
+
 export function openUserMenu(anchor) {
   const user = store.state.user || {};
   openMenu({
@@ -1190,6 +1311,10 @@ export function openUserMenu(anchor) {
       { label: '操作记录', icon: 'clock', onSelect: () => openActivityLog() },
       { label: '重复文件', icon: 'copy', onSelect: () => openDuplicates() },
       { label: '键盘快捷键', icon: 'key', onSelect: () => openShortcutSettings() },
+      // Per-account, this browser only: applying a new pair reaches transfers
+      // that are already running, which is why it lives on the account menu
+      // rather than on a per-upload control.
+      { label: '传输设置', icon: 'harddrive', onSelect: () => openTransferSettingsDialog() },
       // The panel reports "this deployment publishes no manifest" itself, which
       // is a truthful answer; hiding the entry would leave that state invisible.
       { label: '软件更新', icon: 'cloud', onSelect: () => openUpdates() },

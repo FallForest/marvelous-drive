@@ -12,8 +12,10 @@
  *  - bounded by BYTES, not by count — ten screenshots and ten 40 MB raws are not
  *    the same problem;
  *  - LRU, because the useful entries are the ones near the current picture;
- *  - entries are byte-accounted by the blob's own size, and a decoded image can
- *    be 3-10x that, so the cap is deliberately conservative;
+ *  - entries are opaque: each carries a caller-provided byte count and a
+ *    cleanup callback, so a fit entry can account for its encoded Blob plus its
+ *    decoded RGBA (a decoded image can be 3-10x its bytes), and the cap stays
+ *    deliberately conservative;
  *  - nothing touches URL or the DOM: eviction returns the URLs and the caller
  *    revokes them, which is what makes the whole thing testable in Node.
  */

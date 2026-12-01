@@ -17,7 +17,8 @@
 import { h, raw, mount } from './lib/dom.js';
 import { icon, bytes } from './lib/format.js';
 import { api, request, putRaw, onUnauthorized, getToken } from './lib/api.js';
-import { toast, closeTopLayer } from './lib/ui.js';
+import { toast, closeTopLayer, closeAllLayers } from './lib/ui.js';
+import { clearPreviewImageCache } from './lib/preview.js';
 import { renderAuth } from './lib/auth.js';
 import { renderSidebar, renderBreadcrumb, renderToolbar } from './lib/sidebar.js';
 import { renderShared } from './lib/share.js';
@@ -36,21 +37,47 @@ import { buildContext, restoreSearchFocus } from './lib/context.js';
 import { loadDirectoryPrefs } from './lib/directory-prefs.js';
 import {
   openPreviewFor, lookupNode, startRename, startDelete, startPurge, deleteSelection, restoreSelection, moveSelection,
-  downloadSelection, downloadSelectionArchive, downloadFolderArchive,
+  downloadSelection, downloadSelectionArchive, downloadFolderArchive, openTransferSettingsDialog,
 } from './lib/actions.js';
-import { downloadEntry, downloadCenter } from './lib/downloads.js';
+import { downloadEntry, downloadCenter, configureDownloadSettings } from './lib/downloads.js';
 import { captureFocusAddress, focusRouteContent, restoreFocusAddress } from './lib/focus.js';
 import { shortcutsEnabled } from './lib/shortcuts.js';
 import { attachDropZone } from './lib/dnd.js';
 import { pickFiles, pickUploadKind, uploadFiles, uploadFolderPlan, restoreUploads, currentParentId } from './lib/uploads.js';
+import {
+  activateTransferSettings, clearTransferSettings, saveActiveTransferSettings,
+} from './lib/transfer-settings.js';
 
-/* One uploader for the page: the queue panel is its view, so every path (toolbar,
-   drop, folder plan) shares the same 3-slot scheduler and pause switch. */
-const queue = createQueuePanel({
-  onTogglePause: (paused) => { if (paused) uploader.pauseAll(); else uploader.resumeAll(); },
-  onClearFinished: () => uploader.clearFinished(),
-});
-const uploader = createUploader({ queue, api: { request, putRaw } });
+/* One uploader per authenticated account, created lazily: the queue panel is its
+   view, so every path (toolbar, drop, folder plan) shares the same 3-slot
+   scheduler and pause switch — but never across accounts. The uploader's stored
+   history is keyed by its userId, and a sign-out retires it, so account B can
+   never inherit account A's rows or in-flight requests. */
+let uploader = null;
+
+/** Returns the uploader for `user`, retiring the previous account's one. */
+function ensureUploader(user) {
+  const userId = user && user.id != null ? String(user.id) : null;
+  if (userId === null) return uploader;
+  if (uploader && uploader.userId === userId) return uploader;
+  // Retire before building the replacement: retire() aborts the old lifetime
+  // and destroys its panel, so no old-account row survives the switch.
+  const previous = uploader;
+  uploader = null;
+  if (previous && typeof previous.retire === 'function') previous.retire();
+  const queue = createQueuePanel({
+    onTogglePause: (paused) => {
+      if (!uploader) return;
+      if (paused) uploader.pauseAll(); else uploader.resumeAll();
+    },
+    onClearFinished: () => { if (uploader) uploader.clearFinished(); },
+    // The queue header's gear opens the same 传输设置 dialog as the account
+    // menu, so a user watching a stalled batch does not have to hunt for it.
+    onOpenSettings: openTransferSettingsDialog,
+  });
+  uploader = createUploader({ queue, api: { request, putRaw }, userId });
+  return uploader;
+}
 
 const root = document.getElementById('app');
 const routeData = createRouteData(api);
@@ -97,6 +124,14 @@ async function handleRoute() {
     const user = await bootstrapSession();
     if (!user) return;
   }
+  // Same slot as the directory preferences below: read once per signed-in
+  // account, before anything can start a transfer, and applied to the live
+  // uploader and download center. A second entry for the same account is a
+  // no-op, and a different account replaces both limits rather than inheriting.
+  // The uploader is per account, so it must exist (and belong to this user)
+  // before the settings come down to it.
+  ensureUploader(store.state.user);
+  applyTransferSettingsFor(store.state.user);
   // The owner's links are not part of the file tree, so they take neither a
   // node page nor the directory preferences: the shell is mounted and the page
   // loads its own first page.
@@ -134,6 +169,24 @@ async function bootstrapSession() {
 }
 
 /* ═══ data ═════════════════════════════════════════════════════ */
+/**
+ * The live targets a 传输设置 value is applied to.
+ *
+ * The uploader is the page's one shared scheduler; the download center is the
+ * single personal download queue. Both are read lazily because this object is
+ * also handed to saveActiveTransferSettings() long after boot.
+ */
+function transferTargets() {
+  return { uploader, downloads: downloadCenter() };
+}
+
+/** Applies the signed-in account's stored limits to the live page. */
+function applyTransferSettingsFor(user) {
+  const userId = user && user.id != null ? user.id : null;
+  if (userId === null) return null;
+  return activateTransferSettings(userId, transferTargets());
+}
+
 /**
  * Sequence number of the load that owns the store.
  *
@@ -366,6 +419,17 @@ function keepLiveIds(ids, index) {
 
 /* ═══ auth ═════════════════════════════════════════════════════ */
 function mountAuth() {
+  // Modal and drawer layers are appended to <body>, not to the shell, so
+  // repainting the view does not take them with it: a photo drawer left open
+  // when /me answers 401 would sit over the sign-in form. Close them through
+  // their handles first, so each onClose runs its real teardown (abort file
+  // I/O, stop media, empty the photo body) before the auth screen renders.
+  closeAllLayers();
+  // The drawer's module cache outlives it by design, so closing the layer is
+  // not enough at a login transition: drop the retained decoded bitmaps and the
+  // source Blobs kept for the zoom upgrade, so the next account can never see
+  // the previous account's photos from memory.
+  clearPreviewImageCache();
   routeLoadSeq += 1;
   // Any refresh queued or running belongs to the account that just left. Stop
   // the timer, disown the in-flight batch (its own loadRoute still settles its
@@ -390,6 +454,24 @@ function mountAuth() {
   session.shellEls = null;
   session.selectionSlot = null;
   session.paintedToken = null;
+  // The transfer limits belong to the account that just left. Dropping the
+  // active id here is what keeps the next login from inheriting them: its own
+  // stored pair (or the defaults) is read when the shell mounts.
+  clearTransferSettings();
+  // The uploader belongs to the account that just left: retire it synchronously
+  // (abort, snapshot, panel teardown) and drop the reference before the auth
+  // screen paints, so the next sign-in starts from a fresh one.
+  if (uploader) {
+    try { uploader.retire(); } catch { /* the panel is being torn down anyway */ }
+    uploader = null;
+  }
+  // The restore flag and the picker are per page visit, not per account: reset
+  // them so the next account restores its own history with a fresh input.
+  session.uploadsRestored = false;
+  if (session.filePicker) {
+    session.filePicker.remove();
+    session.filePicker = null;
+  }
   // Download rows carry file names from the account that just signed out; the
   // panel is closed and emptied so the next login never sees them.
   downloadCenter().reset();
@@ -428,7 +510,7 @@ function renderShell() {
   // refreshData() so every repaint heals, including a sort or a view switch.
   const focusBefore = captureFocusAddress(session.shellEls && session.shellEls.viewEl);
   if (session.authHandle && session.authHandle.destroy) { session.authHandle.destroy(); session.authHandle = null; }
-  restoreUploads(uploader);
+  if (uploader) restoreUploads(uploader);
 
   if (!session.shellEls) {
     const sidebarHost = h('div', { style: { display: 'contents' } });
@@ -925,9 +1007,27 @@ wire({
   loadMoreNodes,
   reloadRoute: () => loadRoute(store.state.route),
   currentParentId,
+  // The dialog hands its draft here: this is the only place that holds the live
+  // uploader. It also hands the account it was opened for, and the save is
+  // refused unless the current user is still that account — a dialog left open
+  // across an account switch must not persist its draft onto the new user's key.
+  saveTransferSettings: (settings, openedUserId) => {
+    const user = store.state.user || null;
+    const currentUserId = user ? user.id : null;
+    if (!currentUserId || currentUserId !== openedUserId) {
+      throw new Error('账号已切换，请重新打开传输设置。');
+    }
+    return saveActiveTransferSettings(currentUserId, settings, transferTargets());
+  },
+  clearTransferSettings,
 });
 
 /* ═══ boot ═════════════════════════════════════════════════════ */
+// Installed before the first handleRoute(): the download center is a lazy
+// singleton, and this is what lets its header carry the 传输设置 shortcut at all.
+// The share page's own center is built separately and never gets this verb.
+configureDownloadSettings(openTransferSettingsDialog);
+
 try {
   const savedView = localStorage.getItem('mdrive-view');
   if (savedView === 'grid' || savedView === 'list') store.state.view = savedView;
@@ -935,10 +1035,15 @@ try {
 
 handleRoute();
 
-window.addEventListener('pagehide', () => { uploader.markInterrupted(); });
+window.addEventListener('pagehide', () => {
+  const current = uploader;
+  if (current && typeof current.markInterrupted === 'function') current.markInterrupted();
+});
 
 window.mdrive = {
-  store, navigate, refresh: refreshData, uploadFiles: (files) => uploadFiles(uploader, files), uploader,
+  store, navigate, refresh: refreshData, uploadFiles: (files) => uploadFiles(uploader, files),
+  // A getter, not a snapshot: the uploader is replaced on an account switch.
+  get uploader() { return uploader; },
   // Exposed for the browser checks: they drive a real download through the same
   // center the topbar entry opens, instead of rebuilding the panel's markup.
   downloads: downloadCenter(),

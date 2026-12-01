@@ -182,6 +182,36 @@ describe('createQueuePanel: rows are readable', () => {
     assert.equal(announce.textContent, '')
   })
 
+  it('keeps repainting one folder row through repeated transfer patches', () => {
+    // The real regression: enterTransfer() early-returns once the row is already
+    // in the transfer phase, so driving it from update() on every patch stuck the
+    // meter at its first value (real Chrome showed 0/9 for 1/9 … 8/9). The
+    // hand-off must stay one-time, but the later patches must still paint.
+    const panel = createQueuePanel({})
+    const preparation = panel.beginPreparation('相册', 9)
+    const row = panel.panel.querySelector('.qitem')
+    const detail = row.querySelector('.qdetail')
+    const bar = row.querySelector('.qbar-prep')
+    const announce = dom.body.querySelector('.queue-announce')
+
+    preparation.update({ phase: 'transfer', count: 9, progress: 0 })
+    const firstDetail = detail.textContent
+    const firstValue = bar.getAttribute('aria-valuenow')
+    assert.equal(firstValue, '0')
+    assert.match(announce.textContent, /文件夹已开始上传/)
+
+    // A second transfer patch: same row, new detail and a new aria-valuenow.
+    announce.textContent = ''
+    preparation.update({ phase: 'transfer', count: 9, detail: '已完成 4 个文件', progress: 4 / 9 })
+    assert.equal(panel.panel.querySelectorAll('.qitem').length, 1, 'the row is repainted, not re-inserted')
+    assert.equal(row.querySelector('.qdetail').textContent, '已完成 4 个文件')
+    assert.notEqual(detail.textContent, firstDetail)
+    assert.equal(bar.getAttribute('aria-valuenow'), '44')
+    assert.notEqual(bar.getAttribute('aria-valuenow'), firstValue)
+    // Still one announcement, not one per tick.
+    assert.equal(announce.textContent, '')
+  })
+
   it('counts a cancellation separately from a failure', () => {
     const panel = createQueuePanel({})
     panel.track(taskOf({ id: 'a', state: 'error', error: { message: '坏了' } }))

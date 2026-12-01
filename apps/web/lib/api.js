@@ -330,6 +330,10 @@ async function openBinary(path, options) {
   const auth = opts.auth !== false;
   const headers = new Headers();
   if (auth && token) headers.set('Authorization', 'Bearer ' + token);
+  // Internal only: the bounded text reader is the one caller that asks for a
+  // prefix, and it builds the value itself. Still, every other openBinary rule
+  // (bearer, auth:false, signal, ApiError mapping) applies to it unchanged.
+  if (opts.range) headers.set('Range', String(opts.range));
   let response;
   try {
     response = await fetch(apiUrl(path), { headers, signal: opts.signal, credentials: 'same-origin' });
@@ -348,6 +352,165 @@ async function openBinary(path, options) {
     throw new ApiError(message, { status: response.status, code });
   }
   return response;
+}
+
+/** The most text a preview will decode: 2 MiB, asked for as one Range prefix. */
+const TEXT_PREVIEW_BYTES = 2 * 1024 * 1024;
+
+/** A malformed 206 envelope is a broken answer, not an ordinary network error. */
+function invalidTextResponse(message) {
+  return new ApiError(message || '文件内容响应无效，请重试。', { code: 'INVALID_RESPONSE' });
+}
+
+/** A body that stopped before its own declared length. */
+function textPreviewBroken() {
+  return new ApiError('文本读取中断，请重试。', { code: 'NETWORK_ERROR' });
+}
+
+/**
+ * Parses one `Content-Range: bytes start-end/total` header.
+ *
+ * Returns null for anything that is not a single, complete byte range: a `*`
+ * total, a suffix form, or numbers that do not describe a range inside a
+ * non-empty file. A 206 that cannot be checked is not trusted.
+ */
+function parseContentRange(header) {
+  const match = /^bytes\s+(\d+)-(\d+)\/(\d+)$/i.exec(String(header || '').trim());
+  if (!match) return null;
+  const start = Number(match[1]);
+  const end = Number(match[2]);
+  const total = Number(match[3]);
+  if (![start, end, total].every((value) => Number.isSafeInteger(value))) return null;
+  if (start > end || end >= total) return null;
+  return { start, end, total };
+}
+
+/**
+ * Reads the first 2 MiB of a text file as UTF-8, with the bearer/`auth:false`
+ * rules every other request uses.
+ *
+ * The request asks for `Range: bytes=0-2097151`, which the current server
+ * answers with `206` and a `Content-Range`. That 206 is checked against this
+ * exact prefix: it has to start at 0, end at `min(total, 2 MiB) - 1`, and the
+ * body has to be exactly that long. Anything else — a garbage header, an extra
+ * byte, a body that closed early — fails instead of showing half a file as if it
+ * were whole. An empty file has no range to serve and answers `200` with no
+ * bytes.
+ *
+ * A server that ignores Range answers `200`. A trusted `Content-Length` over the
+ * bound is truncated after exactly 2 MiB and the stream is cancelled at once; a
+ * smaller or equal trusted length is read in full and verified, so a dropped
+ * socket fails. Without any trustworthy length the body is read only until it
+ * ends or one more byte appears past 2 MiB — that one byte is what tells an
+ * exactly-2-MiB file apart from a truncated one — and the body is never turned
+ * into a Blob or arrayBuffer first.
+ *
+ * Decoding is streaming: a truncation may land inside a multi-byte character,
+ * and that dangling sequence is dropped rather than replaced with `�`; a complete
+ * body flushes the decoder. A leading UTF-8 BOM is removed by TextDecoder.
+ *
+ * Resolves `{ text, truncated }`; the caller's AbortError is rethrown as-is and
+ * the reader lock is released on every exit.
+ */
+export async function fetchTextPreview(path, options) {
+  const opts = options || {};
+  const response = await openBinary(path, {
+    auth: opts.auth,
+    signal: opts.signal,
+    // Internal Range option: the reader below is the only caller.
+    range: 'bytes=0-' + (TEXT_PREVIEW_BYTES - 1),
+  });
+  if (!response.body) throw textPreviewBroken();
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  const pieces = [];
+  let received = 0;
+  let truncated = false;
+
+  /** Stops the body early; a stream that already ended ignores this. */
+  const stop = async () => {
+    try { await reader.cancel(); } catch { /* already closed or aborted */ }
+  };
+  /** The one cancellation shape the caller expects, even on a mock transport. */
+  const aborted = () => {
+    const error = new Error('The operation was aborted.');
+    error.name = 'AbortError';
+    return error;
+  };
+
+  try {
+    if (opts.signal && opts.signal.aborted) { await stop(); throw aborted(); }
+    if (response.status === 206) {
+      const range = parseContentRange(response.headers.get('content-range'));
+      // The only valid answer to bytes=0-2097151: the prefix of this file.
+      if (!range || range.start !== 0 || range.end !== Math.min(range.total, TEXT_PREVIEW_BYTES) - 1) {
+        throw invalidTextResponse();
+      }
+      const expected = range.end + 1;
+      while (received < expected) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (received + value.byteLength > expected) throw invalidTextResponse();
+        received += value.byteLength;
+        pieces.push(decoder.decode(value, { stream: true }));
+      }
+      // A short body is a dropped socket; the range promised these bytes.
+      if (received !== expected) throw textPreviewBroken();
+      const extra = await reader.read();
+      if (!extra.done && extra.value && extra.value.byteLength) throw invalidTextResponse();
+      truncated = range.total > TEXT_PREVIEW_BYTES;
+      if (!truncated) pieces.push(decoder.decode());
+    } else {
+      const total = trustedByteTotal(response);
+      // A trusted length is the authority on whether a full prefix is all there
+      // is: exactly 2 MiB is complete, anything larger is truncated.
+      const target = total !== null ? Math.min(total, TEXT_PREVIEW_BYTES) : null;
+      truncated = total !== null && total > TEXT_PREVIEW_BYTES;
+      while (target === null || received < target) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const room = TEXT_PREVIEW_BYTES - received;
+        // Without a length, one byte past the bound is the proof that the file
+        // is longer than the prefix; at the bound exactly, the next read decides.
+        if (value.byteLength === 0) continue;
+        // A trusted length the body itself overruns is a broken answer, not a
+        // truncation: the header described a different body.
+        if (target !== null && !truncated && received + value.byteLength > target) throw textPreviewBroken();
+        if (value.byteLength > room) {
+          const prefix = value.subarray(0, room);
+          received += prefix.byteLength;
+          pieces.push(decoder.decode(prefix, { stream: true }));
+          truncated = true;
+          await stop();
+          break;
+        }
+        received += value.byteLength;
+        pieces.push(decoder.decode(value, { stream: true }));
+        // A trusted oversize body is dropped the moment the prefix is complete;
+        // nothing past 2 MiB is ever downloaded just to be thrown away.
+        if (truncated && received >= TEXT_PREVIEW_BYTES) {
+          await stop();
+          break;
+        }
+      }
+      // A trusted length the body never reached is a dropped socket, exactly as
+      // fetchBlob treats it; a body that simply ended is complete.
+      if (target !== null && received !== target) throw textPreviewBroken();
+      // Only a body that ended on its own is decoded as complete: truncation
+      // must not flush the dangling multi-byte sequence into a replacement char.
+      if (!truncated) pieces.push(decoder.decode());
+    }
+  } catch (error) {
+    // Abort first: the caller's cancellation is that contract, not a wrapping.
+    if (opts.signal && opts.signal.aborted) throw error && error.name === 'AbortError' ? error : aborted();
+    if (error && error.name === 'AbortError') throw error;
+    if (error instanceof ApiError) throw error;
+    throw textPreviewBroken();
+  } finally {
+    await stop();
+    try { reader.releaseLock(); } catch { /* already released */ }
+  }
+  return { text: pieces.join(''), truncated };
 }
 
 /** The caller's Blob limit as a real number, or null when unbounded. */
@@ -381,8 +544,10 @@ function errorText(error, fallback) {
  *
  * `maxBytes` is optional and only for callers who cannot hold a huge file: a
  * declared length over the limit is refused before buffering, and a chunked
- * body is counted and stopped as soon as it crosses the same limit. Without a
- * limit the old contract is byte-for-byte unchanged.
+ * body is counted and stopped as soon as it crosses the same limit. A response
+ * with no readable body or no TransformStream cannot be bounded, so it is
+ * refused instead of read whole; only a trusted zero length still resolves to an
+ * empty Blob. Without a limit the old contract is byte-for-byte unchanged.
  */
 export async function fetchBlob(path, options) {
   const opts = options || {};
@@ -405,10 +570,18 @@ export async function fetchBlob(path, options) {
     throw downloadTooLarge();
   }
 
+  // Without a readable body and TransformStream the cap cannot be enforced: a
+  // whole-body read here would only reject after every byte was buffered. A
+  // trusted zero length is the one answer that needs no read at all.
   if (!response.body || typeof TransformStream !== 'function') {
+    if (maxBytes !== null) {
+      try { await response.body.cancel(); } catch { /* absent or locked */ }
+      if (opts.signal && opts.signal.aborted) throw downloadAborted();
+      if (total === 0) return new Blob([], { type: response.headers.get('content-type') || '' });
+      throw downloadTooLarge();
+    }
     try {
       const blob = await response.blob();
-      if (maxBytes !== null && blob.size > maxBytes) throw downloadTooLarge();
       reportProgress(blob.size);
       return blob;
     } catch (error) {
@@ -463,6 +636,10 @@ export async function fetchBlob(path, options) {
  * the transform's flush, before the writable closes: a short body errors the
  * pipe, the writable is aborted, and no truncated file is committed.
  *
+ * Piping needs a readable body and a TransformStream. Without both, this throws
+ * UNSUPPORTED (a private caller may save natively) rather than reading the whole
+ * body; only a trusted zero-length response still closes an empty file.
+ *
  * Resolves `{ size }` with the bytes actually written. Abort is preserved as an
  * AbortError; other failures carry a readable message (network or disk).
  */
@@ -477,6 +654,15 @@ export async function saveDownloadStream(path, handle, options) {
   const report = (loaded) => {
     try { if (typeof opts.onProgress === 'function') opts.onProgress(loaded, total); } catch { /* listener */ }
   };
+
+  // Checked before any writable exists: without a readable body and a
+  // TransformStream there is nothing to pipe, and buffering the whole body
+  // instead would break the flat-memory contract this function exists for.
+  const streamable = Boolean(response.body) && typeof TransformStream === 'function';
+  if (!streamable && total !== 0) {
+    try { await response.body.cancel(); } catch { /* absent or locked */ }
+    throw new ApiError('当前浏览器不支持流式保存。', { code: 'UNSUPPORTED' });
+  }
 
   const abortWritable = async (writable) => {
     try { await writable.abort(); } catch { /* already closed or errored */ }
@@ -505,23 +691,12 @@ export async function saveDownloadStream(path, handle, options) {
     return new ApiError('下载中断，请重新下载。', { code: 'NETWORK_ERROR' });
   };
 
-  if (!response.body) {
-    // No stream to pipe: write the one buffer the response still offers.
-    let buffer;
+  if (total === 0 && !streamable) {
+    // A trusted zero length is the one body that needs no read: close an empty
+    // file instead of collecting bytes that the header says are not there.
     try {
-      buffer = await response.arrayBuffer();
-      if (total !== null && buffer.byteLength !== total) {
-        throw new ApiError('下载中断，请重新下载。', { code: 'NETWORK_ERROR' });
-      }
-      const writer = writable.getWriter();
-      try {
-        await writer.write(buffer);
-        await writer.close();
-      } finally {
-        try { writer.releaseLock(); } catch { /* closed */ }
-      }
-      report(buffer.byteLength);
-      return { size: buffer.byteLength };
+      await writable.close();
+      return { size: 0 };
     } catch (error) {
       throw await fail(error);
     }

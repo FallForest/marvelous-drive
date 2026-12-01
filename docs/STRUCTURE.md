@@ -82,6 +82,7 @@ access-log.js     Blob read tracking (one row per blob per day) + hot/cold split
 search-index.js   Body index: FTS5 + LIKE merge, index on write, rebuild on boot
 search-filters.js kind/folder/updatedAfter as one fixed SQL fragment for both halves
 archive-downloads.js  Temporary ZIP carriers: one owned blob ref, 24h TTL, reader-safe reclaim
+folder-covers.js  The one photo a folder card shows: bounded per-page probes, no tree walk
 index-jobs.js     Durable Office/PDF index queue, replay and search barrier
 thumbnail.js      Content-hash/size WebP cache and worker orchestration
 preview-source.js Capped local/remote source preparation after worker admission
@@ -104,6 +105,7 @@ preview-image.js  GET /files/:id/preview-image — HEIC transcoded to PNG, cache
 maintenance.js    Blob scan / reclaim / forget-missing (owner only)
 cluster.js        Storage nodes: enrol, probe, drain, replication sweep
 updates.js        /updates/check and /updates/apply — the update agent bridge
+download-ticket.js  Short-lived scoped tickets for native/iframe downloads and PDF readers
 ```
 
 Rules:
@@ -155,6 +157,8 @@ lib/
   trash-filter.js The recycle bin's name/kind/deletion-time controls and canonical URL
   search-form.js  The search page's filter controls (kind / scope / folder)
   directory-prefs.js  Per-user, per-folder view and sort memory
+  transfer-settings.js  Per-account upload/download concurrency, one draft dialog
+  preview-progress.js   The loading surface of a binary preview (one <progress>)
   sha256-worker.js    Background SHA-256 for a large local Blob (one shared worker)
   sha256.js       Web Crypto hashing with a fallback for non-secure origins
   row-action.js   What a click means: action vs. selection (see the rules below)

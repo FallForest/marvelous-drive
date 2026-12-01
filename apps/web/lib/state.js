@@ -29,7 +29,7 @@ export function isTrashDeletedWithin(value) {
  * one list, so a stale URL can never ask the server a question its own controls
  * cannot represent. "全部状态" is the empty value, not a member of the list.
  */
-export const SHARE_STATES = Object.freeze(['active', 'expired', 'exhausted', 'trashed']);
+const SHARE_STATES = Object.freeze(['active', 'expired', 'exhausted', 'trashed']);
 
 /** Whether `value` is one of the link states the management list filters by. */
 export function isShareState(value) {

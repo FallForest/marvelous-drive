@@ -181,9 +181,12 @@ export function buildContext(ancestors, selectionSlot) {
         return;
       }
       // The second click of a double click lands on an item that is already
-      // open, or on a row of the page it just opened. Either way it is an echo.
-      if (isRepeatClick(node, event)) return;
-      noteOpen();
+      // open, or on a row of the page it just opened. Only the drive knows
+      // which folder the rows on screen belong to, so only it can say whether
+      // this click is standing inside the folder the last one opened.
+      const folderId = state.route && state.route.name === 'drive' ? state.route.folderId : undefined;
+      if (isRepeatClick(node, event, folderId)) return;
+      noteOpen(node, event);
       // A folder is navigated, not highlighted: painting the row first would
       // flash a selection border under the cross-fade. A file keeps the row
       // selected behind its preview drawer, which is where the user left off.

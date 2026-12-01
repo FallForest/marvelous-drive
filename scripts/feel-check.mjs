@@ -105,10 +105,13 @@ process.exit(await runBrowserCheck({ title: 'Marvelous Drive motion feel check' 
       return { transform: computed.transform, transitionDuration: computed.transitionDuration }
     }, selector)
     await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: box.x, y: box.y, button: 'left', clickCount: 1 })
-    // The release completes a click, and a click on a row now opens its item
-    // (lib/row-action.js). Close whatever that opened before measuring the next
-    // element: a preview drawer's scrim would otherwise eat the next press and
-    // the check would report a missing :active on a button nobody hit.
+    // The release completes a click, and a click on a row selects it (and may
+    // open its preview). Escape closes the preview, then Escape clears the
+    // selection: the selection bar paints *over* the toolbar row on purpose
+    // (app.css .selection-slot), so a leftover bar would swallow the next press
+    // and the check would report a missing :active on a control nobody hit.
+    await page.evaluate("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))")
+    await sleep(320)
     await page.evaluate("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))")
     await sleep(320)
     return style
@@ -116,7 +119,14 @@ process.exit(await runBrowserCheck({ title: 'Marvelous Drive motion feel check' 
 
   const rowPress = await press('.frow[data-id]')
   check('a file row shrinks while pressed', rowPress && /matrix\(0\.9/.test(rowPress.transform), JSON.stringify(rowPress))
-  const btnPress = await press('.toolbar .btn')
+  // The first press in the run has to wait for the toolbar's entrance to finish:
+  // its rows and buttons are still under a stagger (or the page still carries
+  // .motion-enter), and a transform read mid-animation is a different matrix.
+  await sleep(600)
+  // `button.btn`, not `.toolbar .btn`: the sort dropdown also carries .btn (so it
+  // matches the row), and it is a menu trigger — it opens a popup instead of
+  // taking a press transform. Selecting it here measured the wrong control.
+  const btnPress = await press('.toolbar button.btn')
   check('a toolbar button shrinks while pressed', btnPress && /matrix\(0\.9/.test(btnPress.transform), JSON.stringify(btnPress))
   check('the press runs on the instant token (80ms)', Boolean(btnPress && /0\.08s/.test(btnPress.transitionDuration)), JSON.stringify(btnPress))
 
@@ -333,6 +343,66 @@ process.exit(await runBrowserCheck({ title: 'Marvelous Drive motion feel check' 
   check('the control reports its open state', opened.expanded === 'true', String(opened.expanded))
   await page.evaluate("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))")
   await sleep(250)
+
+
+  /* ── 11. the filter forms use the same dropdown ───────────────── */
+  // The toolbar was not the only place with a native <select>: search, the
+  // recycle bin and the share list each had one too, still opening the OS
+  // sheet. These assertions cover the forms, and pin the native contract the
+  // filter path depends on (a name, a value, a change event) so a future
+  // "simplify" cannot quietly break filtering while the visuals still look right.
+  for (const [view, path] of [['search', '/search?q=a'], ['trash', '/trash']]) {
+    await page.run((target) => { history.pushState({}, '', target); window.dispatchEvent(new PopStateEvent('popstate')) }, path)
+    await sleep(1400)
+    const form = await page.run(() => {
+      const natives = document.querySelectorAll('select').length
+      const controls = Array.from(document.querySelectorAll('.search-form [name]'))
+      const dropdowns = controls.filter((el) => el.tagName === 'BUTTON').map((el) => {
+        const style = getComputedStyle(el)
+        const rect = el.getBoundingClientRect()
+        return {
+          name: el.getAttribute('name'),
+          height: Math.round(rect.height),
+          background: style.backgroundColor,
+          radius: style.borderRadius,
+          value: el.value,
+          label: (el.querySelector('.select-value') || {}).textContent || '',
+        }
+      })
+      const fields = Array.from(document.querySelectorAll('.search-form input.input')).map((el) => ({
+        height: Math.round(el.getBoundingClientRect().height),
+        background: getComputedStyle(el).backgroundColor,
+        radius: getComputedStyle(el).borderRadius,
+      }))
+      return { natives, dropdowns, fields }
+    })
+    check(view + ': no native select in the filter form', form.natives === 0, 'selects: ' + form.natives)
+    check(view + ': every filter dropdown is a control with a name', form.dropdowns.length >= 1 && form.dropdowns.every((d) => d.name), JSON.stringify(form.dropdowns.map((d) => d.name)))
+    check(view + ': the dropdown matches the field it stands beside',
+      form.fields.length > 0 && form.dropdowns.every((d) => form.fields.some((f) => f.height === d.height && f.background === d.background && f.radius === d.radius)),
+      JSON.stringify({ dropdowns: form.dropdowns, fields: form.fields }))
+    check(view + ': the dropdown shows its current value', form.dropdowns.every((d) => d.label.length > 0), JSON.stringify(form.dropdowns.map((d) => d.label)))
+  }
+
+  // The recycle bin's type filter is a navigation: choosing a row must still
+  // reach the URL, which is the whole contract the form was built around.
+  await page.run(() => { history.pushState({}, '', '/trash'); window.dispatchEvent(new PopStateEvent('popstate')) })
+  await sleep(1400)
+  const filtered = await page.run(async () => {
+    const trigger = document.querySelector('[name="kind"]')
+    if (!trigger) return { error: 'no type filter' }
+    trigger.click()
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    const row = Array.from(document.querySelectorAll('.menu .menu-item')).find((item) => item.textContent.trim() === '文件')
+    if (!row) return { error: 'no 文件 row' }
+    row.click()
+    await new Promise((resolve) => setTimeout(resolve, 900))
+    const current = document.querySelector('[name="kind"]')
+    return { error: null, url: window.location.pathname + window.location.search, value: current ? current.value : null,
+      label: current ? (current.querySelector('.select-value') || {}).textContent : null }
+  })
+  check('picking a filter still navigates', filtered.error === null && /kind=file/.test(String(filtered.url)), JSON.stringify(filtered))
+  check('picking a filter updates the trigger', filtered.value === 'file' && filtered.label === '文件', JSON.stringify(filtered))
 
   check('no console errors', page.consoleErrors.length === 0, page.consoleErrors.slice(0, 3).join(' | '))
 }))

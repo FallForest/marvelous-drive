@@ -82,6 +82,19 @@ export function createQueuePanel(options) {
     html: icon('trash', 13),
     on: { click: () => { if (opts.onClearFinished) opts.onClearFinished(); } },
   });
+  // The shortcut to 传输设置 sits beside the batch controls: the limits belong
+  // to the scheduler this panel is the view of, so a batch that is queuing
+  // longer than expected can be unblocked without leaving the queue. The gear
+  // is optional — a headless build or a test without a shell passes no verb,
+  // and then the header simply has no such button.
+  const settingsBtn = typeof opts.onOpenSettings === 'function'
+    ? h('button', {
+      class: 'icon-btn',
+      attrs: { type: 'button', 'aria-label': '传输设置', title: '传输设置' },
+      html: icon('harddrive', 13),
+      on: { click: () => opts.onOpenSettings() },
+    })
+    : null;
   const collapseBtn = h('button', {
     class: 'icon-btn', attrs: { type: 'button', 'aria-label': '收起上传队列', title: '收起', 'aria-expanded': 'true', 'aria-controls': panelId },
     html: icon('chevron-down', 13),
@@ -98,6 +111,7 @@ export function createQueuePanel(options) {
       summary,
       h('span', { class: 'push' }),
       pauseBtn,
+      settingsBtn,
       clearBtn,
       collapseBtn,
     ),
@@ -180,14 +194,22 @@ export function createQueuePanel(options) {
     const base = paused && active
       ? '已暂停 · ' + active + ' 个待继续'
       : (paused ? '已暂停' : (stats.files ? summaryLabel(stats) : resumable ? resumable + ' 个可继续' : summaryLabel(stats)));
-    // Folders still being walked are neither files nor bytes: they get their
-    // own count so the header never pretends a transfer has started.
-    const preparing = preparations.size;
-    const preparingLabel = preparing
-      ? (preparing === 1 ? '1 个文件夹准备中' : preparing + ' 个文件夹准备中')
-      : '';
-    const label = preparingLabel
-      ? (stats.files || resumable || paused ? base + ' · ' + preparingLabel : preparingLabel)
+    // Folder rows are neither files nor bytes: they get their own counts so the
+    // header never pretends a transfer has started. A folder that moved on to
+    // its transfer phase is still that same row — counted as a folder, not as
+    // an extra file, so the batch arithmetic above stays exactly as it was.
+    let preparing = 0;
+    let transferring = 0;
+    for (const entry of preparations.values()) {
+      if (entry.phase === 'transfer') transferring += 1;
+      else preparing += 1;
+    }
+    const folders = [];
+    if (preparing) folders.push(preparing + ' 个文件夹准备中');
+    if (transferring) folders.push(transferring + ' 个文件夹上传中');
+    const folderLabel = folders.join(' · ');
+    const label = folderLabel
+      ? (stats.files || resumable || paused ? base + ' · ' + folderLabel : folderLabel)
       : base;
     summary.textContent = label;
     launcherLabel.textContent = label;
@@ -195,7 +217,7 @@ export function createQueuePanel(options) {
     pauseBtn.setAttribute('title', paused ? '全部继续' : '全部暂停');
     pauseBtn.innerHTML = paused ? playIcon(13) : pauseIcon(13);
     pauseBtn.classList.toggle('is-active', paused);
-    if (!tasks.length && !preparing) {
+    if (!tasks.length && !preparations.size) {
       hide();
       // The fold belonged to the batch that just went away; a brand new drop
       // must announce itself like the first one did.
@@ -495,12 +517,19 @@ export function createQueuePanel(options) {
    * grows a 取消准备 button that disables itself on the first click, so a
    * double-tap cannot fire the caller's abort twice.
    *
-   * `update({ count, detail, progress })` may report progress as 0..1, or as
-   * null for "still working, no honest percentage" (then the row shows an
+   * `update({ count, detail, progress, phase })` may report progress as 0..1, or
+   * as null for "still working, no honest percentage" (then the row shows an
    * indeterminate native <progress>). Reporting no progress at all keeps the
-   * row exactly as it was: one sentence, no bar. Returns a handle whose
-   * `end()` is idempotent, so a caller can end it both at first enqueue and
-   * from a `finally`.
+   * row exactly as it was: one sentence, no bar.
+   *
+   * The optional `phase: 'transfer'` patch is the hand-off: once the walk is
+   * over and the file queue is moving, this same row (same element, same cancel
+   * button) says 上传文件夹 instead of 正在准备, its bar counts files, and 取消
+   * asks to stop the batch rather than the walk. Every later patch without a
+   * phase is the default preparation shape again — the transition itself only
+   * happens once, and it never re-opens a panel the user folded. Returns a
+   * handle whose `end()` is idempotent, so a caller can end it both at first
+   * enqueue and from a `finally`.
    */
   function beginPreparation(name, count, options) {
     const opt = options || {};
@@ -549,6 +578,9 @@ export function createQueuePanel(options) {
       // undefined: nobody reports progress. null: reported as unknown. number:
       // a real 0..1 stage ratio.
       progress: undefined,
+      // 'prepare' until the caller hands the same row over to the transfer:
+      // 'transfer' from then on. Never goes backwards.
+      phase: 'prepare',
       row: null,
       state,
       detailEl: detail,
@@ -559,15 +591,33 @@ export function createQueuePanel(options) {
       canceled: false,
     };
 
+    /** Bar label: what this row is measuring right now. */
+    function progressLabel() {
+      if (entry.phase === 'transfer') {
+        // The meter counts files now, and its label says so: the value is a
+        // file-count ratio, not bytes.
+        return '文件进度：' + label + (entry.count ? '（' + entry.count + ' 个文件）' : '');
+      }
+      return '准备进度：' + label;
+    }
+
     /** Swap between the determinate bar, the indeterminate one and neither. */
     function paintPreparationProgress() {
+      // The label names the meter, not the stage: it is repainted on the
+      // transition so a screen reader reading the bar knows files are moving.
+      entry.bar.setAttribute('aria-label', progressLabel());
+      entry.busy.setAttribute('aria-label', entry.phase === 'transfer' ? '上传中：' + label : '准备中：' + label);
       const value = entry.progress;
       if (typeof value === 'number' && Number.isFinite(value)) {
         const ratio = Math.max(0, Math.min(1, value));
         const pct = Math.round(ratio * 100);
         entry.barFill.style.transform = 'scaleX(' + ratio.toFixed(3) + ')';
         entry.bar.setAttribute('aria-valuenow', String(pct));
-        entry.bar.setAttribute('aria-valuetext', pct + '%');
+        // The transfer meter is a file count: aria-valuetext spells out both the
+        // ratio and the number it came from, matching the aria-label.
+        entry.bar.setAttribute('aria-valuetext', entry.phase === 'transfer'
+          ? pct + '% · ' + entry.count + ' 个文件'
+          : pct + '%');
         entry.bar.removeAttribute('hidden');
         entry.busy.setAttribute('hidden', 'hidden');
         return;
@@ -579,14 +629,43 @@ export function createQueuePanel(options) {
 
     const paintPreparation = () => {
       if (entry.ended) return;
-      entry.state.textContent = entry.canceled ? '正在取消准备' : '正在准备';
-      const fallback = entry.canceled
-        ? '正在停止检查目录和文件变更'
-        : '正在检查目录和文件变更';
-      entry.detailEl.textContent = entry.detail
-        || (fallback + (entry.count ? ' · 已知 ' + entry.count + ' 个文件' : ''));
+      if (entry.phase === 'transfer') {
+        entry.state.textContent = entry.canceled ? '正在取消' : '上传文件夹';
+        entry.detailEl.textContent = entry.detail
+          || (entry.canceled
+            ? '正在停止这批文件的上传'
+            : (entry.count ? '正在上传文件夹中的 ' + entry.count + ' 个文件' : '正在上传文件夹中的文件'));
+      } else {
+        entry.state.textContent = entry.canceled ? '正在取消准备' : '正在准备';
+        const fallback = entry.canceled
+          ? '正在停止检查目录和文件变更'
+          : '正在检查目录和文件变更';
+        entry.detailEl.textContent = entry.detail
+          || (fallback + (entry.count ? ' · 已知 ' + entry.count + ' 个文件' : ''));
+      }
       paintPreparationProgress();
     };
+
+    /**
+     * The same DOM row, re-labelled once: the folder walk is over and its files
+     * are moving. Only the wording and the meter change — the element, its
+     * classes and its one button stay put, so nothing the user was reading or
+     * pointing at jumps. Announced here (not per tick) and no updateSummary()
+     * call beyond the header count, which honours a folded panel.
+     */
+    function enterTransfer() {
+      if (entry.phase === 'transfer') return;
+      entry.phase = 'transfer';
+      if (cancelBtn) {
+        // Same button, same handler: it now asks to stop the batch, and its
+        // accessible name says which folder's batch.
+        cancelBtn.setAttribute('aria-label', '取消这批 ' + label);
+        cancelBtn.setAttribute('title', '取消这批');
+      }
+      paintPreparation();
+      announcer.textContent = label + '：文件夹已开始上传，共 ' + entry.count + ' 个文件';
+      updateSummary();
+    }
 
     /**
      * One request per row: the button is disabled on the first click and the
@@ -602,9 +681,11 @@ export function createQueuePanel(options) {
         cancelBtn.classList.add('is-busy');
       }
       paintPreparation();
-      // A cancel request is the only thing a preparation row ever speaks; the
+      // A cancel request is the only other thing a folder row ever speaks; the
       // count and the progress ticks stay out of the live region.
-      announcer.textContent = label + '：已请求取消准备';
+      announcer.textContent = entry.phase === 'transfer'
+        ? label + '：已请求取消这批上传'
+        : label + '：已请求取消准备';
       try {
         const result = onCancel({ name: entry.name, count: entry.count });
         // A caller that aborts asynchronously must not leave a rejection behind.
@@ -629,7 +710,12 @@ export function createQueuePanel(options) {
     const row = h('div', { class: 'qitem is-preparing', dataset: { id: key } }, main, actions, bar, busy);
     entry.row = row;
     preparations.set(key, entry);
-    list.appendChild(row);
+    // The live folder sits at the top of the list: old history rows below it
+    // stay put, and the one row the user is waiting on is the first thing read.
+    // (The unit-test DOM has no insertBefore; there is nothing above it then.)
+    const top = list.firstElementChild;
+    if (top && typeof list.insertBefore === 'function') list.insertBefore(row, top);
+    else list.appendChild(row);
     row.classList.add('motion-rise');
     paintPreparation();
     announcer.textContent = label + '：正在检查目录和文件变更';
@@ -641,9 +727,11 @@ export function createQueuePanel(options) {
       get canceled() { return entry.canceled; },
       /**
        * count/detail change while the walk moves on; `progress` is a 0..1 stage
-       * ratio or null for "unknown". Deliberately no updateSummary(): a
-       * preparing row has no bytes, and the header repaint is also the one code
-       * path that could re-open a folded panel behind the user's back.
+       * ratio or null for "unknown". `phase: 'transfer'` hands the row over to
+       * the file queue once, and is ignored after that. Deliberately no
+       * updateSummary() on ordinary patches: a folder row has no bytes, and the
+       * header repaint is the one code path that could re-open a folded panel
+       * behind the user's back. Only the one-time phase transition asks for it.
        */
       update(patch) {
         if (entry.ended) return;
@@ -654,7 +742,16 @@ export function createQueuePanel(options) {
           const ratio = next.progress === null || next.progress === undefined ? null : Number(next.progress);
           entry.progress = Number.isFinite(ratio) ? ratio : null;
         }
-        paintPreparation();
+        // The hand-off is one-time (enterTransfer announces the transition and
+        // early-returns afterwards), but every patch still has to repaint: later
+        // transfer patches carry the moving file count, so they go straight to
+        // paintPreparation() instead of being swallowed by the early return.
+        // The hand-off is one-time (enterTransfer announces the transition and
+        // early-returns afterwards), but every patch still has to repaint: later
+        // transfer patches carry the moving file count, so they go straight to
+        // paintPreparation() instead of being swallowed by the early return.
+        if (next.phase === 'transfer' && entry.phase !== 'transfer') enterTransfer();
+        else paintPreparation();
       },
       cancel: requestCancel,
       end() {

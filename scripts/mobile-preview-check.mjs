@@ -78,6 +78,153 @@ function validatePdf(bytes) {
   return null
 }
 
+/**
+ * Serves the real PDF response through a hand-operated gate, in the page.
+ *
+ * fetch() is patched for this one content URL only. The server's own answer is
+ * still what travels — status, type, and (in 'length' mode) its real
+ * Content-Length — but its body is read here and handed to the drawer in small
+ * pieces. The test decides when the next piece may leave, so "half the bytes are
+ * in" is something that is observed rather than a guessed sleep. Nothing is
+ * fabricated: the bytes and the length are the server's.
+ *
+ * `mode: 'chunked'` drops Content-Length, which is how a real chunked response
+ * looks and the case where a percentage would be invented.
+ *
+ * The gate never leaves a stream hanging: an abort (the drawer closing) errors
+ * the synthetic body, cancels the real reader and wakes the waiting pump.
+ */
+function installPdfGate(id, mode) {
+  // A second gate must replace the first one, not wrap it: a nested wrapper
+  // would count every response twice and keep the old gate's counters alive.
+  if (window.__pdfGate && typeof window.__pdfGate.restore === 'function') window.__pdfGate.restore()
+  const realFetch = window.fetch
+  const abortError = () => new DOMException('The operation was aborted.', 'AbortError')
+  const gate = {
+    mode,
+    requests: 0,
+    aborted: 0,
+    cancelled: 0,
+    settled: 0,
+    released: false,
+    budget: 0,
+    realFetch,
+    _wake: null,
+    allow(bytes) { gate.budget += Number(bytes) || 0; gate.wake() },
+    release() { gate.released = true; gate.wake() },
+    /** Puts the page's real fetch back, so a second gate is not nested in this one. */
+    restore() { if (window.fetch === wrapper) window.fetch = realFetch },
+    wake() { const fn = gate._wake; gate._wake = null; if (fn) fn() },
+    wait() {
+      if (gate.released || gate.budget > 0) return Promise.resolve()
+      return new Promise((resolve) => { gate._wake = resolve })
+    },
+    snapshot() {
+      return {
+        mode: gate.mode,
+        requests: gate.requests,
+        aborted: gate.aborted,
+        cancelled: gate.cancelled,
+        settled: gate.settled,
+      }
+    },
+  }
+
+  const wrapper = async (input, init) => {
+    const url = typeof input === 'string' ? input : (input && input.url) || ''
+    if (!url.includes('/files/' + id + '/content')) return realFetch(input, init)
+    gate.requests += 1
+    const signal = init && init.signal
+    const response = await realFetch(input, init)
+    if (!response.body) return response
+
+    const headers = new Headers(response.headers)
+    if (mode === 'chunked') headers.delete('content-length')
+    const source = response.body.getReader()
+    let buffer = new Uint8Array(0)
+    let finished = false
+    let stopped = false
+    let settled = false
+    let controller = null
+
+    function stop() {
+      if (stopped) return
+      stopped = true
+      // A cancel that arrives after the stream settled is the drawer closing on
+      // an already-finished response, not an aborted transfer.
+      if (!settled) gate.cancelled += 1
+      source.cancel().catch(() => {})
+      gate.wake()
+    }
+
+    /** Ends the synthetic body exactly once: close on success, error on abort. */
+    function finish(error) {
+      if (settled) return
+      settled = true
+      gate.settled += 1
+      if (signal) signal.removeEventListener('abort', onAbort)
+      try {
+        if (error) controller.error(error)
+        else controller.close()
+      } catch {
+        // The consumer already cancelled the stream; nothing is left to settle.
+      }
+    }
+
+    /** Only a live transfer counts: a close after settle is not an abort. */
+    const onAbort = () => {
+      if (!settled) gate.aborted += 1
+      stop()
+    }
+
+    if (signal) {
+      if (signal.aborted) onAbort()
+      else signal.addEventListener('abort', onAbort, { once: true })
+    }
+
+    // One pump per response: reads the server's body, waits for the test's
+    // allowance, and settles on every path — a released body closes, an abort
+    // errors the stream, and nothing is left waiting on a gate nobody opens.
+    async function pump() {
+      try {
+        for (;;) {
+          if (stopped) { finish(abortError()); return }
+          if (buffer.byteLength === 0) {
+            if (finished) { finish(null); return }
+            const next = await source.read()
+            if (stopped) { finish(abortError()); return }
+            if (next.done) { finished = true; finish(null); return }
+            buffer = next.value
+            continue
+          }
+          if (!gate.released && gate.budget <= 0) { await gate.wait(); continue }
+          const take = gate.released ? buffer.byteLength : Math.min(48, buffer.byteLength, gate.budget)
+          const piece = buffer.subarray(0, take)
+          buffer = buffer.subarray(take)
+          if (!gate.released) gate.budget -= take
+          controller.enqueue(piece)
+        }
+      } catch (error) {
+        finish(error || new Error('the gated PDF body failed'))
+      }
+    }
+
+    const stream = new ReadableStream({
+      start(next) { controller = next; pump() },
+      cancel() { stop() },
+    })
+    return new Response(stream, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    })
+  }
+
+  window.fetch = wrapper
+  window.__pdfGate = gate
+  return true
+}
+
 const server = serverUrl()
 const viewport = { width: 390, height: 844 }
 // One document, uploaded once; its bytes are also self-audited below so a
@@ -368,6 +515,140 @@ process.exit(await runBrowserCheck({ title: 'Mobile preview check', network: tru
   }, seeded.pdf)
   check('closing the PDF preview returns focus to its row',
     returned.rowId === seeded.pdf && returned.path === folderPath, JSON.stringify(returned))
+
+  /* ── the wait itself: real bytes, real length, real abort ───────
+   * A PDF has to be fetched as a Blob, so the only way to show progress is to
+   * count the response body. The checks below gate the server's real answer for
+   * this file and read the drawer while it is half delivered:
+   *
+   *  1. part of a Content-Length response arrives: the bar is determinate
+   *     (0 < value < max), the iframe is NOT there yet, and releasing the rest
+   *     produces exactly the document the ungated open does;
+   *  2. a response without Content-Length keeps the bar indeterminate (no value
+   *     attribute at all) while showing the received bytes, never "0%";
+   *  3. closing mid-transfer really aborts this request (the gate sees the
+   *     signal) and the next open starts clean, with its own fresh request.
+   */
+  const gated = () => page.run(() => {
+    const panel = document.querySelector('.preview-drawer:not(.is-closing)')
+    const bar = panel && panel.querySelector('.preview-progress-bar')
+    return {
+      panel: Boolean(panel),
+      progress: Boolean(panel && panel.querySelector('.preview-progress')),
+      title: panel ? (panel.querySelector('.preview-progress-title') || {}).textContent : null,
+      detail: panel ? (panel.querySelector('.preview-progress-detail') || {}).textContent : null,
+      frame: Boolean(panel && panel.querySelector('iframe.preview-frame')),
+      determinate: Boolean(bar && bar.hasAttribute('value')),
+      value: bar ? Number(bar.getAttribute('value')) : null,
+      max: bar ? Number(bar.getAttribute('max')) : null,
+      // A native <progress> with no value attribute has no aria-valuenow; one
+      // careless setAttribute('value', 0) would fake a 0% state, so both halves
+      // of that are read here.
+      ariaValueNow: bar ? bar.getAttribute('aria-valuenow') : null,
+      indeterminate: bar ? bar.matches(':indeterminate') : null,
+      gate: window.__pdfGate ? window.__pdfGate.snapshot() : null,
+    }
+  })
+  const openGatedPdf = async (mode) => {
+    await page.run(installPdfGate, seeded.pdf, mode)
+    const row = await focusPdfRow()
+    await realKey('Enter', 'Enter', 13)
+    await page.waitFor("document.querySelector('.preview-drawer:not(.is-closing) .preview-progress')", { label: 'the PDF progress surface' })
+    return row
+  }
+  /**
+   * Closes the drawer and waits for the gate to prove the request is over.
+   * `expect` is the exact state that must be reached — an abort count, a settle
+   * count — so "closed" and "the body really stopped" are two separate facts.
+   */
+  const closeGated = async (expect) => {
+    await realKey('Escape', 'Escape', 27)
+    await page.waitFor("!document.querySelector('.preview-drawer:not(.is-closing)')", { label: 'the gated PDF drawer to close' })
+    await page.waitFor(expect || "window.__pdfGate.snapshot().settled === 1", { label: 'the gated body to settle' })
+  }
+
+  await page.navigate(server + folderPath, { settle: 1200 })
+  await page.waitFor("document.querySelectorAll('.frow[data-id]').length === 7", { label: 'the fixture rows before the gated PDF' })
+  await openGatedPdf('length')
+  // Exactly one piece: enough to make the drawer paint real progress, nowhere
+  // near enough for fetchBlob to resolve.
+  await page.run(() => window.__pdfGate.allow(48))
+  await page.waitFor("window.__pdfGate.snapshot().requests === 1")
+  await page.waitFor("Number(document.querySelector('.preview-progress-bar')?.getAttribute('value')) > 0", { label: 'the determinate progress bar' })
+  const partial = await gated()
+  check('a PDF reports real received bytes against the server Content-Length',
+    partial.progress && partial.title === '正在载入 PDF…' && partial.determinate === true
+    && partial.indeterminate === false && partial.value > 0 && partial.max > partial.value
+    && partial.max === pdfBytes.length && /%/.test(partial.detail),
+    JSON.stringify(partial))
+  check('the PDF iframe waits until the body is complete', partial.frame === false, JSON.stringify({ frame: partial.frame }))
+  check('the progress detail is not a live region', await page.evaluate(
+    "!document.querySelector('.preview-progress-detail').closest('[aria-live]')"
+    + " && !document.querySelector('.preview-progress-detail').hasAttribute('role')"))
+  // Released by hand: the remainder of the real body travels, then the viewer.
+  await page.run(() => window.__pdfGate.release())
+  await page.waitFor("document.querySelector('.preview-drawer:not(.is-closing) iframe.preview-frame')", { label: 'the PDF iframe after release' })
+  await page.waitFor("window.__pdfGate.snapshot().settled === 1")
+  const released = await gated()
+  const releasedState = await pdfState()
+  const releasedBytes = await page.run(async () => {
+    const frame = document.querySelector('.preview-drawer:not(.is-closing) iframe.preview-frame')
+    const src = String(frame.getAttribute('src') || '').split('#')[0]
+    if (!src.startsWith('blob:')) return { head: '', eof: false, size: 0 }
+    const bytes = new Uint8Array(await (await fetch(src)).arrayBuffer())
+    const text = new TextDecoder('latin1').decode(bytes)
+    return { head: text.slice(0, 8), eof: text.trimEnd().endsWith('%%EOF'), size: bytes.length }
+  })
+  // The wait is a state of the same drawer, not a different screen: once the
+  // body is complete the frame lands exactly where the ungated open put it.
+  const sameFrame = (a, b) => a && b
+    && ['left', 'top', 'width', 'height'].every((key) => Math.abs(a[key] - b[key]) < 1)
+  check('releasing the gate paints the complete PDF where the viewer always sits',
+    released.frame && released.progress === false && releasedBytes.head === '%PDF-1.4'
+    && releasedBytes.eof && releasedBytes.size === pdfBytes.length
+    && sameFrame(releasedState.frame, desktopPdf.frame),
+    JSON.stringify({ released, releasedBytes, frame: releasedState.frame, original: desktopPdf.frame }))
+  await closeGated()
+  const afterRelease = await page.run(() => ({ gate: window.__pdfGate.snapshot(), blob: Boolean(document.querySelector('iframe.preview-frame')) }))
+  check('a released transfer leaves no pending body and no stray frame',
+    afterRelease.gate.settled === 1 && afterRelease.gate.cancelled === 0 && afterRelease.gate.aborted === 0
+    && afterRelease.blob === false && page.failedRequests.length === 0,
+    JSON.stringify({ afterRelease, failed: page.failedRequests.slice(0, 3) }))
+
+  await openGatedPdf('chunked')
+  await page.run(() => window.__pdfGate.allow(96))
+  await page.waitFor("window.__pdfGate.snapshot().requests === 1")
+  await page.waitFor("document.querySelector('.preview-progress-detail')?.textContent.startsWith('已接收')", { label: 'the received-bytes line' })
+  const unknown = await gated()
+  check('without a Content-Length the bar stays indeterminate at real received bytes',
+    unknown.progress && unknown.frame === false && unknown.determinate === false
+    && unknown.indeterminate === true && unknown.ariaValueNow === null
+    && /已接收/.test(unknown.detail) && !/0%/.test(unknown.detail),
+    JSON.stringify(unknown))
+  await closeGated("window.__pdfGate.snapshot().aborted === 1 && window.__pdfGate.snapshot().settled === 1")
+  const firstAbort = await gated()
+  check('closing during an unknown-length transfer aborts that request',
+    firstAbort.panel === false && firstAbort.gate.requests === 1 && firstAbort.gate.aborted === 1,
+    JSON.stringify(firstAbort.gate))
+  await focusPdfRow()
+  await realKey('Enter', 'Enter', 13)
+  await page.waitFor("document.querySelector('.preview-drawer:not(.is-closing) .preview-progress')", { label: 'the reopened PDF progress surface' })
+  await page.waitFor("window.__pdfGate.snapshot().requests === 2")
+  await page.waitFor("document.querySelector('.preview-progress-detail')?.textContent === '正在接收…'", { label: 'the reopened PDF headers to arrive' })
+  const reopened = await gated()
+  check('a reopened PDF is not polluted by the aborted transfer',
+    reopened.progress && reopened.frame === false && reopened.title === '正在载入 PDF…'
+    && reopened.detail === '正在接收…' && reopened.detail !== unknown.detail,
+    JSON.stringify({ reopened, abortedDetail: unknown.detail }))
+  await page.run(() => window.__pdfGate.allow(48))
+  await page.waitFor("document.querySelector('.preview-progress-detail')?.textContent.startsWith('已接收')", { label: 'the received-bytes line' })
+  await closeGated("window.__pdfGate.snapshot().aborted === 2 && window.__pdfGate.snapshot().settled === 2")
+  const settledTwice = await gated()
+  check('the second abort settles too, leaving nothing hanging',
+    settledTwice.gate.aborted === 2 && settledTwice.gate.settled === 2, JSON.stringify(settledTwice.gate))
+  check('the gated checks left no console error or failed request',
+    page.consoleErrors.length === 0 && page.failedRequests.length === 0,
+    JSON.stringify({ console: page.consoleErrors.slice(0, 3), failed: page.failedRequests.slice(0, 3) }))
 
   // Phones: 390 and 320 CSS pixels. The frame may shrink, but it must never
   // sit outside the panel, and the document must not gain a sideways scroll.

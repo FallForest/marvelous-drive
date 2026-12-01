@@ -317,6 +317,81 @@ describe('download center', () => {
     assert.equal(center.tasks[0].state, 'done')
   })
 
+  it('starts every task synchronously without a limit and keeps saved handles', async () => {
+    const { entries, saveBlob } = saved()
+    const started = []
+    const center = createDownloadCenter({
+      saveBlob,
+      contentUrl: (id) => '/files/' + id + '/content',
+      fetchBlob: async (url, options) => {
+        started.push(url)
+        options.onProgress(4, 4)
+        return new Blob(['abcd'])
+      },
+    })
+    assert.equal(center.limit, null)
+    const handles = ['a.txt', 'b.txt', 'c.txt'].map((name) =>
+      center.start({ node: { id: name, name }, name }))
+    // No queue: every transfer is already in flight when start() returns.
+    assert.equal(started.length, 3)
+    for (const handle of handles) await handle.done
+    assert.equal(started.length, 3)
+    assert.equal(entries.length, 3)
+    assert.ok(center.tasks.every((task) => task.state === 'done'))
+  })
+
+  it('queues above the live limit, cancels a queued task without a request, and pumps on raise', async () => {
+    let requests = 0
+    // One release per started request: raising the limit starts the third task
+    // while the first is still in flight, and both have to be let go.
+    const releases = []
+    const center = createDownloadCenter({
+      limit: 1,
+      saveBlob: async () => {},
+      contentUrl: (id) => '/files/' + id + '/content',
+      fetchBlob: (url, options) => {
+        requests += 1
+        return new Promise((resolve, reject) => {
+          options.signal.addEventListener('abort', () => {
+            reject(Object.assign(new Error('已取消下载。'), { name: 'AbortError' }))
+          })
+          releases.push(() => resolve(new Blob(['ok'])))
+        })
+      },
+    })
+    assert.equal(center.limit, 1)
+    const first = center.start({ node: { id: 'a', name: 'a.bin' }, name: 'a.bin' })
+    const second = center.start({ node: { id: 'b', name: 'b.bin' }, name: 'b.bin' })
+    const third = center.start({ node: { id: 'c', name: 'c.bin' }, name: 'c.bin' })
+    assert.equal(requests, 1, 'only one task may send a request at limit 1')
+    assert.equal(second.task.state, 'queued')
+    assert.equal(third.task.state, 'queued')
+    const status = downloadStatus(second.task)
+    assert.equal(status.label, '排队中')
+    assert.equal(status.percent, null)
+    // A queued cancel settles at once, normally, and never touches the network.
+    second.cancel()
+    const canceled = await second.done
+    assert.equal(canceled.state, 'canceled')
+    assert.equal(canceled.error, null)
+    assert.equal(requests, 1)
+
+    // Raising the limit starts the queued task while the first is still running.
+    center.setLimit(2)
+    assert.equal(requests, 2)
+    // Lowering it again must not abort the two in flight.
+    center.setLimit(1)
+    assert.equal(requests, 2)
+    assert.equal(first.task.state !== 'canceled', true)
+    assert.equal(third.task.state !== 'canceled', true)
+    releases[0]()
+    await first.done
+    releases[1]()
+    await third.done
+    assert.equal(first.task.state, 'done')
+    assert.equal(third.task.state, 'done')
+  })
+
   it('a packaging cancel keeps the carrier the server already built', async () => {
     const center = createDownloadCenter({
       saveBlob: async () => {},
@@ -342,5 +417,166 @@ describe('download center', () => {
     const result = await handle.done
     assert.equal(result.state, 'canceled')
     assert.equal(result.carrier.id, 'zip-10')
+  })
+})
+
+describe('download center: the FIFO queue', () => {
+  /** A transport that stays in flight until the test releases it. */
+  const gateTransport = () => {
+    const gates = []
+    const urls = []
+    const fetchBlob = (url, options) => {
+      urls.push(url)
+      return new Promise((resolve, reject) => {
+        options.signal.addEventListener('abort', () => {
+          reject(Object.assign(new Error('已取消下载。'), { name: 'AbortError' }))
+        })
+        gates.push(() => resolve(new Blob(['ok'])))
+      })
+    }
+    return { fetchBlob, gates, urls }
+  }
+
+  it('reset() settles a queued task canceled and an old handle cannot revive it', async () => {
+    const { fetchBlob, urls, gates } = gateTransport()
+    const center = createDownloadCenter({
+      limit: 1,
+      fetchBlob,
+      saveBlob: async () => {},
+      contentUrl: (id) => '/files/' + id + '/content',
+    })
+    const live = center.start({ node: { id: 'live', name: 'live.bin' }, name: 'live.bin' })
+    const waiting = center.start({ node: { id: 'wait', name: 'wait.bin' }, name: 'wait.bin' })
+    assert.equal(waiting.task.state, 'queued')
+    assert.equal(urls.length, 1)
+
+    center.reset()
+    // The queued task is settled immediately instead of waiting for a slot.
+    const queued = await waiting.done
+    assert.equal(queued.state, 'canceled')
+    await live.done
+    assert.equal(urls.length, 1, 'a queued task never sent a request')
+    assert.equal(center.tasks.length, 0)
+
+    // A handle the caller still holds must not start a new attempt afterwards.
+    waiting.retry()
+    await Promise.resolve()
+    assert.equal(center.tasks.length, 0)
+    assert.equal(urls.length, 1)
+  })
+
+  it('sends a retried task to the back of the queue and runs it with a fresh attempt', async () => {
+    const { fetchBlob, urls, gates } = gateTransport()
+    const center = createDownloadCenter({
+      limit: 1,
+      fetchBlob,
+      saveBlob: async () => {},
+      contentUrl: (id) => '/files/' + id + '/content',
+    })
+    // A is running while B and C wait: B is canceled from the queue and then
+    // retried, so its retry has to queue behind C.
+    const first = center.start({ node: { id: 'a', name: 'a.bin' }, name: 'a.bin' })
+    const second = center.start({ node: { id: 'b', name: 'b.bin' }, name: 'b.bin' })
+    const third = center.start({ node: { id: 'c', name: 'c.bin' }, name: 'c.bin' })
+    assert.equal(urls.length, 1)
+    assert.equal(second.task.state, 'queued')
+    second.cancel()
+    await second.done
+    assert.equal(second.task.state, 'canceled')
+    second.retry()
+    assert.equal(second.task.state, 'queued', 'a retry must not jump the queued task')
+    assert.equal(second.task.settled, false)
+    assert.equal(center.tasks.length, 3)
+
+    gates[0]() // A finishes and frees the slot for the oldest queued task, C
+    await first.done
+    assert.equal(second.task.state, 'queued', 'the retried task still waits behind C')
+    assert.equal(third.task.state, 'starting', 'C, queued before the retry, runs first')
+    assert.deepEqual(urls, ['/files/a/content', '/files/c/content'])
+    gates[1]() // C finishes and frees the slot for B
+    await third.done
+    assert.equal(second.task.state, 'starting', 'the retry started with a fresh attempt')
+    assert.deepEqual(urls, ['/files/a/content', '/files/c/content', '/files/b/content'])
+    gates[2]()
+    await second.done
+    assert.equal(second.task.state, 'done')
+    assert.equal(urls.length, 3)
+  })
+
+  it('bounds the kept history to 12 successes even when a batch is enqueued at once', async () => {
+    const center = createDownloadCenter({
+      fetchBlob: async (url, options) => {
+        options.onProgress(3, 3)
+        return new Blob(['abc'])
+      },
+      saveBlob: async () => {},
+      contentUrl: (id) => '/files/' + id + '/content',
+    })
+    const handles = []
+    for (let index = 0; index < 20; index += 1) {
+      handles.push(center.start({ node: { id: 'n' + index, name: index + '.txt' }, name: index + '.txt' }))
+    }
+    for (const handle of handles) await handle.done
+    const done = center.tasks.filter((task) => task.state === 'done')
+    assert.equal(done.length, 12)
+    assert.equal(center.tasks.length, 12)
+  })
+
+  it('counts running and queued tasks separately in the panel summary', async () => {
+    const { fetchBlob, gates } = gateTransport()
+    const center = createDownloadCenter({
+      limit: 1,
+      fetchBlob,
+      saveBlob: async () => {},
+      contentUrl: (id) => '/files/' + id + '/content',
+    })
+    center.entry()
+    center.open()
+    const live = center.start({ node: { id: 'a', name: 'a.bin' }, name: 'a.bin' })
+    const queued = center.start({ node: { id: 'b', name: 'b.bin' }, name: 'b.bin' })
+    const summary = document.querySelector('.downloads .dl-summary').textContent
+    assert.match(summary, /1 个进行中/)
+    assert.match(summary, /1 个排队中/)
+
+    gates[0]()
+    await live.done
+    gates[1]()
+    await queued.done
+    assert.equal(document.querySelector('.downloads .dl-summary').textContent, '已全部交给浏览器保存')
+  })
+
+  it('spaces Blob deliveries by saveIntervalMs and skips the save on a waiting cancel', async () => {
+    const saves = []
+    const times = []
+    let clock = 20_000
+    const center = createDownloadCenter({
+      saveIntervalMs: 260,
+      now: () => clock,
+      // Real timers: each step advances the fake clock so the spacing is
+      // observable without sleeping 260 ms of wall time per hand-off.
+      setTimeout: (fn, ms) => setTimeout(() => { clock += ms; fn() }, 0),
+      fetchBlob: async () => new Blob(['x']),
+      saveBlob: async (blob, name) => {
+        times.push(clock)
+        saves.push(name)
+      },
+      contentUrl: (id) => '/files/' + id + '/content',
+    })
+    const names = ['a.txt', 'b.txt', 'c.txt']
+    const handles = names.map((name) => center.start({ node: { id: name, name }, name }))
+    for (const handle of handles) await handle.done
+    assert.equal(saves.length, 3)
+    for (let index = 1; index < times.length; index += 1) {
+      assert.ok(times[index] - times[index - 1] >= 260,
+        'two saves are at least 260 ms apart: ' + JSON.stringify(times))
+    }
+
+    // A task canceled while waiting for the delivery slot must never be saved.
+    const waitingSave = center.start({ node: { id: 'd', name: 'd.txt' }, name: 'd.txt' })
+    await Promise.resolve()
+    waitingSave.cancel()
+    const canceled = await waitingSave.done
+    assert.equal(canceled.state, 'canceled')
+    assert.equal(saves.length, 3, 'a canceled delivery is not handed to the browser')
   })
 })

@@ -29,7 +29,7 @@
 
 import { h, raw } from './dom.js';
 import { icon, bytes } from './format.js';
-import { fetchBlob, saveBlob, contentUrl, archiveDownloadUrl, saveDownloadStream } from './api.js';
+import { fetchBlob, saveBlob, contentUrl, archiveDownloadUrl, saveDownloadStream, request } from './api.js';
 import { registerPopup } from './focus.js';
 import { formatSpeed } from './upload.js';
 
@@ -37,6 +37,19 @@ import { formatSpeed } from './upload.js';
    paths share one set of status and length rules; it is re-exported here because
    this module is the download surface a page imports from. */
 export { saveDownloadStream };
+
+/**
+ * The most one private download may ever hold in memory.
+ *
+ * A page cannot promise a 2 GiB Blob: the tab would be killed before the save
+ * dialog appeared. The signed-in center therefore buffers nothing above this,
+ * and even a "small" target is fetched through fetchBlob's own maxBytes so a
+ * lying Content-Length or a chunked body is stopped at the same line.
+ */
+export const PRIVATE_BLOB_LIMIT = 64 * 1024 * 1024;
+
+/** The same-origin route a browser hand-off opens; the ticket is its only arg. */
+const DOWNLOAD_TICKET_PATH = '/api/v1/download-ticket';
 
 let counter = 0;
 
@@ -54,6 +67,20 @@ function isAbort(error) {
 function messageOf(error) {
   const text = error && error.message ? String(error.message).trim() : '';
   return text || '下载失败，请重试。';
+}
+
+/** A concurrency limit: a positive whole number, or null for "no queue". */
+function normalizeLimit(value) {
+  if (value === undefined || value === null) return null;
+  const number = Number(value);
+  if (!Number.isFinite(number) || number <= 0) return null;
+  return Math.floor(number);
+}
+
+/** A serial hand-off interval in ms; anything unusable disables the throttle. */
+function normalizeInterval(value) {
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? number : 0;
 }
 
 /** A carrier built by the archive-download registry instead of a real node. */
@@ -75,9 +102,62 @@ function carrierExpired(carrier, now) {
   return Number.isFinite(at) && at <= now;
 }
 
+/**
+ * Schedule one delayed step of the save throttle.
+ *
+ * It resolves even if the clock behind it never moves (a test may swap `now` for
+ * a fake and leave the real timers running): a serial hand-off must not hang.
+ */
+function sleep(ms, setTimeoutFn) {
+  const timer = setTimeoutFn || ((fn, delay) => setTimeout(fn, delay));
+  return new Promise((resolve) => timer(resolve, ms));
+}
+
 /** Remove every child: the fake DOM used by node --test has no replaceChildren. */
 function clearNode(el) {
   while (el.childNodes.length) el.removeChild(el.childNodes[0]);
+}
+
+/**
+ * Hand one ticket to the browser's own download machinery.
+ *
+ * A same-origin `<a download>` click sends the session and the same-origin
+ * cookies the ticket route expects, carries no bearer header this page would
+ * have to keep, and opens no URL the server supplied. The href is built here
+ * from a fixed path and an encoded ticket, so nothing else can steer it.
+ */
+function openNativeHandoff(ticket, filename) {
+  const link = document.createElement('a');
+  link.href = DOWNLOAD_TICKET_PATH + '?t=' + encodeURIComponent(String(ticket));
+  link.rel = 'noreferrer';
+  link.download = String(filename || 'download');
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+}
+
+/** A target the page must stop buffering: the browser can still save it. */
+function tooLarge() {
+  const error = new Error('文件超过在线下载上限，请使用浏览器自带的“另存为”直接下载。');
+  error.name = 'DownloadTooLargeError';
+  error.code = 'DOWNLOAD_TOO_LARGE';
+  return error;
+}
+
+/**
+ * Whether a node's own size says it cannot fit PRIVATE_BLOB_LIMIT.
+ *
+ * Only a real, non-negative number counts. A missing or unusable `size` is
+ * "unknown", never "small": the unknown path is safe for either, the small path
+ * is only honest with a number to compare.
+ */
+function knownOversize(size) {
+  return typeof size === 'number' && Number.isFinite(size) && size > PRIVATE_BLOB_LIMIT;
+}
+
+/** True when the node's own size is a number the page can trust and compare. */
+function knownSize(size) {
+  return typeof size === 'number' && Number.isFinite(size) && size >= 0;
 }
 
 /** Show or hide an element without relying on toggleAttribute. */
@@ -88,6 +168,7 @@ function setHidden(el, hidden) {
 
 /** The state word a task leads with. */
 const DOWNLOAD_STATE_LABEL = Object.freeze({
+  queued: '排队中',
   packaging: '正在打包',
   waiting: '准备保存',
   starting: '准备下载',
@@ -216,6 +297,11 @@ export function downloadStatus(task) {
   const total = Number.isFinite(t.total) && t.total >= 0 ? Number(t.total) : null;
   const speed = Number(t.speed) > 0 ? formatSpeed(t.speed) : '';
 
+  if (state === 'queued') {
+    // A queued task has not sent a request yet: nothing has moved, and a queued
+    // archive has not started packaging either. Never a guessed percentage.
+    return { label, detail: '等待其他下载完成 · 可以取消', percent: null };
+  }
   if (state === 'packaging') {
     const pack = packagingStatus(t.packagingProgress);
     if (pack) return { label, detail: pack.detail, percent: pack.percent };
@@ -247,6 +333,12 @@ export function downloadStatus(task) {
     return { label, detail: total !== null ? bytes(total) : '已收 ' + bytes(received), percent };
   }
   if (state === 'done') {
+    // The browser owns the bytes now. It reports no numbers back to this page,
+    // so the row says where to look and never invents a percentage: no synthetic
+    // total, no "已保存到磁盘" — that claim belongs to a real disk save.
+    if (t.nativeHandoff) {
+      return { label: '已交给浏览器', detail: '在浏览器下载列表查看进度', percent: null };
+    }
     // A streamed save already wrote the file: "交给浏览器保存" would be a lie.
     return {
       label: t.savedToDisk ? '已保存到磁盘' : label,
@@ -270,27 +362,75 @@ export function downloadStatus(task) {
  * `options.panelId` names the panel element. The drive keeps the default id, so
  * every existing entry point is unchanged; a second center on the same document
  * (the anonymous share page) passes its own id so two panels never share one.
+ *
+ * `options.limit` caps how many tasks actually move bytes at once. A center
+ * without one (the public share center, which must keep a save picker inside the
+ * click's user activation) stays unlimited and starts every task synchronously.
+ * Over the limit a task waits in the FIFO in state 'queued', where it holds no
+ * controller, sends no request and can still be canceled. `setLimit(n)` drains
+ * the queue immediately when raised; lowering it never aborts a live transfer,
+ * the excess simply keeps running and the queue waits for a free slot.
+ *
+ * `options.saveIntervalMs` spaces Blob hand-offs to the browser: two saveBlob
+ * calls are at least that far apart. Only the delivery is serialized — network
+ * concurrency still follows `limit` — and a cancel that lands during the wait
+ * resolves the task canceled without ever saving.
+ *
+ * `options.privateLargeDownloads` is the signed-in behavior switch, off for every
+ * other caller (the anonymous share page and every test build their own rules).
+ * When it is on, no attempt may buffer more than PRIVATE_BLOB_LIMIT:
+ *
+ *   - a file known to fit still goes through fetchBlob, with that cap enforced
+ *     both on Content-Length and on the counted bytes;
+ *   - a caller that already opened a disk picker for a known-large file passes
+ *     `spec.pickFile()`, and its bytes are streamed straight to that handle;
+ *   - everything else large or unknown (a batch, a ZIP, a browser without the
+ *     picker) is handed to the browser through a one-shot same-origin ticket, so
+ *     the page never sees the bytes at all.
  */
 export function createDownloadCenter(options) {
   const opts = options || {};
   const panelId = String(opts.panelId || 'downloads-panel');
+  const privateLargeDownloads = opts.privateLargeDownloads === true;
+  let limit = normalizeLimit(opts.limit);
+  const saveIntervalMs = normalizeInterval(opts.saveIntervalMs);
   const deps = {
     fetchBlob: opts.fetchBlob || fetchBlob,
     saveBlob: opts.saveBlob || saveBlob,
     saveDownloadStream: opts.saveDownloadStream || saveDownloadStream,
     contentUrl: opts.contentUrl || contentUrl,
     archiveDownloadUrl: opts.archiveDownloadUrl || archiveDownloadUrl,
+    request: opts.request || request,
+    openHandoff: opts.openHandoff || openNativeHandoff,
     now: opts.now || (() => Date.now()),
     setTimeout: opts.setTimeout || ((fn, ms) => setTimeout(fn, ms)),
     clearTimeout: opts.clearTimeout || ((handle) => clearTimeout(handle)),
     makeAbortController: opts.makeAbortController || (() => new AbortController()),
   };
 
+  /**
+   * The 传输设置 opener, when this center was given one.
+   *
+   * Only the private center gets this verb (through configureDownloadSettings()).
+   * The anonymous share page builds its own center without it, so a public
+   * visitor is never offered a setting that would only apply to this browser.
+   * The gear is therefore conditional: no function, no control at all.
+   */
+  let onOpenSettings = typeof opts.onOpenSettings === 'function' ? opts.onOpenSettings : null;
+  /** The header this center's gear belongs in, once the panel exists. */
+  let headEl = null;
+
   const tasks = [];
   const rows = new Map();
+  /** FIFO of Blob hand-offs waiting for the save interval (oldest first). */
+  const saveQueue = [];
+  let saveDraining = false;
   let panel = null;
   let listEl = null;
   let summaryEl = null;
+  let clearBtn = null;
+  /** The optional 传输设置 control, kept so the verb can be installed later. */
+  let settingsBtn = null;
   let entryState = null;
   let panelOpen = false;
   let setDirty = true;
@@ -298,18 +438,29 @@ export function createDownloadCenter(options) {
   let lastPaintAt = 0;
   let escapeBound = false;
   let destroyed = false;
+  /** Highest serial number handed out: gives every queued task a FIFO place. */
+  let nextSeq = 0;
+  /** Highest serial number that owns a running slot. */
+  let runningSeq = 0;
+  /** True while a pump loop decides which tasks start (see pump()). */
+  let pumping = false;
+  /** Serial number of the last Blob hand-off, and when it started (ms). */
+  let lastSaveAt = 0;
   /** Release for focus.js while the panel is open; null while it is closed. */
   let releasePopup = null;
 
   /* ── task lifecycle ───────────────────────────────────────────── */
 
   function start(spec) {
+    const seq = ++nextSeq;
     const task = {
       id: 'dl-' + deps.now().toString(36) + '-' + (++counter),
       name: String(spec.name || '下载'),
       kind: spec.kind === 'archive' ? 'archive' : 'file',
       // A caller-supplied transfer may have to prepare something before it can
       // move bytes; say so instead of "connecting" to a URL that is not fetched.
+      // Painted 'starting', then immediately the queue decides: 'queued' (waiting
+      // for a slot, no request yet) or this first state with a slot in hand.
       state: spec.prepare ? 'packaging' : (typeof spec.transfer === 'function' ? 'waiting' : 'starting'),
       phase: spec.prepare ? 'packaging' : 'transfer',
       received: 0,
@@ -324,48 +475,67 @@ export function createDownloadCenter(options) {
       waitingDetail: typeof spec.waitingDetail === 'string' ? spec.waitingDetail : '',
       /** True once an attempt saved its bytes itself (not through the browser). */
       savedToDisk: false,
+      /** True once this attempt handed the target to the browser by ticket. */
+      nativeHandoff: false,
       settled: false,
+      /** Set once reset()/destroy() forgot this task: it can never retry. */
+      dropped: false,
+      /** True once this attempt owns a concurrency slot. */
+      running: false,
+      /** FIFO position, never reused: a retry goes to the back of the queue. */
+      seq: 0,
       spec,
       controller: null,
       promise: null,
       cancel() {
+        // A queued task has not started: settle it now, with no request and no
+        // controller, exactly like a cancel of a live attempt.
+        if (task.settled) return false;
+        if (!task.running) {
+          settle(task);
+          return true;
+        }
         // A packaging request has no bytes to stop, but aborting its signal is
         // still what tells the artifact route to give up.
-        if (task.settled) return false;
         if (task.controller) task.controller.abort();
         return true;
       },
       retry() {
-        if (!task.settled) return task;
-        if (task.state !== 'failed' && task.state !== 'canceled') return task;
+        // Only a settled task retries, and only through the live center: a handle
+        // held across reset()/destroy() — or a row the history cap already
+        // dropped — must not resurrect an attempt.
+        if (!task.settled || destroyed || task.dropped || !tasks.includes(task)) return task;
+        // A done browser hand-off is the one settled success the user may ask
+        // for again from the same row: the page never held those bytes, so a
+        // fresh ticket is a new download rather than a second save of the same
+        // file. A real disk save or a Blob save did land, and is never restarted.
+        const restartable = task.state === 'done' && task.nativeHandoff;
+        if (task.state !== 'failed' && task.state !== 'canceled' && !restartable) return task;
         // A temporary carrier past its expiry can never be fetched again: drop
         // it before this attempt starts so it packages exactly once instead of
         // spending a round trip to be told the registry no longer has it. A
         // legacy carrier is a real node with no expiry, and is never touched.
+        // A carrier that is still alive is kept and only its ticket is minted
+        // again, so a native retry neither repackages nor drops the bytes.
         if (spec.prepare && isTemporaryCarrier(task.carrier) && carrierExpired(task.carrier, deps.now())) {
           task.carrier = null;
         }
-        task.promise = execute(task);
+        // A caller-owned picker re-opens its save dialog HERE, synchronously and
+        // before begin(): the retry may have to queue, and a queue turn would
+        // spend the click's user activation long before the picker could open.
+        if (typeof spec.prepareRetry === 'function') spec.prepareRetry();
+        begin(task);
         return task;
       },
     };
-    tasks.push(task);
     // Keep the list bounded: a page open for a week must not accumulate history
-    // the user cannot clear. Failed and active tasks are never dropped.
-    let pruned = false;
-    while (tasks.filter((item) => item.settled && item.state === 'done').length > 12) {
-      const oldest = tasks.find((item) => item.settled && item.state === 'done');
-      if (!oldest) break;
-      tasks.splice(tasks.indexOf(oldest), 1);
-      rows.delete(oldest.id);
-      pruned = true;
-    }
-    // Only a removal invalidates DOM order. A new task is appended, so the panel
-    // can add one row instead of rebuilding the list — which would detach the
-    // retry button a keyboard user may already be standing on.
-    if (pruned) setDirty = true;
-    publish(true);
-    task.promise = execute(task);
+    // the user cannot clear. Failed and active tasks are never dropped; below the
+    // cap nothing is touched, so a history block of 12 stays visible until the
+    // 13th begins (an old instance's long list is untouched until it grows).
+    // begin() trims the oldest success before this one can finish, so a batch
+    // enqueued in one go stays bounded too, not just one new file at a time.
+    tasks.push(task);
+    begin(task);
     // A batch opens the panel once (its first file) and then leaves it alone:
     // re-opening a panel the user closed once per file would be a fight.
     if (spec.reveal !== false) reveal();
@@ -380,7 +550,80 @@ export function createDownloadCenter(options) {
     return handle;
   }
 
-  async function execute(task) {
+  /**
+   * Every started task is settled exactly once per attempt.
+   *
+   * A task that never got a slot has no attempt to stop: it is canceled here,
+   * immediately, with the same result shape a live cancel produces, so a caller
+   * awaiting `done` is never left hanging and no request was ever sent.
+   */
+  function settle(task) {
+    task.settled = true;
+    task.state = 'canceled';
+    task.error = null;
+    task.message = '';
+    task.speed = 0;
+    task.running = false;
+    task.seq = 0;
+    task.controller = null;
+    publish(true);
+    const result = {
+      state: 'canceled', phase: task.phase, error: null, message: '',
+      carrier: task.carrier, task,
+    };
+    // Resolve the attempt's deferred if begin() created one (a canceled live
+    // attempt settles through this same function); otherwise the direct result
+    // promise is the handle's `done`.
+    if (typeof task.resolveAttempt === 'function') task.resolveAttempt(result);
+    else task.promise = Promise.resolve(result);
+    return result;
+  }
+
+  /** How many done entries may stay in the list. */
+  const HISTORY_LIMIT = 12;
+
+  function doneCount() {
+    let count = 0;
+    for (const task of tasks) if (task.settled && task.state === 'done') count += 1;
+    return count;
+  }
+
+  function dropOldestDone() {
+    const oldest = tasks.find((item) => item.settled && item.state === 'done');
+    if (!oldest) return false;
+    tasks.splice(tasks.indexOf(oldest), 1);
+    rows.delete(oldest.id);
+    setDirty = true;
+    return true;
+  }
+
+  /** Claim a slot for a queued task, in FIFO order. */
+  function run(task) {
+    task.running = true;
+    task.seq = ++runningSeq;
+    task.settled = false;
+    const resolveAttempt = task.resolveAttempt;
+    // The attempt owns this task's promise; resolving through the deferred set in
+    // begin() keeps a caller who already captured `handle.done` waiting on the
+    // attempt it was handed, even if a retry replaces the task's promise later.
+    execute(task).then((result) => {
+      if (typeof resolveAttempt === 'function') resolveAttempt(result);
+    }, () => {
+      if (typeof resolveAttempt === 'function') {
+        resolveAttempt({
+          state: task.state, phase: task.phase, error: task.error, message: task.message,
+          carrier: task.carrier, task,
+        });
+      }
+    });
+    publish(true);
+  }
+
+  /**
+   * Give a settled task a fresh attempt: reset the attempt-local row state,
+   * re-queue it and let the pump decide whether it starts now or waits.
+   */
+  function begin(task) {
     const spec = task.spec;
     task.error = null;
     task.message = '';
@@ -390,12 +633,72 @@ export function createDownloadCenter(options) {
     // The disk save flag belongs to one attempt: a failed streamed save retried
     // through a Blob must not still claim "已保存到磁盘".
     task.savedToDisk = false;
+    // A browser hand-off is per attempt too: a retry that buffers must not still
+    // paint "已交给浏览器" with no number behind it.
+    task.nativeHandoff = false;
     // A caller-owned transfer may have something to finish before its first
     // byte (a server-side pack, a disk picker); say so in its own words.
     task.waitingDetail = typeof spec.waitingDetail === 'string' ? spec.waitingDetail : '';
     // A retry is a new attempt: last attempt's packaging numbers must not be
     // painted over the new one before it reports anything of its own.
     task.packagingProgress = null;
+    task.controller = null;
+    task.running = false;
+    task.seq = ++nextSeq;
+    task.settled = false;
+    // One deferred per attempt: `handle.done` is readable while the task is still
+    // queued (promise not yet linked to a running execute) and always settles.
+    task.promise = new Promise((resolve) => { task.resolveAttempt = resolve; });
+    // A queued task says so, and shows no percentage: nothing was requested.
+    task.state = 'queued';
+    task.phase = spec.prepare ? 'packaging' : 'transfer';
+    // No limit (the shared/public center) keeps its synchronous contract: the
+    // transfer starts inside start()/retry(), before the caller gets the handle.
+    if (limit === null) {
+      run(task);
+      return;
+    }
+    publish(true);
+    pump();
+  }
+
+  /**
+   * Run as many queued tasks as the live limit allows.
+   *
+   * Lowering the limit never aborts anything: tasks already running keep their
+   * slot and the queue waits for one to settle. Raising it calls pump() through
+   * setLimit(), so the freed slots are used at once instead of waiting for the
+   * next completion.
+   */
+  function pump() {
+    // A run() that fails synchronously calls back into pump() through stop().
+    // Re-entering there would walk the queue from a second, older snapshot while
+    // this loop is still deciding; the guard lets the one live loop do the work.
+    if (pumping) return;
+    pumping = true;
+    try {
+      for (;;) {
+        if (limit !== null && tasks.filter((item) => item.running).length >= limit) return;
+        // Always pick the smallest queued seq from the CURRENT task list. A
+        // snapshot taken before the last run() may already be stale — a task in
+        // it can be settled or retried — and starting it again would double-run
+        // an attempt. A retry takes a fresh, higher seq, so it lands at the back.
+        let next = null;
+        for (const task of tasks) {
+          if (task.settled || task.running || !(task.seq > 0)) continue;
+          if (!next || task.seq < next.seq) next = task;
+        }
+        if (!next) return;
+        run(next);
+      }
+    } finally {
+      pumping = false;
+    }
+  }
+
+  /** One attempt. Its slot is released on every exit path, success or failure. */
+  async function execute(task) {
+    const spec = task.spec;
     task.settled = false;
     const controller = deps.makeAbortController();
     task.controller = controller;
@@ -415,7 +718,12 @@ export function createDownloadCenter(options) {
         task.message = messageOf(error);
       }
       task.speed = 0;
+      // Even an exit nobody asked for hands the slot back, so one failure cannot
+      // idle the rest of the queue.
+      task.running = false;
+      task.seq = 0;
       publish(true);
+      pump();
       return {
         state: task.state, phase: task.phase, error: task.error, message: task.message,
         carrier: task.carrier, task,
@@ -464,6 +772,88 @@ export function createDownloadCenter(options) {
       task.packagingProgress = packagingSnapshot(validated);
       publish(false);
     };
+
+    /**
+     * Forget a temporary carrier the registry no longer has.
+     *
+     * Called from every exit that can be told so — a fetch, and the ticket mint
+     * a native hand-off performs — so the next user retry packages it again
+     * instead of spending a round trip on a handle that is already gone. A
+     * cancel, an ordinary failure and a legacy carrier node are all untouched:
+     * their bytes are still there to reuse.
+     */
+    const dropUnavailableCarrier = (target, error) => {
+      if (isTemporaryCarrier(target) && error && error.code === 'ARCHIVE_DOWNLOAD_UNAVAILABLE') {
+        task.carrier = null;
+      }
+    };
+
+    /**
+     * Give one target to the browser through a one-shot same-origin ticket.
+     *
+     * Used for every target this page must not buffer: a known-large file whose
+     * picker is unavailable, and any unknown-size file or ZIP. The page never
+     * sees the bytes — it mints a ticket, clicks a same-origin anchor, and the
+     * browser downloads. `afterFetch` says the ticket replaces a Blob attempt
+     * that crossed the cap, so the row was already painting real bytes and has
+     * to drop them: the browser's numbers are not ours to show.
+     *
+     * Order matters: the ticket is minted first and the serial save gate is
+     * awaited after it, immediately before the click, so the anchors themselves
+     * stay `saveIntervalMs` apart even when the mint's latency differs. A cancel
+     * is checked after the mint and again after the gate: no late hand-off, and
+     * no browser request for a ticket nobody asked for anymore.
+     */
+    async function deliverNative(target, afterFetch) {
+      task.phase = 'deliver';
+      // The page holds no bytes of this target: every remaining step (minting a
+      // ticket, waiting for the delivery slot) moves nothing here, so the row is
+      // in 'waiting' with its own sentence from the mint through the gate. No
+      // 'saving' and no guessed percentage over work the browser will do.
+      task.state = 'waiting';
+      task.waitingDetail = '正在交给浏览器…';
+      task.total = null;
+      // A Blob attempt that crossed the cap already painted real bytes; those
+      // bytes are abandoned with it, so the waiting row starts again from zero.
+      if (afterFetch) task.received = 0;
+      publish(true);
+
+      // The mint comes first, then the same serial delivery gate a Blob save
+      // waits behind: the gate spaces the anchor clicks themselves, which a
+      // mint of unpredictable latency before it would not.
+      // Only the target's own kind and id: no bearer header is ever put on the
+      // anchor, and no server-supplied URL is ever opened.
+      const payload = await deps.request('/download-ticket', {
+        method: 'POST',
+        body: { kind: isTemporaryCarrier(target) ? 'archive' : 'file', id: target.id },
+        signal,
+      });
+      const ticket = payload && payload.ticket;
+      if (!ticket) throw new Error('服务器没有返回下载凭据。');
+      // A cancel or a new attempt that landed during the mint must not go on to
+      // wait for a slot: there is nothing left to hand over.
+      if (signal.aborted) throw abortError();
+      if (destroyed || task.settled || task.controller !== controller) throw abortError();
+      await waitForSaveSlot(task, controller, signal);
+      // The gate rejects on abort, but a settle can also land without it between
+      // the mint and the click: no ticket is ever opened for a dead attempt.
+      if (signal.aborted) throw abortError();
+      if (destroyed || task.settled || task.controller !== controller) throw abortError();
+
+      const filename = spec.filename || (target && target.name) || task.name;
+      // A synchronous click is the hand-off: from here the browser owns the
+      // download, so the slot is released at once and no further byte is asked
+      // for on this page. No onDelivered runs: a temporary ZIP belongs to the
+      // server's own TTL, not to this task's cleanup.
+      deps.openHandoff(String(ticket), filename);
+      task.nativeHandoff = true;
+      task.savedToDisk = false;
+      task.speed = 0;
+      task.state = 'done';
+      return finish(task, () => ({
+        state: 'done', error: null, message: '', carrier: task.carrier, task,
+      }));
+    }
 
     try {
       if (spec.prepare && !task.carrier) {
@@ -515,14 +905,14 @@ export function createDownloadCenter(options) {
         task.state = 'done';
         if (size !== null) task.total = size;
         task.received = task.total !== null ? task.total : task.received;
-        task.settled = true;
-        publish(true);
-        // Same release contract as a fetched delivery: the caller's cleanup runs
-        // only after the save really happened, off the task's own promise.
-        if (typeof spec.onDelivered === 'function') {
-          Promise.resolve().then(() => spec.onDelivered(task.carrier)).catch(() => {});
-        }
-        return { state: 'done', error: null, message: '', carrier: task.carrier, task };
+        return finish(task, () => {
+          // Same release contract as a fetched delivery: the caller's cleanup runs
+          // only after the save really happened, off the task's own promise.
+          if (typeof spec.onDelivered === 'function') {
+            Promise.resolve().then(() => spec.onDelivered(task.carrier)).catch(() => {});
+          }
+          return { state: 'done', error: null, message: '', carrier: task.carrier, task };
+        });
       }
 
       const target = task.carrier || spec.node;
@@ -545,7 +935,8 @@ export function createDownloadCenter(options) {
         throw new Error('找不到要下载的文件。');
       }
       // The private session's call shape is untouched: its options carry exactly
-      // the signal and listener they always did. A caller-built URL is the
+      // the signal and listener they always did, unless the private-large switch
+      // makes the same route bounded (see below). A caller-built URL is the
       // anonymous path, so it passes its auth intent and optional limit.
       const fetchOptions = { signal, onProgress: progress };
       if (direct) {
@@ -553,16 +944,78 @@ export function createDownloadCenter(options) {
         fetchOptions.auth = spec.auth !== false;
         if (spec.maxBytes !== undefined) fetchOptions.maxBytes = spec.maxBytes;
       }
+
+      // Only the signed-in center, only for its own node/carrier routes. A direct
+      // URL is the anonymous share path and keeps its own maxBytes rule.
+      const bounded = privateLargeDownloads && !direct;
+      const targetSize = target && target.size;
+      const knownLarge = bounded && knownOversize(targetSize);
+      const unknownSize = bounded && !knownSize(targetSize);
+
+      // A large single file whose picker the caller already opened on the click:
+      // its bytes go straight into that handle and never touch a Blob.
+      const pick = knownLarge && typeof spec.pickFile === 'function' ? spec.pickFile : null;
+      if (pick) {
+        task.state = 'waiting';
+        task.waitingDetail = '正在保存到磁盘…';
+        task.total = knownSize(targetSize) ? Number(targetSize) : null;
+        publish(true);
+        // Called with no await before it, exactly like the `transfer` contract,
+        // so a picker that still has to open keeps the click's user activation.
+        const handle = await pick();
+        if (signal.aborted) throw abortError();
+        // A picker that resolved without a file is a declined dialog, not a
+        // crash: the task settles canceled and stays retriable.
+        if (!handle) throw abortError();
+        task.state = 'transferring';
+        task.phase = 'transfer';
+        const written = await deps.saveDownloadStream(url, handle, { signal, onProgress: progress });
+        if (signal.aborted) throw abortError();
+        const size = written && Number.isFinite(written.size) ? Number(written.size) : task.received;
+        task.savedToDisk = true;
+        task.speed = 0;
+        task.state = 'done';
+        if (size !== null) task.total = size;
+        task.received = task.total !== null ? task.total : task.received;
+        return finish(task, () => {
+          if (typeof spec.onDelivered === 'function') {
+            Promise.resolve().then(() => spec.onDelivered(task.carrier)).catch(() => {});
+          }
+          return { state: 'done', error: null, message: '', carrier: task.carrier, task };
+        });
+      }
+
+      // A known-large or unknown-size private target is handed to the browser
+      // before any byte is fetched: buffering it is exactly what this switch
+      // exists to prevent. A known-small file still goes through fetchBlob below
+      // with the same cap enforced on its body.
+      if (knownLarge || unknownSize) return await deliverNative(target, false);
+
+      if (bounded) fetchOptions.maxBytes = PRIVATE_BLOB_LIMIT;
       let blob;
       try {
         blob = await deps.fetchBlob(url, fetchOptions);
       } catch (error) {
+        // A target that outgrew its declared size — or one whose size was
+        // unknown but arrived over the line — is not an ordinary transfer
+        // failure: the browser can still save it. Hand it off through the same
+        // ticket route, on the same terms as a known-large target.
+        if (bounded && error && error.code === 'DOWNLOAD_TOO_LARGE') {
+          try {
+            return await deliverNative(target, true);
+          } catch (handoffError) {
+            // The ticket mint can answer ARCHIVE_DOWNLOAD_UNAVAILABLE before the
+            // hand-off ever happens; that is still "the registry lost these
+            // bytes", so the carrier is forgotten on this path too instead of
+            // falling through to the outer catch with a dead handle.
+            dropUnavailableCarrier(target, handoffError);
+            throw handoffError;
+          }
+        }
         // The registry no longer has these bytes. Forget the carrier so the next
         // user retry builds it once more; a cancel and an ordinary transfer
         // failure both keep it, so those retries still reuse what exists.
-        if (isTemporaryCarrier(target) && error && error.code === 'ARCHIVE_DOWNLOAD_UNAVAILABLE') {
-          task.carrier = null;
-        }
+        dropUnavailableCarrier(target, error);
         throw error;
       }
       if (signal.aborted) throw abortError();
@@ -571,6 +1024,10 @@ export function createDownloadCenter(options) {
       task.state = 'saving';
       if (blob && Number.isFinite(blob.size)) task.received = Math.max(task.received, blob.size);
       publish(true);
+      // The serial hand-off gives two saveBlob calls the configured spacing. The
+      // cancel check is not paranoia: a user who cancels during the wait must not
+      // still be handed the file, even though its bytes already arrived.
+      await waitForSaveSlot(task, controller, signal);
       // A spec may name the file it wants saved; the private session keeps
       // using the node name, exactly as before.
       await deps.saveBlob(blob, spec.filename || (target && target.name) || task.name);
@@ -579,16 +1036,96 @@ export function createDownloadCenter(options) {
       if (blob && Number.isFinite(blob.size)) task.total = blob.size;
       task.received = task.total !== null ? task.total : task.received;
       task.speed = 0;
-      task.settled = true;
-      publish(true);
-      // Cleanup is the caller's business and this attempt already succeeded: run
-      // it in a microtask so a throwing or slow release cannot fail the task.
-      if (typeof spec.onDelivered === 'function') {
-        Promise.resolve().then(() => spec.onDelivered(task.carrier)).catch(() => {});
-      }
-      return { state: 'done', error: null, message: '', carrier: task.carrier, task };
+      return finish(task, () => {
+        // Cleanup is the caller's business and this attempt already succeeded: run
+        // it in a microtask so a throwing or slow release cannot fail the task.
+        if (typeof spec.onDelivered === 'function') {
+          Promise.resolve().then(() => spec.onDelivered(task.carrier)).catch(() => {});
+        }
+        return { state: 'done', error: null, message: '', carrier: task.carrier, task };
+      });
     } catch (error) {
+      // Every exit passes here: a ticket mint that reports the registry lost a
+      // temporary carrier (the native path this attempt just took) has to forget
+      // it exactly like the fetch path does, so the next retry packages again.
+      dropUnavailableCarrier(task.carrier || spec.node, error);
       return stop(error);
+    }
+  }
+
+  /**
+   * Mark one attempt done, release its slot and bound the history.
+   *
+   * Every success goes through here, so `running` is false the moment a caller
+   * awaits `done` and pump() can start the next queued file.
+   */
+  function finish(task, result) {
+    task.settled = true;
+    task.running = false;
+    task.seq = 0;
+    // This success is kept at the cost of the oldest one, so the list never grows
+    // past the cap even when a batch was enqueued in one go.
+    while (doneCount() > HISTORY_LIMIT && dropOldestDone());
+    publish(true);
+    pump();
+    return result();
+  }
+
+  /**
+   * Wait until two hand-offs to the browser are at least `saveIntervalMs` apart.
+   *
+   * Both deliveries pass here — a Blob save and a native ticket click — and a
+   * native attempt awaits it after its ticket is minted, so what is spaced is
+   * the click (and the saveBlob call), not the request that came before it.
+   *
+   * A strict FIFO of waiters, drained by one loop: a later arrival can never
+   * overtake an earlier one, and the spacing is measured from the moment the
+   * previous waiter was released (the very start of its saveBlob). A cancel
+   * during the wait removes the waiter and rejects it with AbortError, so the
+   * bytes are never handed to the browser. A caller's own disk save never
+   * reaches this path: it holds no Blob to deliver.
+   */
+  function waitForSaveSlot(task, controller, signal) {
+    if (!saveIntervalMs) return Promise.resolve();
+    const gate = { task, controller, signal };
+    gate.alive = () => !destroyed && !signal.aborted && !task.settled && task.controller === controller;
+    const done = new Promise((resolve, reject) => { gate.resolve = resolve; gate.reject = reject; });
+    const onAbort = () => {
+      const index = saveQueue.indexOf(gate);
+      if (index >= 0) saveQueue.splice(index, 1);
+      gate.reject(abortError());
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    saveQueue.push(gate);
+    drainSaveQueue();
+    return done.finally(() => signal.removeEventListener('abort', onAbort));
+  }
+
+  async function drainSaveQueue() {
+    if (saveDraining) return;
+    saveDraining = true;
+    try {
+      while (saveQueue.length) {
+        const gate = saveQueue[0];
+        if (!gate.alive()) {
+          saveQueue.shift();
+          gate.reject(abortError());
+          continue;
+        }
+        const wait = Math.max(0, lastSaveAt + saveIntervalMs - deps.now());
+        if (wait > 0) {
+          const before = deps.now();
+          await sleep(wait, deps.setTimeout);
+          // A clock that does not move (a test stub) must not spin forever: the
+          // wait was served, so this delivery is allowed to go ahead.
+          if (deps.now() > before) continue;
+        }
+        saveQueue.shift();
+        lastSaveAt = deps.now();
+        gate.resolve();
+      }
+    } finally {
+      saveDraining = false;
     }
   }
 
@@ -642,6 +1179,8 @@ export function createDownloadCenter(options) {
     // A canceled task is finished but still retriable from the panel, so the
     // entry keeps counting it: without that, canceling the last download made
     // the only way back look like there was nothing left on the page.
+    // A queued task counts as live: it is on its way and cancellable from the
+    // panel, and hiding it from the badge would make a stalled batch invisible.
     const badge = live.length || failed + canceled;
     if (badge) {
       entryState.count.textContent = String(badge);
@@ -719,11 +1258,13 @@ export function createDownloadCenter(options) {
     const live = liveTasks();
     const { done, failed, canceled } = counted();
     if (live.length) {
+      const queued = live.filter((task) => task.state === 'queued').length;
       const packaging = live.filter((task) => task.state === 'packaging').length;
-      const rest = live.length - packaging;
+      const rest = live.length - queued - packaging;
       const parts = [];
       if (packaging) parts.push(packaging + ' 个正在打包');
       if (rest) parts.push(rest + ' 个进行中');
+      if (queued) parts.push(queued + ' 个排队中');
       if (canceled) parts.push(canceled + ' 个已取消');
       return parts.join(' · ');
     }
@@ -796,14 +1337,25 @@ export function createDownloadCenter(options) {
     row.nameEl.textContent = task.name;
     row.stateEl.textContent = status.label;
     row.metaEl.textContent = status.detail;
+    // A done browser hand-off has no numbers of its own: the bytes — and their
+    // progress — belong to the browser's own download list now. The row keeps
+    // its text and hides the bar outright instead of leaving an empty slot with
+    // an inferred percentage or a sweeping spinner over work this page cannot see.
+    setHidden(row.bar, Boolean(task.nativeHandoff));
     row.cancelBtn.setAttribute('aria-label', '取消下载 ' + task.name);
-    row.retryBtn.setAttribute('aria-label', '重试下载 ' + task.name);
+    // A done hand-off can be asked for again from this same row; it is named
+    // "重新下载" because those bytes left the page and are fetched afresh, while
+    // a failed or canceled attempt keeps 重试. A real save (disk or Blob) is
+    // never restarted, so it offers no action at all.
+    const again = task.state === 'done' && Boolean(task.nativeHandoff);
+    row.retryBtn.setAttribute('aria-label', (again ? '重新下载 ' : '重试下载 ') + task.name);
+    row.retryBtn.setAttribute('title', again ? '重新下载' : '重试下载');
     setHidden(row.cancelBtn, task.settled);
-    setHidden(row.retryBtn, !(task.state === 'failed' || task.state === 'canceled'));
+    setHidden(row.retryBtn, !(task.state === 'failed' || task.state === 'canceled' || again));
 
     const percent = status.percent;
     const indeterminate = percent === null
-      && (task.state === 'waiting' || task.state === 'packaging' || task.state === 'starting'
+      && (task.state === 'queued' || task.state === 'waiting' || task.state === 'packaging' || task.state === 'starting'
         || task.state === 'transferring' || task.state === 'saving');
     row.bar.classList.toggle('is-indeterminate', indeterminate);
     row.bar.setAttribute('aria-valuetext', status.label + ' ' + status.detail);
@@ -814,6 +1366,62 @@ export function createDownloadCenter(options) {
 
   /* ── panel + entry chrome ─────────────────────────────────────── */
 
+  /**
+   * Place `node` immediately before `ref` inside `container`.
+   *
+   * Used only when the verb arrives after the panel was already built (the boot
+   * path passes the gear as a positional child instead). A real DOM has
+   * insertBefore; the lightweight test DOM does not, so the fallback rebuilds the
+   * order rather than appending — which would put the gear after 关闭下载面板.
+   */
+  function placeBefore(container, node, ref) {
+    if (typeof container.insertBefore === 'function') { container.insertBefore(node, ref); return; }
+    if (!ref || !ref.parentNode) { container.appendChild(node); return; }
+    const kids = Array.from(container.childNodes);
+    for (const kid of kids) container.removeChild(kid);
+    for (const kid of kids) {
+      if (kid === ref) container.appendChild(node);
+      container.appendChild(kid);
+    }
+  }
+
+  /**
+   * Make the header's gear match whether this center has a 传输设置 verb.
+   *
+   * A configured center builds it once, in place, before 清空已完成. Without a
+   * verb it is not present at all: createDownloadCenter() alone builds no such
+   * control. A late install on an already-built header is placed the same way.
+   */
+  function syncSettingsButton() {
+    if (!headEl || settingsBtn) return;
+    if (typeof onOpenSettings !== 'function') return;
+    settingsBtn = h('button', {
+      class: 'icon-btn',
+      attrs: { type: 'button', 'aria-label': '传输设置', title: '传输设置' },
+      html: icon('harddrive', 13),
+      on: { click: () => { if (typeof onOpenSettings === 'function') onOpenSettings(); } },
+    });
+    if (clearBtn) placeBefore(headEl, settingsBtn, clearBtn);
+    else headEl.appendChild(settingsBtn);
+  }
+
+  /**
+   * Install (or clear) the 传输设置 opener on this center.
+   *
+   * The shell is what owns the dialog, so it hands the verb down rather than
+   * this module importing the account menu's code. Passing null removes the
+   * control again — a signed-out page must not keep offering to save settings
+   * for nobody.
+   */
+  function installSettingsHandler(handler) {
+    onOpenSettings = typeof handler === 'function' ? handler : null;
+    if (onOpenSettings) syncSettingsButton();
+    else if (settingsBtn) {
+      if (settingsBtn.parentNode) settingsBtn.parentNode.removeChild(settingsBtn);
+      settingsBtn = null;
+    }
+  }
+
   function ensurePanel() {
     // A destroyed center must not resurrect itself: a late reveal() from a task
     // that finished after destroy() would otherwise re-add the panel and its
@@ -822,7 +1430,20 @@ export function createDownloadCenter(options) {
     if (panel) return panel;
     listEl = h('div', { class: 'dl-list', attrs: { role: 'list' } });
     summaryEl = h('span', { class: 'dl-summary', attrs: { role: 'status', 'aria-live': 'polite' } });
-    const clearBtn = h('button', {
+    // Same control, same gear, as the upload queue's header: one shortcut to the
+    // limits that decide how many of these rows may move at once. Built here,
+    // before the header, so it can be passed in at its exact position (before
+    // 清空已完成) instead of being moved afterwards; a center created without the
+    // verb simply has no such node.
+    settingsBtn = typeof onOpenSettings === 'function'
+      ? h('button', {
+        class: 'icon-btn',
+        attrs: { type: 'button', 'aria-label': '传输设置', title: '传输设置' },
+        html: icon('harddrive', 13),
+        on: { click: () => { if (typeof onOpenSettings === 'function') onOpenSettings(); } },
+      })
+      : null;
+    clearBtn = h('button', {
       class: 'icon-btn',
       attrs: { type: 'button', title: '清空已完成', 'aria-label': '清空已完成' },
       html: icon('trash', 13),
@@ -834,21 +1455,26 @@ export function createDownloadCenter(options) {
       html: icon('x', 14),
       on: { click: () => close() },
     });
+    headEl = h('header', { class: 'dl-head' },
+      raw(icon('download', 14)),
+      h('b', { text: '下载' }),
+      summaryEl,
+      h('span', { class: 'push' }),
+      settingsBtn,
+      clearBtn,
+      closeBtn,
+    );
     panel = h('section', {
       class: 'downloads',
       attrs: { id: panelId, 'aria-label': '下载任务', hidden: 'hidden' },
     },
-      h('header', { class: 'dl-head' },
-        raw(icon('download', 14)),
-        h('b', { text: '下载' }),
-        summaryEl,
-        h('span', { class: 'push' }),
-        clearBtn,
-        closeBtn,
-      ),
+      headEl,
       listEl,
     );
     document.body.appendChild(panel);
+    // The header is built without the gear; it is inserted before 清空已完成
+    // only now that the element exists, and only for a configured center.
+    syncSettingsButton();
     if (!escapeBound) {
       escapeBound = true;
       document.addEventListener('keydown', onEscape, true);
@@ -899,11 +1525,34 @@ export function createDownloadCenter(options) {
     if (entryState && !panelOpen) open();
   }
 
+  /**
+   * Cancel and settle every task, queued first, then drop them all.
+   *
+   * A queued task has no request to abort, so it is settled directly — its
+   * `done` still resolves canceled instead of waiting for a slot that will never
+   * come. A running one is aborted through its own controller. Either way the
+   * old task/handle objects are marked dropped, so a retry from a handle the
+   * caller still holds cannot start an attempt in a center that already forgot
+   * it.
+   */
+  function dropAllTasks() {
+    for (const task of tasks) {
+      task.dropped = true;
+      if (!task.settled) task.cancel();
+    }
+    // A running attempt settles in its own abort handler; the list itself is
+    // what the next session must not inherit, so it is emptied either way.
+    tasks.length = 0;
+    saveQueue.length = 0;
+  }
+
   function clearFinished() {
     let removed = false;
     for (let index = tasks.length - 1; index >= 0; index -= 1) {
       const task = tasks[index];
-      if (task.settled && task.state !== 'failed') {
+      // A queued task is not finished: clearing the list must not silently
+      // cancel work the user cannot see anymore without a row explaining it.
+      if (task.settled && task.state !== 'failed' && !task.running) {
         rows.delete(task.id);
         tasks.splice(index, 1);
         removed = true;
@@ -923,8 +1572,7 @@ export function createDownloadCenter(options) {
    * only fail against the new (absent) token anyway.
    */
   function reset() {
-    for (const task of tasks) if (!task.settled) task.cancel();
-    tasks.length = 0;
+    dropAllTasks();
     rows.clear();
     setDirty = true;
     // Clearing tasks alone leaves the old .dl-item children (and their file
@@ -975,10 +1623,7 @@ export function createDownloadCenter(options) {
   function destroy() {
     if (destroyed) return;
     destroyed = true;
-    for (const task of tasks) {
-      if (!task.settled) task.cancel();
-    }
-    tasks.length = 0;
+    dropAllTasks();
     rows.clear();
     cancelPaint();
     setDirty = true;
@@ -996,6 +1641,9 @@ export function createDownloadCenter(options) {
     panel = null;
     listEl = null;
     summaryEl = null;
+    headEl = null;
+    clearBtn = null;
+    settingsBtn = null;
   }
 
   return {
@@ -1008,7 +1656,27 @@ export function createDownloadCenter(options) {
     reset,
     destroy,
     tasks,
+    /** Current concurrency limit: a number, or null for "no queue". */
+    get limit() { return limit; },
+    /**
+     * Change the limit live. Raising it starts queued tasks immediately; lowering
+     * it never aborts a running transfer — the excess finishes and only the queue
+     * waits for a slot. null/0 restores the unlimited, synchronous path.
+     */
+    setLimit(next) {
+      limit = normalizeLimit(next);
+      if (limit === null) {
+        for (const task of tasks) {
+          if (!task.settled && !task.running && task.seq > 0) run(task);
+        }
+      } else {
+        pump();
+      }
+      publish(true);
+    },
     get openState() { return panelOpen; },
+    /** The shell installs the 传输设置 verb here; null removes the control. */
+    configureSettings: installSettingsHandler,
   };
 }
 
@@ -1016,8 +1684,42 @@ export function createDownloadCenter(options) {
    ZIP) shares the same list, so retrying one file never loses the others. */
 let shared = null;
 export function downloadCenter() {
-  if (!shared) shared = createDownloadCenter();
+  // The private center moves at most two files at once and hands one Blob to the
+  // browser at a time, at least 260 ms apart: a batch of small files used to fire
+  // a row of overlapping save prompts the browser could throttle or drop.
+  // It is also the only center with the private-large rules: this is the
+  // authenticated drive, so nothing above PRIVATE_BLOB_LIMIT may be buffered and
+  // a large or unknown target is handed to the browser instead.
+  if (!shared) {
+    shared = createDownloadCenter({
+      limit: 2, saveIntervalMs: 260, privateLargeDownloads: true,
+      // null until the shell configures it: the gear is simply absent then.
+      onOpenSettings: settingsHandler,
+    });
+  }
   return shared;
+}
+
+/**
+ * Hands the private center its 传输设置 opener.
+ *
+ * Called once at boot, BEFORE the first downloadCenter() call, so the control is
+ * already visible when the first download builds the panel and no re-render is
+ * needed. Kept as module state rather than a createDownloadCenter() option
+ * because the center itself is a lazy singleton: every entry point reaches the
+ * same instance, and only that one instance is meant to carry the control.
+ *
+ * createDownloadCenter(opts) called directly — which is what the anonymous share
+ * page does — never installs this verb and therefore has no such control.
+ */
+let settingsHandler = null;
+
+export function configureDownloadSettings(handler) {
+  settingsHandler = typeof handler === 'function' ? handler : null;
+  // Install on the existing instance when the shell has one by now (a test, or
+  // a later boot step); a not-yet-built center picks the verb up on creation.
+  if (shared && typeof shared.configureSettings === 'function') shared.configureSettings(settingsHandler);
+  return settingsHandler;
 }
 
 /** The compact entry the global topbar mounts. */

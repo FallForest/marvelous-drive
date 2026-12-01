@@ -1,5 +1,6 @@
 import {h} from './dom.js';
 import {routePath, ancestorPath} from './state.js';
+import {renderSelect} from './select.js';
 
 const KIND_OPTIONS = [
   ['', '全部类型'],
@@ -75,10 +76,6 @@ function localStartIso(value) {
   return Number.isNaN(date.getTime()) ? '' : date.toISOString();
 }
 
-function option(value, label, selected) {
-  return h('option', {value, selected}, label);
-}
-
 function field(label, control) {
   const isSearch = !!(control && control.type === 'search');
   return h(
@@ -121,23 +118,32 @@ export function renderSearchForm(ctx) {
     style: CONTROL_STYLE,
   });
 
-  const folderSelect = h(
-    'select',
-    {class: 'input', name: 'folderId', style: CONTROL_STYLE},
-    option('', '整个网盘', folderId === '' && !staleFolderId),
-    ...(staleFolderId
-      ? [option(staleFolderId, '当前文件夹（不在列表中）', folderId === '' && !!staleFolderId)]
-      : []),
-    ...folders.map((folder) => option(folder.id, folder.path, folder.id === folderId)),
-  );
-  folderSelect.value = folderId || staleFolderId;
+  // The app's own dropdown, not a <select>: the OS paints that popup, and this
+  // form sits on the darkest surface in the app. `name` and `.value` keep the
+  // submit handler below reading controls the way it read the native ones.
+  const folderSelect = renderSelect({
+    name: 'folderId',
+    className: 'search-select',
+    label: '文件夹',
+    value: folderId || staleFolderId,
+    align: 'start',
+    options: [
+      {value: '', label: '整个网盘'},
+      ...(staleFolderId
+        ? [{value: staleFolderId, label: '当前文件夹（不在列表中）'}]
+        : []),
+      ...folders.map((folder) => ({value: folder.id, label: folder.path})),
+    ],
+  });
 
-  const kindSelect = h(
-    'select',
-    {class: 'input', name: 'kind', style: CONTROL_STYLE},
-    ...KIND_OPTIONS.map(([value, label]) => option(value, label, value === kind)),
-  );
-  kindSelect.value = kind;
+  const kindSelect = renderSelect({
+    name: 'kind',
+    className: 'search-select',
+    label: '文件类型',
+    value: kind,
+    align: 'start',
+    options: KIND_OPTIONS.map(([value, label]) => ({value, label})),
+  });
 
   const updatedAfterInput = h('input', {
     class: 'input',
@@ -147,12 +153,14 @@ export function renderSearchForm(ctx) {
     style: CONTROL_STYLE,
   });
 
-  const scopeSelect = h(
-    'select',
-    {class: 'input', name: 'scope', style: CONTROL_STYLE},
-    ...SCOPE_OPTIONS.map(([value, label]) => option(value, label, value === scope)),
-  );
-  scopeSelect.value = scope;
+  const scopeSelect = renderSelect({
+    name: 'scope',
+    className: 'search-select',
+    label: '匹配方式',
+    value: scope,
+    align: 'start',
+    options: SCOPE_OPTIONS.map(([value, label]) => ({value, label})),
+  });
 
   const submitButton = h('button', {class: 'btn', type: 'submit'}, '搜索');
   const clearButton = h(

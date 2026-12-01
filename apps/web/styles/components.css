@@ -107,7 +107,14 @@
   transition:var(--transition-surface);
   transform-origin:center;
 }
+/* Inside a filter form the dropdown stands in for a text field, so it has to
+   be the same 30px box with the same border. It is a button, and a button's
+   default styles are not a field's — without this it sat 0px tall in a form
+   whose other controls are 30px. */
 .select:hover{background:var(--hover)}
+.select.search-select,.select.trash-select,.select.shares-select{
+  width:100%;min-width:0;max-width:100%;box-sizing:border-box;height:30px;
+}
 .select:active:not([disabled]){transform:scale(var(--press-scale));transition-duration:var(--duration-instant)}
 .select:focus-visible{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
 .select[aria-expanded="true"]{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}

@@ -26,6 +26,28 @@ export function closeTopLayer() {
   return true;
 }
 
+/**
+ * Close every open overlay, topmost first. Escape keeps using closeTopLayer(),
+ * which closes exactly one layer; this is for a whole-screen change such as an
+ * auth transition, where a drawer or dialog left over the account that just
+ * signed out must not stay above the next screen.
+ *
+ * Layers close through their own handles, so each onClose runs and does the
+ * real teardown (abort in-flight I/O, stop media, empty the body) instead of
+ * the nodes being removed from under it. The snapshot is taken once because a
+ * handle.close() unregisters itself as it runs: walking the live array would
+ * skip layers. A callback that throws is reported and then skipped — never
+ * retried — so one broken layer cannot spin here or keep auth from proceeding.
+ * Returns the number of layers it tried to close.
+ */
+export function closeAllLayers() {
+  const snapshot = layers.slice();
+  for (let index = snapshot.length - 1; index >= 0; index -= 1) {
+    try { snapshot[index].close(); } catch (error) { console.warn('[mdrive] overlay close failed', error); }
+  }
+  return snapshot.length;
+}
+
 
 /* ── toasts ───────────────────────────────────────────────────── */
 let toastHost = null;

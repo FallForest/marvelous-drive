@@ -35,6 +35,7 @@ import { toast, confirmDialog, copyText, withBusy } from './ui.js';
 import { api } from './api.js';
 import { openShareEditor, shareAbsoluteUrl, shareAvailability, shareSettingsLine } from './share-edit.js';
 import { sharesPagePath } from './route-data.js';
+import { renderSelect } from './select.js';
 import { isShareState, routePath } from './state.js';
 import { runtime } from './runtime.js';
 
@@ -42,7 +43,7 @@ import { runtime } from './runtime.js';
 const PAGE_SIZE = 50;
 
 /** Keep in step with the server's SHARE_QUERY_MAX; the field enforces it too. */
-export const SHARE_QUERY_MAX = 100;
+const SHARE_QUERY_MAX = 100;
 
 /* ── pure helpers (unit-testable without a DOM) ───────────────── */
 
@@ -52,18 +53,18 @@ export const SHARE_QUERY_MAX = 100;
  * Sliced rather than rejected: a hand-edited URL gets a normal page instead of
  * a 400, and the substring query stays bounded however the URL was built.
  */
-export function sharesQuery(route) {
+function sharesQuery(route) {
   return String((route && route.query) || '').trim().slice(0, SHARE_QUERY_MAX);
 }
 
 /** The effective-state filter ('active' / …), or '' for 全部状态. */
-export function sharesState(route) {
+function sharesState(route) {
   const state = route && route.state;
   return isShareState(state) ? state : '';
 }
 
 /** Whether anything is narrowing the owner's link list right now. */
-export function isSharesFilterActive(route) {
+function isSharesFilterActive(route) {
   return Boolean(sharesQuery(route) || sharesState(route));
 }
 
@@ -73,7 +74,7 @@ export function isSharesFilterActive(route) {
  * Delegates to routePath() instead of re-serializing, so the URL the form
  * pushes and the URL the shell rebuilds from a route object are the same code.
  */
-export function sharesFilterPath({ query = '', state = '' } = {}) {
+function sharesFilterPath({ query = '', state = '' } = {}) {
   return routePath({ name: 'shares', query: String(query || '').trim().slice(0, SHARE_QUERY_MAX), state });
 }
 
@@ -90,7 +91,7 @@ const SHARES_STATE_LABEL = {
  * It names both narrowings that are in effect so a filtered empty list cannot
  * read as "this account never shared anything".
  */
-export function sharesFilterEmptyText(route) {
+function sharesFilterEmptyText(route) {
   const term = sharesQuery(route);
   const state = SHARES_STATE_LABEL[sharesState(route)] || '';
   if (term && state) return '没有名称包含“' + term + '”且状态为「' + state + '」的分享链接。';
@@ -307,11 +308,6 @@ const FORM_STYLE = [
 const FIELD_STYLE = 'display:flex;flex-direction:column;gap:4px;min-width:0;box-sizing:border-box;';
 const CONTROL_STYLE = 'width:100%;min-width:0;max-width:100%;box-sizing:border-box;';
 
-/** One <option>, written as an attribute so markup and control agree on load. */
-function option(value, label, selected) {
-  return h('option', { attrs: { value, selected: selected ? true : null } }, label);
-}
-
 /**
  * The compact name + state filter above the list.
  *
@@ -375,13 +371,17 @@ function renderSharesFilter(ctx, initial) {
     style: CONTROL_STYLE,
   });
 
-  const select = h('select', {
-    class: 'input',
+  // The design system's dropdown, with the native form contract kept: `name`,
+  // `.value` and `change` are what the submit path and the shell's refocus
+  // logic already read.
+  const select = renderSelect({
     name: 'state',
-    attrs: { 'aria-label': '按链接状态筛选分享链接' },
-    style: CONTROL_STYLE,
-  }, ...STATE_OPTIONS.map(([value, label]) => option(value, label, value === state)));
-  select.value = state;
+    className: 'shares-select',
+    label: '按链接状态筛选分享链接',
+    value: state,
+    align: 'start',
+    options: STATE_OPTIONS.map(([value, label]) => ({ value, label })),
+  });
 
   const submit = h('button', { class: 'btn', attrs: { type: 'submit' } }, '筛选');
 

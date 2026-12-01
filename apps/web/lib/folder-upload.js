@@ -66,6 +66,24 @@ function throwIfAborted(signal) {
 }
 
 /**
+ * One aligned answer per bulk request item, or nothing at all.
+ *
+ * A bulk hook answers by position, so a short array would silently bind the
+ * wrong node to the wrong path and a non-array would look like "all absent".
+ * Both are protocol failures and must stop the read-only pass before any
+ * directory or file mutation, never be coerced into a partial comparison.
+ */
+function alignedNodes(nodes, expected, label) {
+  if (!Array.isArray(nodes)) {
+    throw new Error('lookupChildren 返回的' + label + '结果不是数组。')
+  }
+  if (nodes.length !== expected) {
+    throw new Error('lookupChildren 返回的' + label + '结果与请求数量不一致：期望 ' + expected + ' 项，实际 ' + nodes.length + ' 项。')
+  }
+  return nodes
+}
+
+/**
  * Running counts for one scan, reported as `{ stage: 'scan', name, files, dirs }`.
  *
  * A directory walk can never know how much is left — neither entry API reports a
@@ -189,17 +207,26 @@ export async function planFromDataTransfer(items, options = {}) {
  * therefore issues zero directory/file mutations. `lookupFolder` must only
  * read: it is called before anything is allowed to change.
  *
+ * `lookupChildren(lookups, { onProgress })` is the bulk form of that preflight.
+ * It receives aligned `{ parentId, name, kind: 'folder' }` items and resolves to
+ * an aligned array of `node | null`, one logical call per tree depth. It must
+ * only read as well. When both hooks are supplied the bulk one wins, and the
+ * `layout` stage counts the directories a call settles while it is in flight.
+ * The answer must be an array of exactly `items.length` entries: anything else
+ * throws before a single directory or file is mutated.
+ *
  * Files below a folder that could not be resolved yet carry
  * `pendingDestination: true` rather than a null `parentId`, so nothing can
  * accidentally target the upload root. After materialisation they are bound by
  * their path; a failed mkdir leaves them blocked.
  */
-export async function uploadPlan(plan, { parentId = null, createFolder, uploadFile, prepareFiles, lookupFolder, onFolder, onFile, onProgress, signal, concurrency = 1 }) {
+export async function uploadPlan(plan, { parentId = null, createFolder, uploadFile, prepareFiles, lookupFolder, lookupChildren, onFolder, onFile, onProgress, signal, concurrency = 1 }) {
   // Re-checked after every await: a cancel during one mkdir must stop the next
   // folder instead of finishing the skeleton first.
   const checkAbort = () => throwIfAborted(signal)
   const report = typeof onProgress === 'function' ? onProgress : null
-  const preflight = typeof lookupFolder === 'function'
+  const bulkPreflight = typeof lookupChildren === 'function'
+  const preflight = bulkPreflight || typeof lookupFolder === 'function'
   checkAbort()
   const folderIds = new Map([['', parentId]])
   const ordered = [...plan.dirs].sort((a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b))
@@ -208,6 +235,7 @@ export async function uploadPlan(plan, { parentId = null, createFolder, uploadFi
   // it is visited (depth-first order), so one lookup per directory resolves the
   // whole existing tree. A directory missing from the cloud is not looked up
   // again below itself: nothing can exist under a folder that does not exist.
+  // With a bulk hook the same rule becomes one logical call per depth.
   if (preflight) {
     const totalLayout = ordered.reduce((count, path) => count + (path === '' ? 0 : 1), 0)
     let doneLayout = 0
@@ -217,19 +245,84 @@ export async function uploadPlan(plan, { parentId = null, createFolder, uploadFi
       if (report) report({ stage: 'layout', done: doneLayout, total: totalLayout })
     }
     if (report && totalLayout) reportLayout()
-    for (const path of ordered) {
-      if (path === '') continue
-      checkAbort()
-      const slash = path.lastIndexOf('/')
-      const parentPath = slash === -1 ? '' : path.slice(0, slash)
-      const name = path.slice(slash + 1)
-      if (folderIds.has(parentPath)) {
-        const existing = await lookupFolder(folderIds.get(parentPath), name)
-        checkAbort()
-        if (existing && existing.id !== undefined && existing.id !== null) folderIds.set(path, existing.id)
+    if (bulkPreflight) {
+      // Group the sorted paths by depth so one bulk call resolves a whole level:
+      // every parent on the previous level is known by then, which is exactly
+      // what makes the per-level batching possible.
+      const byDepth = new Map()
+      for (const path of ordered) {
+        if (path === '') continue
+        const depth = path.split('/').length
+        if (!byDepth.has(depth)) byDepth.set(depth, [])
+        byDepth.get(depth).push(path)
       }
-      doneLayout += 1
-      reportLayout()
+      for (const depth of [...byDepth.keys()].sort((a, b) => a - b)) {
+        throwIfAborted(signal)
+        const group = byDepth.get(depth)
+        const items = []
+        const targets = []
+        for (const path of group) {
+          const slash = path.lastIndexOf('/')
+          const parentPath = slash === -1 ? '' : path.slice(0, slash)
+          // Only a directory whose parent was genuinely resolved can be looked
+          // up: a missing parent has no entry at all, so nothing can exist below
+          // it. A null parent is the upload target itself, exactly like
+          // `lookupFolder(null, name)`, so it is a real destination.
+          if (!folderIds.has(parentPath)) continue
+          items.push({ parentId: folderIds.get(parentPath), name: path.slice(slash + 1), kind: 'folder' })
+          targets.push(path)
+        }
+        if (!items.length) {
+          // Nothing was requested at this level, so nothing would settle; the
+          // skipped directories are still visited, just not looked up.
+          doneLayout += group.length
+          reportLayout()
+          continue
+        }
+        let settled = 0
+        const nodes = await lookupChildren(items, {
+          onProgress: (done, total) => {
+            throwIfAborted(signal)
+            // Never below what already settled: a repeated or lower callback
+            // must not rewind the baseline and let the same items count twice.
+            const ended = Math.min(items.length, Math.max(settled, Number(done) || 0))
+            const known = Number(total) || items.length
+            const advance = Math.max(0, ended - settled)
+            settled = ended
+            if (!advance) return
+            // Settled bulk items are directories really visited, even while the
+            // logical call is still in flight. Never past the planned total and
+            // never backwards: `doneLayout` only moves forward.
+            doneLayout = Math.min(totalLayout, doneLayout + advance)
+            if (report && known) reportLayout()
+          },
+        })
+        throwIfAborted(signal)
+        const aligned = alignedNodes(nodes, items.length, '目录')
+        for (let index = 0; index < targets.length; index += 1) {
+          const node = aligned[index]
+          if (node && node.id !== undefined && node.id !== null) folderIds.set(targets[index], node.id)
+        }
+        // The whole level is now visited, including the paths skipped below a
+        // missing parent: those were never looked up, but they still settled.
+        doneLayout = Math.min(totalLayout, doneLayout + (group.length - settled))
+        reportLayout()
+      }
+    } else {
+      for (const path of ordered) {
+        if (path === '') continue
+        checkAbort()
+        const slash = path.lastIndexOf('/')
+        const parentPath = slash === -1 ? '' : path.slice(0, slash)
+        const name = path.slice(slash + 1)
+        if (folderIds.has(parentPath)) {
+          const existing = await lookupFolder(folderIds.get(parentPath), name)
+          checkAbort()
+          if (existing && existing.id !== undefined && existing.id !== null) folderIds.set(path, existing.id)
+        }
+        doneLayout += 1
+        reportLayout()
+      }
     }
   }
 
@@ -325,6 +418,19 @@ export async function uploadPlan(plan, { parentId = null, createFolder, uploadFi
   let uploaded = 0
   let skipped = 0
   let unchanged = 0
+  let failed = 0
+  const total = plan.files.length
+  // Files, not bytes: one snapshot per settled file, plus one before the first
+  // worker starts. Concurrency only decides how many run at once, so a batch of
+  // 200 still reports its real total while the first bytes are in flight.
+  // `done` is derived from the outcome counters instead of tracked separately:
+  // a canceled batch can never leave `done` ahead of what really settled (a
+  // canceled last file used to show 100% while it was being canceled).
+  const reportTransfer = () => {
+    if (!report) return
+    report({ stage: 'transfer', total, done: uploaded + skipped + failed, uploaded, skipped, failed })
+  }
+  reportTransfer()
   let cursor = 0
   const worker = async () => {
     while (cursor < queue.length) {
@@ -337,14 +443,22 @@ export async function uploadPlan(plan, { parentId = null, createFolder, uploadFi
         if (entry.skip) {
           skipped += 1
           if (entry.unchanged) unchanged += 1
+          reportTransfer()
           if (onFile) onFile(entry, true)
           continue
         }
         await uploadFile(entry.file, entry.parentId, entry.options)
         uploaded += 1
+        reportTransfer()
         if (onFile) onFile(entry, true)
       } catch (error) {
         if (onFile) onFile(entry, false, error)
+        // A canceled batch does not settle this file: no counter moves, so a
+        // snapshot can never count the aborted file as processed or failed.
+        // The abort contract rethrows after the workers join below.
+        if (aborted(signal)) return
+        failed += 1
+        reportTransfer()
       }
     }
   }
@@ -369,8 +483,19 @@ export async function uploadPlan(plan, { parentId = null, createFolder, uploadFi
  * so it cannot hold a same-named file) are never listed and never hashed. They
  * still get the same prepared shape — `expectedVersion: 0`, a strategy and the
  * flags — and are bound to their real folder id after the mkdir.
+ *
+ * `lookupChildren(lookups, { onProgress })` replaces the per-directory
+ * `listFiles` walk. Lookups are `{ parentId, name, kind: 'file' }` for every
+ * non-blocked, non-pending entry that carries a resolved `parentId` (`null`
+ * being the upload target itself), and the resolved nodes are matched back by
+ * position: alignment is by request item, never by name, so a hook that answers
+ * `null` for an absent name still yields the exact existing node or nothing.
+ * When it is absent the old listing walk runs unchanged. A supplied hook reports
+ * the new `{ stage: 'file-metadata', done, total }` row (settled request items,
+ * so completed batches are included); the legacy `metadata` directory row stays
+ * exactly as it was for callers that pass no hook.
  */
-export async function prepareFolderFiles(entries, { listFiles, hashFile, chooseConflict, onProgress, signal } = {}) {
+export async function prepareFolderFiles(entries, { listFiles, hashFile, chooseConflict, lookupChildren, onProgress, signal } = {}) {
   // Re-checked after every await: a cancel during a listing or a hash must stop
   // the next piece of work, not let the whole tree finish first.
   const checkAbort = () => throwIfAborted(signal)
@@ -399,18 +524,73 @@ export async function prepareFolderFiles(entries, { listFiles, hashFile, chooseC
   const reportMetadata = () => {
     if (report) report({ stage: 'metadata', done: listedDirectories, total: totalDirectories })
   }
-  if (report && totalDirectories) reportMetadata()
-  for (const [key, targetParent] of parents) {
-    checkAbort()
-    const nodes = await listFiles(targetParent)
-    checkAbort()
-    const index = listings.get(key)
-    for (const node of nodes || []) {
-      // First match wins, exactly like the old per-file search did.
-      if (node && node.kind === 'file' && !index.has(node.name)) index.set(node.name, node)
+  const bulkLookup = typeof lookupChildren === 'function'
+
+  if (bulkLookup) {
+    // One aligned item per file: the destination does not have to be listed
+    // first, because the hook answers name-by-name for that parent.
+    const items = []
+    const targets = []
+    for (const entry of entries) {
+      if (entry.blocked || deferred(entry)) continue
+      // `null` is the upload target itself — a real destination, exactly like
+      // the old 'root' listing bucket. Only an unknown id has nothing to ask.
+      if (entry.parentId === undefined) continue
+      items.push({ parentId: entry.parentId, name: nameOf(entry), kind: 'file' })
+      targets.push(entry)
     }
-    listedDirectories += 1
-    reportMetadata()
+    const totalFiles = items.length
+    let batched = 0
+    const reportFileMetadata = () => {
+      if (report) report({ stage: 'file-metadata', done: batched, total: totalFiles })
+    }
+    if (report && totalFiles) reportFileMetadata()
+    if (items.length) {
+      const noteBatch = (done) => {
+        const ended = Math.max(0, Math.min(Number(done) || 0, items.length))
+        // Completed batches only: `done` counts settled request items and can
+        // never run past the real total or move backwards.
+        batched = Math.max(batched, ended)
+        if (report && batched > 0) reportFileMetadata()
+      }
+      const nodes = await lookupChildren(items, {
+        onProgress: (done) => { throwIfAborted(signal); noteBatch(done) },
+      })
+      throwIfAborted(signal)
+      const aligned = alignedNodes(nodes, items.length, '文件')
+      for (let index = 0; index < targets.length; index += 1) {
+        const entry = targets[index]
+        const node = aligned[index]
+        // Same rule as the old listing index: files only, first match wins, and
+        // an aligned node for a different folder is never borrowed.
+        if (!node || node.kind !== 'file') continue
+        if (node.parentId !== undefined && node.parentId !== null && node.parentId !== entry.parentId) continue
+        const key = entry.parentId || 'root'
+        let byName = listings.get(key)
+        if (!byName) {
+          byName = new Map()
+          listings.set(key, byName)
+        }
+        if (!byName.has(nameOf(entry))) byName.set(nameOf(entry), node)
+      }
+      // A returned answer settles every request item, even the ones the hook
+      // never ticked: the row must end at a real total, not mid-flight.
+      if (batched < items.length) { batched = items.length; if (report) reportFileMetadata() }
+    }
+  } else {
+    if (report && totalDirectories) reportMetadata()
+    for (const [key, targetParent] of parents) {
+      checkAbort()
+      const nodes = await listFiles(targetParent)
+      checkAbort()
+      const index = listings.get(key)
+      for (const node of nodes || []) {
+        // First match wins, exactly like the old per-file search did.
+        if (node && node.kind === 'file' && !index.has(node.name)) index.set(node.name, node)
+      }
+      listedDirectories += 1
+      reportMetadata()
+    }
   }
   const indexOf = (entry) => listings.get(entry.parentId || 'root') || new Map()
 

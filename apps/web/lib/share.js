@@ -19,10 +19,11 @@ import { h, raw, mount } from './dom.js';
 import { icon, fileKind, bytes, expiryLabel, kindIcon, formatDate, extension } from './format.js';
 import { dialog, drawer, toast, copyText, withBusy, confirmDialog } from './ui.js';
 import { renderSelect } from './select.js';
-import { api, request, fetchBlob, saveDownloadStream, sharedInfoUrl } from './api.js';
+import { api, request, fetchBlob, fetchTextPreview, saveDownloadStream, sharedInfoUrl } from './api.js';
 import { renderOffice } from './office-preview.js';
 import { createDownloadCenter } from './downloads.js';
 import { openShareEditor, shareAbsoluteUrl, shareAvailability, shareSettingsLine } from './share-edit.js';
+import { createPreviewProgress } from './preview-progress.js';
 
 /**
  * The absolute public URL of a share.
@@ -1116,7 +1117,13 @@ async function renderSharedPreview(host, node, token, password, kind, url) {
   const controller = new AbortController();
   previewRequests.set(host, controller);
   const current = () => previewRequests.get(host) === controller && !controller.signal.aborted;
-  mount(host, h('div', { class: 'empty' }, h('span', { class: 'spinner' }), h('p', { text: '正在载入预览…' })));
+  // Audio and video stay on native Range (their own network behaviour is not
+  // touched), so only the PDF branch has a wait to report. Everything else keeps
+  // the plain spinner it always had.
+  const pdf = kind === 'pdf';
+  const progress = pdf ? createPreviewProgress({ title: '正在载入 PDF…' }) : null;
+  mount(host, progress ? progress.el
+    : h('div', { class: 'empty' }, h('span', { class: 'spinner' }), h('p', { text: '正在载入预览…' })));
   const source = url || sharePreviewUrl(token, password);
   try {
     if (OFFICE_EXTENSIONS.has(extension(node.name))) {
@@ -1138,7 +1145,28 @@ async function renderSharedPreview(host, node, token, password, kind, url) {
       mount(host, media);
       return;
     }
-    const blob = await fetchBlob(source, { auth: false, signal: controller.signal });
+    // Text-like entries are read through the bounded prefix reader, before the
+    // Blob branch: a 500 MB log must never be downloaded in full to show a peek.
+    // The reader reuses this request's controller, so closing the reader aborts
+    // it, and auth:false keeps a drive session's bearer off a public link.
+    if (kind === 'markdown' || kind === 'text' || kind === 'code') {
+      const { text, truncated } = await fetchTextPreview(source, { auth: false, signal: controller.signal });
+      if (!current()) return;
+      mount(host, h('pre', {
+        class: 'preview-text',
+        text: truncated ? text + '\n\n……（已截断，仅显示前 2 MiB）' : text,
+      }));
+      return;
+    }
+    const blob = await fetchBlob(source, {
+      auth: false,
+      signal: controller.signal,
+      onProgress: progress ? (loaded, total) => {
+        // A report from a request that was replaced or closed must not repaint
+        // the surface that is now on screen.
+        if (current()) progress.update(loaded, total);
+      } : undefined,
+    });
     if (!current()) return;
     if (kind === 'image' || kind === 'pdf') {
       const objectUrl = URL.createObjectURL(blob);
@@ -1157,15 +1185,13 @@ async function renderSharedPreview(host, node, token, password, kind, url) {
       else mount(host, h('iframe', { class: 'preview-frame', attrs: { src: objectUrl, title: node.name } }));
       return;
     }
-    if (kind === 'markdown' || kind === 'text' || kind === 'code') {
-      const body = await blob.text();
-      if (!current()) return;
-      mount(host, h('pre', { class: 'preview-text', text: body }));
-      return;
-    }
     mount(host, h('p', { class: 'public-note', text: '该格式不支持在线预览，请下载后查看。' }));
   } catch (error) {
     if (!current()) return;
     mount(host, h('p', { class: 'public-note', text: (error && error.message) || '预览载入失败。' }));
+  } finally {
+    // The progress surface belongs to this attempt only: after the paint, the
+    // failure card or an abort it must never be updated again.
+    if (progress) progress.stop();
   }
 }

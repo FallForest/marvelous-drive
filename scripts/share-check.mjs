@@ -8,8 +8,8 @@
  *  writes the checkout's data/drive.db. That instance is pinned to DRIVE_STORAGE=local:
  *  a temp database alone does not isolate blob bytes, so without this an ambient
  *  object-store configuration would send the upload fixtures to a remote bucket. */
-import { mkdirSync, readFileSync } from 'node:fs'
-import { resolve, join } from 'node:path'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { startServer } from '../apps/server/test/helpers.js'
 import { runBrowserCheck, serverUrl, sleep } from './lib/browser.mjs'
 
@@ -19,8 +19,6 @@ const explicit = process.argv.includes('--server') || Boolean(process.env.MDRIVE
 if (!explicit) process.env.DRIVE_STORAGE = 'local'
 const temporary = explicit ? null : await startServer()
 const server = temporary ? new URL('http://127.0.0.1:' + temporary.port).origin : serverUrl()
-const downloadPath = resolve('.tmp/share-check-downloads-' + Date.now())
-mkdirSync(downloadPath, { recursive: true })
 
 // A public file is read in the full-viewport reader (a drawer appended to
 // <body>), no longer inside the 476px .public-card. These helpers locate the
@@ -83,6 +81,11 @@ const code = await runBrowserCheck({ title: 'Public share check', network: true 
     if (message.method === 'Browser.downloadProgress' && message.params.state === 'completed') completed.add(message.params.guid)
     return previousHandler(message)
   }
+  // The bytes Chrome saves land inside this run's owned profile, so the
+  // byte/content assertions below can read the exact file while the test is
+  // live and teardown removes it with the profile: no fixture survives a run.
+  // The path is absolute, because Chrome resolves a CDP download path itself.
+  const downloadPath = page.downloadDirectory()
   await page.send('Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath, eventsEnabled: true })
   // Public ZIPs fall back to the attachment anchor where the save picker is
   // missing: hide it in every document so the native download event is the one
@@ -476,14 +479,39 @@ const code = await runBrowserCheck({ title: 'Public share check', network: true 
     .then((payload) => payload.shares.some((share) => share.id === trashedViewer.id && share.state === 'trashed')))
 
   await page.navigate(server + '/shares', { settle: 900 })
-  await page.waitFor("document.querySelector('.shares-filter')", { timeout: 10000 })
-  // The real form: name + state, submitted the way Enter in the field does.
+  await page.waitFor("document.querySelector('.shares-filter [name=\"state\"]')", { timeout: 10000 })
+  // The filter is the design system's own dropdown, not a <select>: a button
+  // named `state` that opens the app menu. Drive it the way a user does — type
+  // the name, open the menu, pick a radio row — and let its change handler do
+  // the navigation; that is the real form contract, and reading `.value` off
+  // the trigger is what the form's own submit path reads.
   await page.run((term) => {
-    const form = document.querySelector('.shares-filter')
-    form.querySelector('input[name="q"]').value = term
-    form.querySelector('select[name="state"]').value = 'active'
-    form.requestSubmit()
+    document.querySelector('.shares-filter input[name="q"]').value = term
+    document.querySelector('.shares-filter [name="state"]').click()
   }, filterTag)
+  const menuSelector = '.menu:not(.is-closing)'
+  await page.waitFor("document.querySelector('" + menuSelector + "')", { timeout: 5000, label: 'the state menu' })
+  const stateMenu = await page.run((selector) => {
+    const menu = document.querySelector(selector)
+    return {
+      role: menu.getAttribute('role'),
+      items: [...menu.querySelectorAll('.menu-item')].map((item) => ({
+        role: item.getAttribute('role'),
+        checked: item.getAttribute('aria-checked'),
+        text: item.textContent.trim(),
+      })),
+    }
+  }, menuSelector)
+  check('the state filter opens a menu of radio items with the current state ticked',
+    stateMenu.role === 'menu' && stateMenu.items.length === 5
+      && stateMenu.items.every((item) => item.role === 'menuitemradio')
+      && stateMenu.items.some((item) => item.text === '全部状态' && item.checked === 'true'),
+    JSON.stringify(stateMenu))
+  await page.run((selector) => {
+    const item = [...document.querySelectorAll(selector + ' .menu-item')].find((node) => node.textContent.trim() === '有效')
+    if (!item) throw new Error('no 有效 row in the state menu')
+    item.click()
+  }, menuSelector)
   // Wait for the filtered *rows*, not just the URL: a navigation keeps the old
   // rows on screen for one paint, so "50 rows" alone would race the spinner.
   const filteredPage = `(() => {
@@ -493,14 +521,24 @@ const code = await runBrowserCheck({ title: 'Public share check', network: true 
       && rows.every((row) => row.querySelector('.share-state').textContent === '有效')
   })()`
   await page.waitFor(filteredPage, { timeout: 15000, label: 'the filtered first page' })
-  const filtered = await page.run((term) => ({
-    path: location.pathname + location.search,
-    total: document.querySelectorAll('.share-row[data-id]').length,
-    more: Boolean(document.querySelector('.share-more .btn')),
-    rowsMatch: [...document.querySelectorAll('.share-row[data-id]')].every((row) => row.querySelector('.share-row-title').textContent.includes(term)),
-    states: [...document.querySelectorAll('.share-row .share-state')].map((element) => element.textContent),
-  }), filterTag)
-  check('the real form filters by name + state before paging', filtered.total === 50 && filtered.more && filtered.rowsMatch, JSON.stringify(filtered))
+  const filtered = await page.run((term) => {
+    const control = document.querySelector('.shares-filter [name="state"]')
+    return {
+      path: location.pathname + location.search,
+      total: document.querySelectorAll('.share-row[data-id]').length,
+      more: Boolean(document.querySelector('.share-more .btn')),
+      rowsMatch: [...document.querySelectorAll('.share-row[data-id]')].every((row) => row.querySelector('.share-row-title').textContent.includes(term)),
+      states: [...document.querySelectorAll('.share-row .share-state')].map((element) => element.textContent),
+      stateValue: control ? control.value : null,
+      stateData: control ? control.getAttribute('data-value') : null,
+      stateLabel: control ? control.textContent.trim() : '',
+    }
+  }, filterTag)
+  check('the real menu filters by name + state before paging',
+    filtered.total === 50 && filtered.more && filtered.rowsMatch, JSON.stringify(filtered))
+  check('the state control reports the chosen state through its value',
+    filtered.stateValue === 'active' && filtered.stateData === 'active' && filtered.stateLabel.includes('有效'),
+    JSON.stringify({ value: filtered.stateValue, data: filtered.stateData, label: filtered.stateLabel }))
   check('the state filter selects only 有效 rows', filtered.states.every((text) => text === '有效'), JSON.stringify(filtered.states.slice(0, 3)))
   check('the filtered URL is the canonical name + state route',
     filtered.path === '/shares?q=' + encodeURIComponent(filterTag) + '&state=active', filtered.path)
@@ -641,14 +679,24 @@ const code = await runBrowserCheck({ title: 'Public share check', network: true 
   await page.run(() => document.querySelector('.trash-shares-link a').click())
   await page.waitFor("location.pathname === '/shares' && location.search.includes('state=trashed')", { timeout: 5000, label: 'the recycle-bin link to open the trashed filter' })
   await page.waitFor("document.querySelectorAll('.share-row[data-id]').length === 2", { timeout: 10000, label: 'the two trashed-source links' })
-  const viaTrash = await page.run(() => ({
-    path: location.pathname + location.search,
-    ids: [...document.querySelectorAll('.share-row[data-id]')].map((row) => row.dataset.id),
-    states: [...document.querySelectorAll('.share-row .share-state')].map((element) => element.textContent),
-    selected: (document.querySelector('.shares-filter select[name="state"]') || {}).value,
-  }))
+  const viaTrash = await page.run(() => {
+    const control = document.querySelector('.shares-filter [name="state"]')
+    return {
+      path: location.pathname + location.search,
+      ids: [...document.querySelectorAll('.share-row[data-id]')].map((row) => row.dataset.id),
+      states: [...document.querySelectorAll('.share-row .share-state')].map((element) => element.textContent),
+      // The custom dropdown keeps the native form contract: `.value` and
+      // `data-value` both answer with the effective state, and the label is
+      // what the trigger shows.
+      selected: control ? control.value : null,
+      selectedData: control ? control.getAttribute('data-value') : null,
+      selectedLabel: control ? control.textContent.trim() : '',
+    }
+  })
   check('the recycle-bin link opens the trashed filter with its state selected',
-    viaTrash.path === '/shares?state=trashed' && viaTrash.selected === 'trashed', JSON.stringify(viaTrash))
+    viaTrash.path === '/shares?state=trashed' && viaTrash.selected === 'trashed'
+      && viaTrash.selectedData === 'trashed' && viaTrash.selectedLabel.includes('文件在回收站'),
+    JSON.stringify(viaTrash))
   check('the trashed filter lists exactly the links whose source is in the bin',
     viaTrash.ids.length === 2 && viaTrash.ids.includes(trashedViewer.id) && viaTrash.ids.includes(trashedSpent.id)
       && viaTrash.states.every((text) => text === '文件在回收站'), JSON.stringify(viaTrash))
@@ -671,13 +719,18 @@ const code = await runBrowserCheck({ title: 'Public share check', network: true 
 
   await page.navigate(server + '/shares?state=trashed', { settle: 1200 })
   await page.waitFor("!document.querySelector('.share-row[data-id]')", { timeout: 10000, label: 'the restored links to leave the trashed filter' })
-  const afterRestore = await page.run(() => ({
-    rows: document.querySelectorAll('.share-row[data-id]').length,
-    filteredEmpty: Boolean(document.querySelector('.share-empty')),
-    selected: (document.querySelector('.shares-filter select[name="state"]') || {}).value,
-  }))
+  const afterRestore = await page.run(() => {
+    const control = document.querySelector('.shares-filter [name="state"]')
+    return {
+      rows: document.querySelectorAll('.share-row[data-id]').length,
+      filteredEmpty: Boolean(document.querySelector('.share-empty')),
+      selected: control ? control.value : null,
+      selectedData: control ? control.getAttribute('data-value') : null,
+    }
+  })
   check('a restored source leaves the trashed filter and the reload keeps that filter',
-    afterRestore.rows === 0 && afterRestore.filteredEmpty && afterRestore.selected === 'trashed', JSON.stringify(afterRestore))
+    afterRestore.rows === 0 && afterRestore.filteredEmpty
+      && afterRestore.selected === 'trashed' && afterRestore.selectedData === 'trashed', JSON.stringify(afterRestore))
 
   check('no uncaught browser errors', page.consoleErrors.length === 0, page.consoleErrors.join(' | '))
   check('no failed browser requests', page.failedRequests.length === 0, page.failedRequests.join(' | '))

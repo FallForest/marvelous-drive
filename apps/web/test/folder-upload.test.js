@@ -112,6 +112,48 @@ describe('uploadPlan', () => {
     assert.equal(result.total, 3);
   });
 
+  it('never counts an aborted file as processed or failed and still rejects', async () => {
+    const controller = new AbortController();
+    const snapshots = [];
+    const reports = [];
+    let release;
+    let entered;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const started = new Promise((resolve) => { entered = resolve; });
+    const run = uploadPlan(
+      { name: 'Cancel', dirs: new Set(['', 'Cancel']), files: [{ file: file('only.bin'), path: 'Cancel' }] },
+      {
+        signal: controller.signal,
+        createFolder: async () => ({ id: 'dir' }),
+        // One active transfer, gated so the batch abort lands while it is in
+        // flight — the reported "canceled last file shows 100%" case.
+        uploadFile: async () => {
+          entered();
+          await gate;
+          controller.abort();
+          throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+        },
+        onProgress: (snapshot) => { if (snapshot.stage === 'transfer') snapshots.push(snapshot); },
+        onFile: (entry, ok, error) => { reports.push({ name: entry.file.name, ok, error }); },
+      },
+    );
+    await started;
+    release();
+    await assert.rejects(run, { name: 'AbortError' });
+    // The per-file callback is preserved, but a canceled file is not a failure.
+    assert.deepEqual(reports.map((report) => report.name), ['only.bin']);
+    assert.equal(reports[0].ok, false);
+    assert.equal(reports[0].error.name, 'AbortError');
+    assert.ok(snapshots.length > 0);
+    for (const snapshot of snapshots) {
+      assert.equal(snapshot.done, 0, 'an aborted file is never processed');
+      assert.equal(snapshot.uploaded, 0);
+      assert.equal(snapshot.skipped, 0);
+      assert.equal(snapshot.failed, 0, 'a cancel is not an independent failure');
+      assert.equal(snapshot.total, 1);
+    }
+  });
+
   it('runs several files at once when asked, instead of one round trip each', async () => {
     const files = Array.from({ length: 6 }, (_, index) => ({ file: file('f' + index + '.bin'), path: 'Batch' }));
     let inFlight = 0;
@@ -564,5 +606,57 @@ describe('folder merge preflight', () => {
     assert.deepEqual(fake.calls.uploads, []);
     assert.equal(summary.failedFolders, 1);
     assert.equal(summary.uploaded, 0);
+  });
+});
+
+describe('bulk folder layout', () => {
+  // One level with a known folder and a missing one, plus a child under each.
+  // `Missing` resolves to null, so nothing may be looked up below it — but both
+  // of its paths are still visited and must be counted by the layout row.
+  const tree = () => ({
+    name: '',
+    dirs: new Set(['', 'Known', 'Missing', 'Known/child', 'Missing/child']),
+    files: [
+      { file: file('a.txt'), path: 'Known' },
+      { file: file('b.txt'), path: 'Missing' },
+    ],
+  });
+
+  it('counts paths skipped below a missing parent and ends at the real total', async () => {
+    const lookups = [];
+    const layouts = [];
+    const created = [];
+    const summary = await uploadPlan(tree(), {
+      parentId: 'root',
+      lookupChildren: async (items, { onProgress }) => {
+        lookups.push(...items.map((item) => item.parentId + '/' + item.name));
+        onProgress(1, items.length);
+        // Aligned with the request: `Missing` really is absent.
+        return items.map((item) => item.name === 'Known' ? { id: 'known-id', kind: 'folder', name: 'Known' } : null);
+      },
+      createFolder: async (parentId, name) => { created.push(parentId + '/' + name); return { id: 'new:' + name }; },
+      uploadFile: async () => {},
+      onProgress: (snapshot) => { if (snapshot.stage === 'layout') layouts.push(snapshot); },
+    });
+    // The missing branch is never queried again: only its own level was asked.
+    assert.deepEqual(lookups, ['root/Known', 'root/Missing', 'known-id/child']);
+    const last = layouts[layouts.length - 1];
+    assert.equal(last.total, 4);
+    assert.equal(last.done, last.total, 'every visited directory is counted, looked up or skipped');
+    assert.equal(summary.uploaded, 2);
+    assert.ok(created.includes('known-id/child'));
+  });
+
+  it('refuses a bulk answer that is not aligned with the request', async () => {
+    const created = [];
+    await assert.rejects(uploadPlan(tree(), {
+      parentId: 'root',
+      // Two directories requested at this level, one answer: silently binding
+      // it would compare — and then write — against the wrong folder.
+      lookupChildren: async () => [{ id: 'known-id', kind: 'folder', name: 'Known' }],
+      createFolder: async (parentId, name) => { created.push(parentId + '/' + name); return { id: 'new:' + name }; },
+      uploadFile: async () => { throw new Error('must not upload'); },
+    }), /lookupChildren/);
+    assert.deepEqual(created, [], 'a malformed answer mutates nothing');
   });
 });

@@ -386,6 +386,21 @@ body.is-moving .frow,body.is-moving .gcard{cursor:grabbing}
   color:var(--warning);background:var(--warning-soft);
 }
 .gcard.is-folder .gfolder-icon svg{width:20px;height:20px}
+/* A live folder may carry one cover photo. It replaces the icon inside the same
+   left media slot, which is sized here — before any bytes arrive — so the card
+   does not reflow when the image lands. 72x54 is a crop, never a full-width
+   band: no collage, no caption, no strip of empty image below the name. */
+.gcard.is-folder.has-cover{grid-template-columns:72px minmax(0,1fr)}
+.gcard.is-folder .gfolder-icon.has-cover{
+  width:72px;height:54px;overflow:hidden;
+  border-radius:var(--radius-sm);
+}
+/* Decorative: it never takes a pointer or a drag, and the card's own gesture
+   targets stay exactly where they were. object-fit keeps the 72x54 crop. */
+.gcard.is-folder .gfolder-icon.has-cover img{
+  display:block;width:100%;height:100%;object-fit:cover;
+  pointer-events:none;user-select:none;-webkit-user-drag:none;
+}
 .gcard.is-folder .gfolder-body{
   grid-column:2;grid-row:1;
   display:flex;flex-direction:column;gap:3px;min-width:0;
@@ -401,6 +416,15 @@ body.is-moving .frow,body.is-moving .gcard{cursor:grabbing}
   justify-self:end;height:22px;
 }
 .gcard.is-folder .card-pick{top:auto;left:12px;bottom:8px}
+/* The cover fills the icon cell, so there is no empty cell left under it for the
+   checkbox: it moves to the cover's top-left corner instead of enlarging the
+   card (which would add exactly the empty strip a folder card must not have).
+   A solid surface keeps it readable over any photo and still distinct from the
+   card's click target. */
+.gcard.is-folder.has-cover .card-pick{
+  top:7px;left:7px;bottom:auto;
+  background:var(--surface);box-shadow:0 1px 2px rgba(12,13,15,.35);
+}
 
 /* ═══ drop zone ════════════════════════════════════════════════ */
 .drop-overlay{
@@ -461,8 +485,9 @@ body.is-moving .frow,body.is-moving .gcard{cursor:grabbing}
   animation:motion-fade-in var(--duration-fast) var(--ease-standard) backwards;
 }
 /* ── picture zoom ────────────────────────────────────────────────
- * 100% is the fitted picture; the zoom layer only multiplies that box, so the
- * decoded bitmap is never re-fetched or re-decoded at a larger size. At fit the
+ * 100% is the fitted picture; zoom transform and pan stay independent of
+ * decoding that box, while the preview may refresh sufficient backing pixels
+ * for the current static photo on a deliberate zoom. At fit the
  * picture keeps the gallery's pan-y/pinch-zoom contract; once zoomed the frame
  * owns one-finger panning (touch-action:none) and the gallery swipe is disabled
  * in JS, so a drag can never page the gallery by accident. pinch-zoom is NOT
@@ -519,6 +544,51 @@ body.is-moving .frow,body.is-moving .gcard{cursor:grabbing}
 }
 .preview-media{max-width:100%;max-height:100%;object-fit:contain;border-radius:var(--radius-sm);background:var(--surface-2)}
 .preview-frame{width:100%;flex:1;min-height:0;border:0;background:#fff;border-radius:var(--radius-sm)}
+/* ── binary preview loading surface ──────────────────────────────
+ * A PDF/audio/video is fetched as a Blob before the frame or the native player
+ * can exist, so the wait is a first-class state (lib/preview-progress.js). It
+ * sits where the content will, in the drawer's own colours, and the bar is the
+ * browser's native <progress>: determinate while a trusted Content-Length is
+ * known, indeterminate (no value attribute) when it is not. */
+.preview-progress{
+  display:flex;flex-direction:column;align-items:stretch;justify-content:center;gap:10px;
+  width:min(100%,320px);margin:auto;padding:24px 22px;text-align:left;
+}
+.preview-progress-title{margin:0;font-size:var(--fs-sm);font-weight:600;color:var(--text-secondary);line-height:1.5}
+/* appearance:none is set once for both engines, then each engine is told how to
+   paint the track and the fill: a bare <progress> would show the UA's blue. */
+.preview-progress-bar{
+  appearance:none;-webkit-appearance:none;
+  width:100%;height:8px;border:0;border-radius:var(--radius-pill);
+  background:var(--surface-3);overflow:hidden;
+}
+.preview-progress-bar[hidden]{display:none}
+.preview-progress-bar::-webkit-progress-bar{background:var(--surface-3);border-radius:var(--radius-pill)}
+.preview-progress-bar::-webkit-progress-value{background:var(--accent);border-radius:var(--radius-pill)}
+.preview-progress-bar::-moz-progress-bar{background:var(--accent);border-radius:var(--radius-pill)}
+/* Without a value the engine paints its own sweep; the rules below replace it
+   with a band driven by the shared sweep keyframe, so the motion tokens stay in
+   charge of how fast it travels. */
+.preview-progress-bar:indeterminate{
+  background:linear-gradient(90deg,var(--surface-3) 0 55%,var(--accent) 55% 70%,var(--surface-3) 70%);
+  background-size:220% 100%;
+  animation:motion-progress-sweep var(--duration-loop) var(--ease-linear) infinite;
+}
+.preview-progress-bar:indeterminate::-webkit-progress-bar{background:transparent}
+.preview-progress-bar:indeterminate::-webkit-progress-value{background:transparent}
+.preview-progress-bar:indeterminate::-moz-progress-bar{background:transparent}
+.preview-progress-detail{
+  margin:0;font-size:var(--fs-xs);color:var(--text-faint);
+  font-variant-numeric:tabular-nums;line-height:1.5;overflow-wrap:anywhere;
+}
+@media (max-width:480px){
+  .preview-progress{padding:18px 16px}
+}
+@media (prefers-reduced-motion:reduce){
+  /* The state is information, not decoration: keep the two-tone band (it still
+     reads as "receiving, length unknown") and drop the travel. */
+  .preview-progress-bar:indeterminate{animation:none;background-size:100% 100%}
+}
 .preview-text{
   margin:0;padding:14px 16px;font-family:var(--font-mono);font-size:12px;line-height:1.65;
   color:var(--text-secondary);white-space:pre-wrap;word-break:break-word;tab-size:2;
@@ -806,7 +876,11 @@ body.is-moving .frow,body.is-moving .gcard{cursor:grabbing}
   .sel-bar{padding-inline:12px}
   .toolbar .seg-label{display:none}
   .list{padding:0 4px 24px}
+  /* Only the picture grid gets the narrower track; .grid.grid-folders (below)
+     outranks this rule, so a folder card keeps the 216px floor that fits a
+     72px cover and its name even at 320px. */
   .grid{padding:10px 12px 28px;grid-template-columns:repeat(auto-fill,minmax(132px,1fr))}
+  .grid.grid-folders{grid-template-columns:repeat(auto-fill,minmax(min(100%,216px),1fr))}
   .queue{right:10px;bottom:32px;width:min(432px,calc(100vw - 20px))}
   .toast-stack{right:10px;bottom:32px}
   .drawer{width:100vw}
@@ -862,6 +936,9 @@ body.is-moving .frow,body.is-moving .gcard{cursor:grabbing}
   .frow .more{width:26px;height:26px}
   .frow .more svg{width:15px;height:15px}
   .grid{padding:8px 8px 24px;grid-template-columns:repeat(auto-fill,minmax(112px,1fr));gap:8px}
+  /* 320px: the picture grid fits two 112px tracks, but a folder card needs the
+     cover plus a readable name — it keeps one column on the 216px floor. */
+  .grid.grid-folders{grid-template-columns:repeat(auto-fill,minmax(min(100%,216px),1fr))}
   .section-head{padding:12px 10px 4px}
   .queue{left:6px;right:6px;bottom:max(18px,env(safe-area-inset-bottom))}
   /* 320px: the panel spans the screen inside the 6px safe edge; the folded chip

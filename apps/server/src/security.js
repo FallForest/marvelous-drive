@@ -66,6 +66,84 @@ export function verifyToken(token) {
   } catch { return null }
 }
 
+/* ── native download tickets ─────────────────────────────────────────── */
+
+/**
+ * Short-lived, purpose-scoped tickets for `GET` attachment downloads opened by
+ * native clients that cannot send an Authorization header.
+ *
+ * The ticket is deliberately NOT a JWT: it has two base64url segments rather
+ * than three, carries no `sub`, and is signed with a key derived from the JWT
+ * secret under the distinct label `md-drive-native-download`. That keeps it
+ * useless as a login credential and outside the reach of `verifyToken`.
+ *
+ * `pdf-preview` is the one kind with a reading-length lifetime: a reader keeps
+ * issuing Range requests for as long as the document is open, while a download
+ * ticket only has to survive the hand-off. File and archive downloads keep the
+ * short window, and every kind still has the same strict shape — the lifetime
+ * is decided by the signed kind, never by the caller.
+ */
+const DOWNLOAD_TICKET_TTL_MS = 10 * 60 * 1000
+const PDF_PREVIEW_TICKET_TTL_MS = 30 * 60 * 1000
+const DOWNLOAD_TICKET_MAX_LENGTH = 4096
+const DOWNLOAD_KINDS = new Set(['file', 'archive', 'pdf-preview'])
+const DOWNLOAD_TICKET_KEYS = ['exp', 'hash', 'id', 'kind', 'userId', 'v']
+const BASE64URL_SHAPE = /^[A-Za-z0-9_-]+$/
+const base64urlShape = (value) => BASE64URL_SHAPE.test(value)
+
+const downloadKey = createHmac('sha256', secret).update('md-drive-native-download').digest()
+
+function downloadTicketField(value, name) {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 512) {
+    throw new TypeError(`signDownloadTicket: invalid ${name}`)
+  }
+  return value
+}
+
+export function signDownloadTicket({ userId, kind, id, hash } = {}) {
+  if (!DOWNLOAD_KINDS.has(kind)) throw new TypeError('signDownloadTicket: invalid kind')
+  const payload = {
+    v: 1,
+    userId: downloadTicketField(userId, 'userId'),
+    kind,
+    id: downloadTicketField(id, 'id'),
+    hash: downloadTicketField(hash, 'hash'),
+    exp: Date.now() + (kind === 'pdf-preview' ? PDF_PREVIEW_TICKET_TTL_MS : DOWNLOAD_TICKET_TTL_MS),
+  }
+  const body = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url')
+  const signature = createHmac('sha256', downloadKey).update(body).digest('base64url')
+  return `${body}.${signature}`
+}
+
+export function verifyDownloadTicket(ticket) {
+  try {
+    if (typeof ticket !== 'string') return null
+    if (ticket.length < 32 || ticket.length > DOWNLOAD_TICKET_MAX_LENGTH) return null
+    const parts = ticket.split('.')
+    if (parts.length !== 2) return null
+    const [body, signature] = parts
+    if (!base64urlShape(body) || !base64urlShape(signature)) return null
+
+    const expected = createHmac('sha256', downloadKey).update(body).digest()
+    const actual = Buffer.from(signature, 'base64url')
+    if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) return null
+
+    const payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'))
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null
+    if (Object.keys(payload).sort().join(',') !== DOWNLOAD_TICKET_KEYS.join(',')) return null
+    if (payload.v !== 1) return null
+    if (!DOWNLOAD_KINDS.has(payload.kind)) return null
+    if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp) || payload.exp <= Date.now()) return null
+    for (const name of ['userId', 'id', 'hash']) {
+      const value = payload[name]
+      if (typeof value !== 'string' || value.length === 0 || value.length > 512) return null
+    }
+    return { userId: payload.userId, kind: payload.kind, id: payload.id, hash: payload.hash }
+  } catch {
+    return null
+  }
+}
+
 export const randomId = () => randomBytes(16).toString('hex').replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5')
 export const randomToken = (bytes = 24) => randomBytes(bytes).toString('base64url')
 

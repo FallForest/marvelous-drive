@@ -545,3 +545,193 @@ describe('merge manifest', () => {
     assert.deepEqual(shared.json.nodes.map((node) => node.name), ['file-0', 'file-1', 'file-2', 'file-3', 'file-4', 'file-5', 'file-6', 'z-subfolder'])
   })
 })
+
+/**
+ * The merge preflight's batch child lookup.
+ *
+ * A merge asks, one level at a time, "what does the server already hold under
+ * these names?" in a single request. Two properties are the contract:
+ * `matches` answers `lookups` position for position — a name that is missing, of
+ * the wrong kind, or not visible to the caller all answer `null` in place — and
+ * each lookup is scoped by the parent it names. A folder shared with a member is
+ * readable; the caller's root is only their own namespace; a revocation takes the
+ * folder away again while root stays private. The SQL underneath is one statement
+ * shared by the browser and the CLI, so the contract is pinned here at the HTTP
+ * boundary a client actually sees.
+ */
+describe('merge children lookup', () => {
+  let box, exact, report, folderNamed, rootExact, reader, stranger
+
+  const mergeChildren = (body, token = owner.token) => api('POST', '/api/v1/nodes/merge-children', { token, body })
+  const make = async (name, kind = 'file', parentId = null) => {
+    const response = await api('POST', '/api/v1/nodes', { token: owner.token, body: { name, kind, parentId } })
+    assert.equal(response.status, 201, response.text)
+    return response.json.node
+  }
+  const register = async () => (await api('POST', '/api/v1/auth/register', { body: { email: uniqueEmail(), password: 'merge children password' } })).json
+
+  before(async () => {
+    reader = await register()
+    stranger = await register()
+    box = await make('mc-box', 'folder')
+    exact = await make('mc-exact.txt', 'file', box.id)
+    // Stored collapsed to one space; the lookup below sends it back with more.
+    report = await make('mc-report  two.txt', 'file', box.id)
+    folderNamed = await make('mc-folder', 'folder', box.id)
+    // The same name at the root is a different node, so a lookup can be shown to
+    // resolve inside the parent it named rather than anywhere in the tree.
+    rootExact = await make('mc-exact.txt', 'file')
+  })
+
+  it('resolves exact and normalized names per parent and keeps misses and duplicates in order', async () => {
+    const lookups = [
+      { parentId: box.id, name: 'mc-exact.txt', kind: 'file' },
+      { parentId: box.id, name: '  mc-missing.txt  ', kind: 'file' },
+      { parentId: box.id, name: '  mc-report   two.txt  ', kind: 'file' },
+      // The stored row is a folder: the same name with kind 'file' is a miss.
+      { parentId: box.id, name: 'mc-folder', kind: 'file' },
+      { parentId: box.id, name: 'mc-folder', kind: 'folder' },
+      { parentId: null, name: 'mc-exact.txt', kind: 'file' },
+      { parentId: box.id, name: 'mc-exact.txt', kind: 'file' },
+      // A child's name does not resolve at the root, and vice versa.
+      { parentId: null, name: 'mc-report two.txt', kind: 'file' },
+      { parentId: null, name: 'mc-missing.txt', kind: 'file' },
+      { parentId: box.id, name: 'MC-EXACT.TXT', kind: 'file' },
+      { parentId: null, name: 'mc-exact.txt', kind: 'file' },
+      { parentId: box.id, name: 'mc-missing.txt', kind: 'file' },
+    ]
+    const response = await mergeChildren({ lookups })
+    assert.equal(response.status, 200, response.text)
+    assert.deepEqual(Object.keys(response.json), ['matches'])
+    const matches = response.json.matches
+    assert.equal(matches.length, lookups.length, 'one answer per lookup, in the order asked')
+    assert.deepEqual(matches.map((match) => match?.id ?? null), [
+      exact.id, null, report.id, null, folderNamed.id, rootExact.id,
+      exact.id, null, null, null, rootExact.id, null,
+    ])
+    // Duplicates repeat the same row instead of collapsing: position i answers
+    // lookups[i] and nothing else, so a client can zip the two arrays.
+    assert.deepEqual(matches[6], matches[0])
+    assert.deepEqual(matches[10], matches[5])
+    assert.deepEqual(matches[0], {
+      id: exact.id, parentId: box.id, kind: 'file', name: 'mc-exact.txt', size: 0, blobHash: null, version: 1,
+    })
+    assert.deepEqual(matches[2], {
+      id: report.id, parentId: box.id, kind: 'file', name: 'mc-report two.txt', size: 0, blobHash: null, version: 1,
+    })
+    assert.deepEqual(matches[4], {
+      id: folderNamed.id, parentId: box.id, kind: 'folder', name: 'mc-folder', size: 0, blobHash: null, version: 1,
+    })
+    // Root is null, and the node it names carries parentId null rather than the
+    // string 'root' the listing route also accepts.
+    assert.deepEqual(matches[5], {
+      id: rootExact.id, parentId: null, kind: 'file', name: 'mc-exact.txt', size: 0, blobHash: null, version: 1,
+    })
+    // A miss is null, never {} or an empty row.
+    for (const index of [1, 3, 7, 8, 9, 11]) assert.equal(matches[index], null, lookups[index].name)
+    // The compact shape is exactly the merge manifest's, so a client diffs both
+    // with one comparison.
+    assert.deepEqual(Object.keys(matches[0]).sort(), ['blobHash', 'id', 'kind', 'name', 'parentId', 'size', 'version'])
+  })
+
+  it('rejects malformed lookups and the 257th entry, and never widens a lookup past its parent', async () => {
+    const valid = { parentId: null, name: 'mc-missing.txt', kind: 'file' }
+    const anonymous = await mergeChildren({ lookups: [valid] }, null)
+    assert.equal(anonymous.status, 401, anonymous.text)
+    assert.equal(anonymous.json.error.code, 'UNAUTHENTICATED')
+
+    const invalid = [
+      ['a non-array lookups', { lookups: 'nope' }],
+      ['an object lookups', { lookups: {} }],
+      ['a missing lookups', {}],
+      ['an empty lookups', { lookups: [] }],
+      ['a null entry', { lookups: [null] }],
+      ['an array entry', { lookups: [[]] }],
+      ['a string entry', { lookups: ['mc-exact.txt'] }],
+      ['a missing parentId', { lookups: [{ name: 'a', kind: 'file' }] }],
+      ['an empty parentId', { lookups: [{ parentId: '', name: 'a', kind: 'file' }] }],
+      ['a numeric parentId', { lookups: [{ parentId: 42, name: 'a', kind: 'file' }] }],
+      ['an over-long parentId', { lookups: [{ parentId: 'x'.repeat(129), name: 'a', kind: 'file' }] }],
+      ['an unknown kind', { lookups: [{ parentId: null, name: 'a', kind: 'image' }] }],
+      ['a missing kind', { lookups: [{ parentId: null, name: 'a' }] }],
+      ['a numeric name', { lookups: [{ parentId: null, name: 5, kind: 'file' }] }],
+      ['a null name', { lookups: [{ parentId: null, name: null, kind: 'file' }] }],
+      ['a blank name', { lookups: [{ parentId: null, name: '   ', kind: 'file' }] }],
+      ['the reserved name .', { lookups: [{ parentId: null, name: '.', kind: 'file' }] }],
+      ['a slash in a name', { lookups: [{ parentId: null, name: 'a/b.txt', kind: 'file' }] }],
+      ['a control character in a name', { lookups: [{ parentId: null, name: 'a\u0000b', kind: 'file' }] }],
+      ['a name over 255 characters', { lookups: [{ parentId: null, name: 'x'.repeat(256), kind: 'file' }] }],
+      // One bad entry rejects the whole batch: no partial matches are answered.
+      ['a later invalid entry', { lookups: [valid, { parentId: box.id, name: 'a', kind: 'sideways' }] }],
+      ['257 lookups', { lookups: Array.from({ length: 257 }, (_, index) => ({ parentId: null, name: 'mc-over-' + index, kind: 'file' })) }],
+      ['a JSON array body', []],
+    ]
+    for (const [label, body] of invalid) {
+      const response = await mergeChildren(body)
+      assert.equal(response.status, 400, label + ': ' + response.text)
+      assert.equal(response.json.error.code, 'INVALID_INPUT', label)
+    }
+    const notJson = await api('POST', '/api/v1/nodes/merge-children', { token: owner.token, body: '{', raw: true })
+    assert.equal(notJson.status, 400, notJson.text)
+    assert.equal(notJson.json.error.code, 'INVALID_INPUT')
+
+    // The boundary is inclusive: 256 lookups are answered (all null here, since
+    // none of the names exist), and a 255-character name is legal but misses.
+    const atCap = Array.from({ length: 256 }, (_, index) => ({ parentId: null, name: 'mc-cap-' + index, kind: 'file' }))
+    const capped = await mergeChildren({ lookups: atCap })
+    assert.equal(capped.status, 200, capped.text)
+    assert.equal(capped.json.matches.length, 256)
+    assert.ok(capped.json.matches.every((match) => match === null))
+    const longName = await mergeChildren({ lookups: [{ parentId: box.id, name: 'x'.repeat(255), kind: 'file' }] })
+    assert.equal(longName.status, 200, longName.text)
+    assert.deepEqual(longName.json.matches, [null])
+    const longId = await mergeChildren({ lookups: [{ parentId: 'x'.repeat(128), name: 'a', kind: 'file' }] })
+    assert.equal(longId.status, 404, 'a well-formed id that names nothing is a 404, not a 400')
+
+    // A parent is authorised before anything is resolved. An account that never
+    // joined cannot precheck the folder; a file is not a folder; a trashed
+    // folder is gone.
+    const foreign = await mergeChildren({ lookups: [{ parentId: box.id, name: 'mc-exact.txt', kind: 'file' }] }, stranger.token)
+    assert.equal(foreign.status, 404, foreign.text)
+    const notFolder = await mergeChildren({ lookups: [{ parentId: exact.id, name: 'mc-exact.txt', kind: 'file' }] })
+    assert.equal(notFolder.status, 400)
+    assert.equal(notFolder.json.error.code, 'NOT_FOLDER')
+    const gone = await make('mc-gone', 'folder')
+    await make('mc-gone-child.txt', 'file', gone.id)
+    assert.equal((await api('DELETE', '/api/v1/nodes/' + gone.id, { token: owner.token })).status, 200)
+    const deleted = await mergeChildren({ lookups: [{ parentId: gone.id, name: 'mc-gone-child.txt', kind: 'file' }] })
+    assert.equal(deleted.status, 404, deleted.text)
+
+    // Within a shared folder visibility is the folder's: the new member resolves
+    // the owner's child. Root does not follow — a member's root is its own drive,
+    // so the owner's root names stay null for it, and for a stranger.
+    const { addMember } = await import('../src/workspaces.js')
+    addMember(owner.user.workspace.id, reader.user.id, 'member')
+    const shared = await mergeChildren({ lookups: [{ parentId: box.id, name: 'mc-exact.txt', kind: 'file' }] }, reader.token)
+    assert.equal(shared.status, 200, shared.text)
+    assert.equal(shared.json.matches[0].id, exact.id)
+    // A name only the member holds at its root must still resolve there: the
+    // point is whose namespace root is, not that a member can never match one.
+    await api('POST', '/api/v1/nodes', { token: reader.token, body: { name: 'mc-member-own.txt', kind: 'file' } })
+    const memberRoot = await mergeChildren({ lookups: [
+      { parentId: null, name: 'mc-exact.txt', kind: 'file' },
+      { parentId: null, name: 'mc-member-own.txt', kind: 'file' },
+    ] }, reader.token)
+    assert.equal(memberRoot.status, 200, memberRoot.text)
+    assert.equal(memberRoot.json.matches[0], null, 'a member root is its own namespace, not the owner\'s')
+    assert.equal(memberRoot.json.matches[1].name, 'mc-member-own.txt')
+    const strangerRoot = await mergeChildren({ lookups: [{ parentId: null, name: 'mc-exact.txt', kind: 'file' }] }, stranger.token)
+    assert.equal(strangerRoot.status, 200, strangerRoot.text)
+    assert.deepEqual(strangerRoot.json.matches, [null])
+
+    // Revocation closes the folder on the next request. The member's own root is
+    // untouched by it, so the same request keeps working outside the workspace.
+    const revoked = await api('DELETE', '/api/v1/workspace/members/' + reader.user.id, { token: owner.token })
+    assert.equal(revoked.status, 200, revoked.text)
+    const afterRevoke = await mergeChildren({ lookups: [{ parentId: box.id, name: 'mc-exact.txt', kind: 'file' }] }, reader.token)
+    assert.equal(afterRevoke.status, 404, afterRevoke.text)
+    const rootAfterRevoke = await mergeChildren({ lookups: [{ parentId: null, name: 'mc-member-own.txt', kind: 'file' }] }, reader.token)
+    assert.equal(rootAfterRevoke.status, 200, rootAfterRevoke.text)
+    assert.equal(rootAfterRevoke.json.matches[0].name, 'mc-member-own.txt')
+  })
+})

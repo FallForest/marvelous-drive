@@ -52,13 +52,49 @@ function openDb() {
   });
 }
 
-/** Remembers the handle for a file so a reload can pick the same bytes again. */
-export async function rememberHandle(file, handle, meta) {
+/**
+ * The account a record belongs to, normalized to a string. '' is "no account":
+ * the headless/tests case where there is no browser identity to scope by.
+ *
+ * It is used twice — as the stored marker and as the key prefix — so a record's
+ * key and its owner can never disagree about who wrote it.
+ */
+function ownerOf(userId) {
+  if (userId === undefined || userId === null) return '';
+  return String(userId).trim();
+}
+
+/**
+ * The IndexedDB key for one account's copy of a file.
+ *
+ * The store is shared by every account that ever signed in to this browser
+ * profile, so the bare resumeKey() would let account B match — and delete —
+ * account A's handle for a same-named file. Scoping the key keeps them apart
+ * without a second store, a new db version, or touching old rows: those keep
+ * their unscoped keys and no marker, so no signed-in account ever matches them.
+ */
+function accountKey(plain, userId) {
+  if (!plain) return '';
+  const owner = ownerOf(userId);
+  return owner ? owner + ':' + plain : plain;
+}
+
+/**
+ * Remembers the handle for a file so a reload can pick the same bytes again.
+ *
+ * `userId` is captured from the caller rather than read from a global: the row
+ * is written for the account that was signed in when the file was picked, even
+ * if the account switches before the write lands. Blank/null keeps the legacy
+ * unscoped key for headless callers.
+ */
+export async function rememberHandle(file, handle, meta, userId) {
   if (!file || !handle) return false;
   const db = await openDb();
   if (!db) return false;
+  const owner = ownerOf(userId);
   const record = {
-    key: resumeKey(file),
+    key: accountKey(resumeKey(file), userId),
+    userId: owner || null,
     name: String(file.name || ''),
     size: Number(file.size) || 0,
     lastModified: Number(file.lastModified) || 0,
@@ -79,9 +115,17 @@ export async function rememberHandle(file, handle, meta) {
   });
 }
 
-/** Drops a remembered handle: the upload is finished or abandoned. */
-export async function forgetHandle(fileOrKey) {
-  const key = typeof fileOrKey === 'string' ? fileOrKey : resumeKey(fileOrKey);
+/**
+ * Drops a remembered handle: the upload is finished or abandoned.
+ *
+ * A string argument is the PLAIN resumeKey(), not the stored key: scoping is
+ * applied here, so a caller never needs to know the key's shape or another
+ * account's id. Only this account's row is removed; an unowned legacy row for
+ * the same file is left exactly as it was.
+ */
+export async function forgetHandle(fileOrKey, userId) {
+  const plain = typeof fileOrKey === 'string' ? fileOrKey : resumeKey(fileOrKey);
+  const key = accountKey(plain, userId);
   if (!key) return false;
   const db = await openDb();
   if (!db) return false;
@@ -97,18 +141,26 @@ export async function forgetHandle(fileOrKey) {
   });
 }
 
-/** Every stored record, newest first. Never throws. */
-export async function listHandles() {
+/**
+ * Every stored record of one account, newest first. Never throws.
+ *
+ * The filter is the captured account marker, not the key prefix: a row written
+ * before this scoping existed has no marker and so belongs to no account. It is
+ * shown to a headless caller (blank/null userId) and never to a signed-in one.
+ */
+export async function listHandles(userId) {
   const db = await openDb();
   if (!db) return [];
+  const owner = ownerOf(userId);
   return new Promise((resolve) => {
     try {
       const tx = db.transaction(STORE, 'readonly');
       const request = tx.objectStore(STORE).getAll();
       request.onsuccess = () => {
         const rows = Array.isArray(request.result) ? request.result : [];
-        rows.sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')));
-        resolve(rows);
+        const mine = rows.filter((row) => row && ownerOf(row.userId) === owner);
+        mine.sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')));
+        resolve(mine);
       };
       request.onerror = () => resolve([]);
     } catch {
@@ -168,25 +220,14 @@ export function receivedBytes(session) {
 }
 
 
-/* ── live handles ───────────────────────────────────────────────────────────
+/* ── handles ────────────────────────────────────────────────────────────────
  * The picker hands back a FileSystemFileHandle next to the File. The handle is
  * useless to the upload itself (the File is what gets read), but it is the only
- * thing that survives a reload, so it is kept here for the current page and in
- * IndexedDB for the next one. A Map keyed by resumeKey() is enough: one page
- * cannot pick the same name+size+mtime twice.
+ * thing that survives a reload, so IndexedDB keeps it for the next page
+ * (rememberHandle / listHandles / forgetHandle). An earlier page-lifetime Map
+ * had no reader — the resume path always went through IndexedDB — so nothing
+ * kept a handle identity in memory.
  */
-const liveHandles = new Map();
-
-export function setLiveHandle(file, handle) {
-  const key = resumeKey(file);
-  if (!key) return;
-  if (handle) liveHandles.set(key, handle);
-  else liveHandles.delete(key);
-}
-
-export function clearLiveHandle(file) {
-  setLiveHandle(file, null);
-}
 
 /**
  * Re-reads the bytes behind a stored handle and proves they are the same file.

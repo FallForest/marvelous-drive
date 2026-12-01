@@ -2,10 +2,11 @@
  * image-zoom.js — the zoom layer over one picture in the preview drawer.
  *
  * The viewer already decodes a picture to the drawer's fit size (see
- * image-fit.js) and letterboxes it with CSS. Zoom is therefore a *relative*
- * scale on top of that fit size, not a second decode: 100% is "fit the window",
- * 400% is four times the fitted pixels. Keeping the decode untouched is what
- * preserves the resource ceiling on a 40 MP photograph.
+ * image-fit.js) and letterboxes it with CSS. Zoom transform and pan are
+ * therefore independent of what backs the box: 100% is "fit the window", 400%
+ * is four times the fitted pixels. On a deliberate zoom the preview may refresh
+ * sufficient backing pixels for the current static photo, but the transform and
+ * pan never depend on that refresh.
  *
  * Two halves:
  *   - pure functions (steps, labels, pan bounds) driven by node --test;

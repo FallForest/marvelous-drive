@@ -262,7 +262,7 @@ describe('trash filter form', () => {
       'no stray re-focus after the intent was consumed')
   })
 
-  it('renders a labelled search field and a native type select', async () => {
+  it('renders a labelled search field and a named type dropdown', async () => {
     const form = await render({ name: 'trash' })
     const input = form.querySelector('input[name="q"]')
     assert.ok(input, 'the search field exists')
@@ -271,26 +271,39 @@ describe('trash filter form', () => {
     assert.equal(input.getAttribute('aria-label'), '搜索回收站中的名称')
     assert.ok(form.textContent.includes('搜索名称'), 'the field has a visible label')
 
-    const select = form.querySelector('select[name="kind"]')
-    assert.ok(select, 'a native accessible select, not a custom menu')
-    assert.equal(select.getAttribute('aria-label'), '按类型筛选回收站')
-    assert.deepEqual(select.children.map((option) => option.textContent), ['全部类型', '文件', '文件夹'])
-    assert.deepEqual(select.children.map((option) => option.getAttribute('value')), ['', 'file', 'folder'])
+    // A dropdown from lib/select.js, not a <select>: the OS painted that popup
+    // in the platform's own colours, which is the one surface this dark UI cannot
+    // style. It keeps the native contract the filter path depends on — a name, a
+    // value and a change event — so only the mechanism moved.
+    const select = form.querySelector('[name="kind"]')
+    assert.ok(select, 'the type filter is present')
+    assert.notEqual(select.tagName, 'SELECT', 'the control is the app menu, not the OS picker')
+    assert.equal(select.getAttribute('aria-haspopup'), 'menu')
+    assert.equal(select.querySelector('.select-value').textContent, '全部类型', 'the field shows the current choice')
+    assert.equal(select.value, '')
+    // The choices live in the menu it opens, with the current one marked.
+    document.body.appendChild(form)
+    select.emit('click')
+    const rows = document.querySelectorAll('.menu .menu-item')
+    assert.deepEqual(rows.map((row) => row.textContent.trim()), ['全部类型', '文件', '文件夹'])
+    assert.deepEqual(rows.map((row) => row.getAttribute('aria-checked')), ['true', 'false', 'false'])
     assert.ok(form.textContent.includes('搜索'), 'there is a submit button')
   })
 
-  it('offers the deletion window as a labelled native select with 全部时间 first', async () => {
+  it('offers the deletion window with 全部时间 first', async () => {
     const form = await render({ name: 'trash' })
-    const select = form.querySelector('select[name="deletedWithin"]')
-    assert.ok(select, 'the window is a native accessible select')
-    assert.equal(select.getAttribute('aria-label'), '按删除时间筛选回收站')
-    assert.deepEqual(select.children.map((option) => option.textContent), ['全部时间', '最近 24 小时', '最近 7 天', '最近 30 天'])
-    assert.deepEqual(select.children.map((option) => option.getAttribute('value')), ['', '24h', '7d', '30d'])
+    const select = form.querySelector('[name="deletedWithin"]')
+    assert.ok(select, 'the window filter is present')
+    assert.equal(select.querySelector('.select-value').textContent, '全部时间')
+    document.body.appendChild(form)
+    select.emit('click')
+    const rows = document.querySelectorAll('.menu .menu-item')
+    assert.deepEqual(rows.map((row) => row.textContent.trim()), ['全部时间', '最近 24 小时', '最近 7 天', '最近 30 天'])
     // 全部时间 is the default selection, so the control reads as a filter at rest.
     assert.equal(select.value, '')
     assert.ok(form.textContent.includes('删除时间'), 'the control has a visible label, not only an aria-label')
     // The type select is untouched by the new field.
-    assert.equal(form.querySelector('select[name="kind"]').value, '')
+    assert.equal(form.querySelector('[name="kind"]').value, '')
     // No explanation at rest: it appears only when a rolling window is in effect.
     assert.ok(!form.textContent.includes('不按自然日'))
   })
@@ -309,9 +322,9 @@ describe('trash filter form', () => {
 
   it('reflects the route window, including a preset the route dropped', async () => {
     const active = await render({ name: 'trash', deletedWithin: '7d' })
-    assert.equal(active.querySelector('select[name="deletedWithin"]').value, '7d')
+    assert.equal(active.querySelector('[name="deletedWithin"]').value, '7d')
     const stale = await render({ name: 'trash', deletedWithin: 'today' })
-    assert.equal(stale.querySelector('select[name="deletedWithin"]').value, '', 'an unknown preset paints as 全部时间')
+    assert.equal(stale.querySelector('[name="deletedWithin"]').value, '', 'an unknown preset paints as 全部时间')
   })
 
   it('offers 清除筛选 only while a filter is active', async () => {
@@ -321,7 +334,7 @@ describe('trash filter form', () => {
     const active = await render({ name: 'trash', query: 'alpha', kind: 'folder' })
     assert.ok(active.textContent.includes('清除筛选'))
     assert.equal(active.querySelector('input[name="q"]').value, 'alpha')
-    assert.equal(active.querySelector('select[name="kind"]').value, 'folder')
+    assert.equal(active.querySelector('[name="kind"]').value, 'folder')
     // A time-only filter counts as active too, and clearing it is offered.
     assert.ok((await render({ name: 'trash', deletedWithin: '30d' })).textContent.includes('清除筛选'))
   })
@@ -330,7 +343,7 @@ describe('trash filter form', () => {
     const seen = []
     const form = await render({ name: 'trash' }, (path) => seen.push(path))
     const input = form.querySelector('input[name="q"]')
-    const select = form.querySelector('select[name="kind"]')
+    const select = form.querySelector('[name="kind"]')
     input.value = '  Alpha Report  '
     select.value = 'file'
     form.emit('submit', { preventDefault() {} })
@@ -346,7 +359,7 @@ describe('trash filter form', () => {
   it('applies a type choice without a second click and keeps the typed term', async () => {
     const seen = []
     const form = await render({ name: 'trash', query: 'alpha' }, (path) => seen.push(path))
-    const select = form.querySelector('select[name="kind"]')
+    const select = form.querySelector('[name="kind"]')
     select.value = 'folder'
     select.emit('change', {})
     assert.deepEqual(seen, ['/trash?q=alpha&kind=folder'])
@@ -355,7 +368,7 @@ describe('trash filter form', () => {
   it('applies a window change without a second click, keeping name and type', async () => {
     const seen = []
     const form = await render({ name: 'trash', query: '报告', kind: 'file' }, (path) => seen.push(path))
-    const select = form.querySelector('select[name="deletedWithin"]')
+    const select = form.querySelector('[name="deletedWithin"]')
     select.value = '7d'
     // The change event is the same one a keyboard pick fires; the handler reads
     // the controls, so no synthetic "was this a click" state is involved.
@@ -363,7 +376,7 @@ describe('trash filter form', () => {
     assert.deepEqual(seen, ['/trash?q=' + encodeURIComponent('报告') + '&kind=file&deletedWithin=7d'])
     // Choosing 全部时间 again drops the parameter and keeps the other filters.
     const back = await render({ name: 'trash', query: '报告', kind: 'file', deletedWithin: '7d' }, (path) => seen.push(path))
-    const reset = back.querySelector('select[name="deletedWithin"]')
+    const reset = back.querySelector('[name="deletedWithin"]')
     reset.value = ''
     reset.emit('change', {})
     assert.equal(seen[seen.length - 1], '/trash?q=' + encodeURIComponent('报告') + '&kind=file')

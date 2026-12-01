@@ -101,13 +101,27 @@ toolbar row out of alignment.
 
 | Shape | Use | Class |
 | --- | --- | --- |
-| `renderSelect({ value, options, onChange })` | inside a `.field` (share dialog) | `.select` |
+| `renderSelect({ name, value, options, onChange })` | inside a `.field` | `.select` |
 | `renderMenu({ value, options, onChange })` | in a row of buttons (sort) | `.btn-menu` |
 
 Both expose `.value` like a form control, so the submit handler that read a
 native select keeps working. Both mark the current row with a tick and
 `role="menuitemradio"`; the unchecked rows keep an invisible spacer icon so
 every label starts on the same x.
+
+A filter form needs more than `.value`, and `renderSelect` keeps all of it:
+`name` lands on the trigger, so `form.querySelector('[name=kind]')` finds the
+control exactly as it found the `<select>` it replaced; choosing a row
+dispatches a bubbling `change` with the trigger as `target`, which is the event
+those forms already listen for; and `data-value` carries the current value for
+anything that reads attributes. That is why the recycle bin's filter is still
+one navigation and the URL is still the only state.
+
+In a filter form the dropdown must also *look* like the field beside it — same
+30px box, same `--surface-2` fill, same `--control-border`. It is a `<button>`,
+whose default geometry is not a field's, so `.select.search-select` (and the
+trash/shares equivalents) restate those three values. Without them the control
+is 0px tall next to 30px inputs.
 
 The chevron is the shared `chevron-down` glyph, not a CSS triangle — the old
 triangle was positioned `13px` from the top of a `26px` control, i.e. 2px below

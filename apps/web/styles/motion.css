@@ -87,6 +87,13 @@
   0%{transform:translate3d(-100%,0,0)}
   100%{transform:translate3d(320%,0,0)}
 }
+/* A native <progress> is a replaced element: it cannot hold a fill child, so
+   the indeterminate sweep has to travel as a background-position instead of a
+   transform. Same tokens, same loop, so a retune of the motion layer reaches it. */
+@keyframes motion-progress-sweep{
+  from{background-position:-50% 0}
+  to{background-position:150% 0}
+}
 
 /* ══ 2. utilities ═══════════════════════════════════════════════
  *

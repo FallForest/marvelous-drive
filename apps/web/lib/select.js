@@ -24,6 +24,24 @@ import { h, raw } from './dom.js';
 import { icon } from './format.js';
 import { openMenu } from './ui.js';
 
+/**
+ * Native-valued controls for forms.
+ *
+ * A filter form is submitted, not reacted to: the caller reads every control's
+ * `.value` at submit time, and a filter that is a navigation fires the same
+ * read right after the choice. That contract is why the two widgets below exist
+ * as form controls (helpers.form: true) rather than as menu buttons:
+ *
+ *   - `name` lands on the trigger, so `form.querySelector('[name=kind]')` finds
+ *     it exactly as it found the <select> it replaces, and the shell's
+ *     "refocus the control that filtered" logic keeps working untouched;
+ *   - choosing a row dispatches `change` with { target: trigger }, because that
+ *     is the event those forms already listen for.
+ *
+ * They still render the app's own menu: the OS sheet was the thing that did not
+ * belong, not the native event contract.
+ */
+
 // Ids for the two text nodes a trigger needs to point its ARIA at. A counter
 // rather than config options: the caller should not have to invent ids for
 // "this button's own value".
@@ -31,6 +49,18 @@ let sequence = 0;
 function localId(kind) {
   sequence += 1;
   return 'sel-' + kind + '-' + sequence;
+}
+
+/**
+ * The event a native select would have fired.
+ *
+ * Not a synthetic `value` change: the forms read `control.value` themselves, so
+ * only the fact that a choice happened has to cross the boundary. The target is
+ * the trigger, which is what listeners on the old <select> saw.
+ */
+function emitChange(control, value) {
+  if (typeof CustomEvent !== 'function' || typeof control.dispatchEvent !== 'function') return;
+  control.dispatchEvent(new CustomEvent('change', { bubbles: true, detail: { value } }));
 }
 
 /**
@@ -67,6 +97,9 @@ export function renderSelect(options) {
       'aria-labelledby': valueId,
       'aria-describedby': hintId,
       id: opts.id || null,
+      // A form control answers to its name; a menu button has no name to give.
+      name: opts.name || null,
+      'data-value': opts.value === undefined || opts.value === null ? '' : String(opts.value),
       disabled: opts.disabled || undefined,
     },
     on: {
@@ -96,6 +129,7 @@ export function renderSelect(options) {
         onSelect: () => {
           setValue(item.value);
           if (typeof opts.onChange === 'function') opts.onChange(String(item.value));
+          emitChange(control, String(item.value));
         },
       })),
     });
@@ -111,6 +145,7 @@ export function renderSelect(options) {
     value = next === undefined || next === null ? '' : String(next);
     const label = labelFor(value);
     text.textContent = label;
+    control.setAttribute('data-value', value);
     // An empty label would collapse the control; keep the caret aligned by
     // marking the placeholder state instead of leaving the box blank.
     control.classList.toggle('is-placeholder', !label);

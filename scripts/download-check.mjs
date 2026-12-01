@@ -18,13 +18,9 @@
  * Nothing is asserted about the bytes Chrome writes to disk: a page can only
  * confirm that a complete response was handed to the browser.
  */
-import { mkdirSync } from 'node:fs'
-import { resolve } from 'node:path'
 import { runBrowserCheck, signUpInPage, serverUrl, sleep } from './lib/browser.mjs'
 
 const server = serverUrl()
-// Absolute: a CDP download path is resolved by Chrome, not by this process.
-mkdirSync(resolve('.tmp/download-check-saves'), { recursive: true })
 
 /** Bytes/s: slow enough to sample, fast enough for a check. */
 const THROTTLE_BPS = 160 * 1024
@@ -33,8 +29,10 @@ const unthrottled = { offline: false, latency: 0, downloadThroughput: -1, upload
 
 process.exit(await runBrowserCheck({ title: 'Download center check', network: true }, async (page, check) => {
   // Headless Chrome denies downloads by default; a blob-URL download is refused
-  // silently, which would look like a product failure.
-  await page.send('Page.setDownloadBehavior', { behavior: 'allow', downloadPath: '.tmp/download-check-saves' }).catch(() => {})
+  // silently, which would look like a product failure. The target lives inside
+  // this run's owned profile, so the saved bytes are removed with the browser.
+  const downloadPath = page.downloadDirectory()
+  await page.send('Page.setDownloadBehavior', { behavior: 'allow', downloadPath }).catch(() => {})
   await page.navigate(server + '/', { settle: 1400 })
   const session = await signUpInPage(page, { prefix: 'download', password: 'download check password' })
   check('page signs in', Boolean(session.token))

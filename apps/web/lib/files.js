@@ -446,10 +446,13 @@ function folderMetaText(node) {
   const counts = node && node.childCounts;
   if (!counts) return '文件夹';
   const num = (value) => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null);
+  // These are the folder's DIRECT children, never a recursive total.
   const folders = num(counts.folders);
   const files = num(counts.files);
   if (folders === null && files === null) return '文件夹';
-  if (!folders && !files) return '空文件夹';
+  // "Empty" is a claim about both counts. One unknown count is not zero:
+  // 0 files + unknown folders must stay a plain "文件夹", not "空文件夹".
+  if (folders === 0 && files === 0) return '空文件夹';
   const parts = [];
   if (folders) parts.push(folders + ' 个文件夹');
   if (files) parts.push(files + ' 个文件');
@@ -532,18 +535,79 @@ function renderFileCard(ctx, node, selected) {
 }
 
 /**
+ * The optional cover a live listing attached to a folder, as a file-shaped
+ * descriptor, or null when there is nothing usable.
+ *
+ * Only the paged, authenticated listing sends `folderCover`, and only for live
+ * folders: a trashed card must fall back to the icon rather than ask a
+ * thumbnail route the server will refuse. `kind:'file'` is what lets the shared
+ * `thumbnailSourceFor` / `thumbFor` pair accept the descriptor unchanged — the
+ * same blob therefore reuses the list thumbnail already cached for the file.
+ */
+function folderCoverNode(node, trash) {
+  if (trash || !node || node.kind !== 'folder') return null;
+  const cover = node.folderCover;
+  if (!cover || typeof cover !== 'object') return null;
+  const id = typeof cover.id === 'string' ? cover.id : '';
+  const mime = typeof cover.mime === 'string' ? cover.mime : '';
+  // A folder cannot be its own cover, and a route can only serve a file it can
+  // identify: without both fields there is nothing to ask for.
+  if (!id || !mime || id === node.id) return null;
+  return { kind: 'file', id, mime, blobHash: cover.blobHash, version: cover.version };
+}
+
+/**
+ * Loads the cover into the already-reserved media slot.
+ *
+ * The slot is sized by CSS before this runs, so the card never reflows when the
+ * bytes arrive. The warm folder icon underneath is the fallback: the photo is
+ * decoded first and only then appended, so a failed fetch or an undecodable
+ * image leaves the icon exactly where it was.
+ */
+function attachFolderCover(mediaEl, node, source) {
+  thumbnailLoader.watch(mediaEl, () => thumbFor(node, LIST_THUMB_WIDTH, source)
+    .then((url) => new Promise((resolve, reject) => {
+      const img = h('img', {
+        class: 'gfolder-cover',
+        attrs: { alt: '', decoding: 'async', draggable: 'false', width: '72', height: '54', src: url },
+      });
+      img.addEventListener('error', () => reject(new Error('Folder cover failed to load.')), { once: true });
+      if (typeof img.decode === 'function') img.decode().then(() => resolve(img), reject);
+      else img.addEventListener('load', () => resolve(img), { once: true });
+    }))
+    .then((img) => {
+      // A render that was replaced (new page, another route) is detached by
+      // now: appending would attach the image to dead DOM and keep it alive.
+      if (!mediaEl.isConnected) return;
+      // Replace, not append: the icon is the fallback layer under the photo and
+      // must not survive as a second grid item peeking above the crop.
+      mediaEl.replaceChildren(img);
+    })
+    .catch(() => { /* keep the warm folder icon */ }));
+}
+
+/**
  * A directory card: a warm icon block beside a two-line name and its counts.
  *
- * It has no thumbnail, so it must not borrow the picture card's 88px media
+ * It has no thumbnail band, so it must not borrow the picture card's 88px media
  * box — that empty box and the blank line under it were why a folder looked
- * like a broken photo.
+ * like a broken photo. A live folder that offers a cover instead reserves a
+ * small 72x54 crop in the same left slot, and only that slot changes: the
+ * name, counts, checkbox, actions, drag and keyboard targets are untouched.
  */
 function renderFolderCard(ctx, node, selected) {
   const trash = isTrashRoute(ctx);
   const { starBtn, moreBtn } = cardActions(ctx, node);
-  return gridCard(ctx, node, selected, 'is-folder', moreBtn, [
+  const cover = folderCoverNode(node, trash);
+  const source = cover ? thumbnailSourceFor(cover) : null;
+  const withCover = Boolean(source);
+  const mediaEl = h('div', { class: 'gfolder-icon' + (withCover ? ' has-cover' : ''), html: icon('folder', 20) });
+  // Exactly one image, requested once per card: the loader only starts it when
+  // the slot nears the viewport, and the cached URL is shared with the list.
+  if (withCover) attachFolderCover(mediaEl, cover, source);
+  return gridCard(ctx, node, selected, 'is-folder' + (withCover ? ' has-cover' : ''), moreBtn, [
     selectionBox(ctx, node, selected, 'card-pick'),
-    h('div', { class: 'gfolder-icon', html: icon('folder', 20) }),
+    mediaEl,
     h('div', { class: 'gfolder-body' },
       gnameWithLocation(ctx, node),
       trash

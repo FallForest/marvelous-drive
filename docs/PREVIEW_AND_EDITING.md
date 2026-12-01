@@ -29,8 +29,12 @@ movement, at most 1.2 seconds, 24px edge exclusion) are project choices, not
 dimensions prescribed by those references. Native pinch zoom remains available.
 A picture also has an explicit zoom layer of its own (`lib/image-zoom.js`):
 100% is the fitted picture, the stops are 150/200/300/400%, and the multiplier is
-applied to the decoded box rather than to a second, larger decode, so zooming a
-40 MP photograph costs no extra decode or re-fetch. One-finger panning belongs to
+a display transform over that box, never a different displayed size; the first
+fit is unchanged. A static canvas photo can use its already fetched encoded bytes
+for one optional detail decode at 150%, with the output bounded to 3200px and
+about 4.2M pixels, keeping the same displayed dimensions, zoom and pan and making
+no new network request; an inactive result is discarded. Animated pictures and
+the native fallback are unaffected. One-finger panning belongs to
 the zoomed picture (`touch-action: pinch-zoom`), and the gallery swipe stays off
 while the multiplier is above fit, so a drag can never page the album by accident.
 
@@ -41,7 +45,9 @@ while the multiplier is above fit, so a drag can never page the album by acciden
   cancelled gesture does not navigate. One photo has no navigation controls.
 - A picture opens in a full-viewport drawer (`.photo-viewer`) instead of the
   narrow reading panel: a picture is the one preview with no useful column
-  measure. PDF, text, folder and Office previews keep the narrow drawer.
+  measure. PDF, video, text and Office previews also take the whole viewport
+  (`.reader-viewer`, see `styles/app.css`); folder and audio previews keep the
+  plain drawer.
 - Zoom is explicit and reversible: 缩小 / 适应窗口 / 放大 buttons, a plain wheel,
   and a double click. Ctrl/Cmd+wheel and Shift+wheel are left to the browser, and
   the visible multiplier is relative to fit. Moving to the next picture, or
@@ -54,6 +60,24 @@ while the multiplier is above fit, so a drag can never page the album by acciden
   formats use a native image element instead of a single-frame bitmap.
 - Text/PDF/Office scrolling and native media controls retain their own keys.
   Audio/video previews render native controls, and closing stops playback.
+- PDF, audio and video bytes are fetched as a Blob (the bearer header rules out
+  a plain `src`), so the wait is shown instead of hidden: `lib/preview-progress.js`
+  draws the shared loading surface (title, one native `<progress>`, the received
+  bytes) used by the personal PDF/media previews and by the public share's PDF
+  reader. A trusted `Content-Length` — `api.js`'s `trustedByteTotal`, so never a
+  compressed or chunked body — makes the bar determinate; without one it stays
+  indeterminate and only the real received byte count is printed, never `0%` or
+  a guess from the node's stored size. A personal PDF over 64 MiB is the one
+  exception: the drawer stops buffering and mints a file/version-scoped preview
+  ticket valid for 30 minutes, then points the iframe at that URL so the
+  browser's own PDF viewer loads the document. That response supports Range, but
+  whether a reader uses ranges or fetches the whole file before painting depends
+  on the browser and its PDF viewer; the drawer has no bytes to count on this
+  path, so it shows an honest status instead of a progress bar. Closing the
+  drawer aborts the request through the same tracked `AbortController` the
+  picture previews use, and a late response is dropped before it can paint or
+  create an object URL. Shared audio/video keep native Range requests unchanged,
+  and the public share's PDF reader keeps the Blob progress surface above.
 - Closing a preview keeps the folder route. Browser Back history management is
   outside this change; the visible Close button and Escape are the supported
   dismissal actions.
@@ -100,7 +124,12 @@ npm run zoom-check -- --server http://127.0.0.1:4418
 ```
 
 The touch check uses native Chromium touch events at 390×844 and generated
-image/audio/video fixtures. The race check delays actual bitmap decoding.
+image/audio/video fixtures. It also gates the real server response for a seeded
+PDF: part of a `Content-Length` body must show a determinate bar with no iframe
+yet, releasing it must paint exactly the uploaded bytes, a body with the length
+omitted must stay indeterminate at the received count, and closing mid-transfer
+must abort that request without leaving a pending stream or polluting the next
+open. The race check delays actual bitmap decoding.
 `photo-viewer-check` measures the drawer's frame against the viewport;
 `zoom-check` drives the zoom row through the real buttons, a wheel and a drag,
 and asserts that a zoomed picture never pages the gallery.

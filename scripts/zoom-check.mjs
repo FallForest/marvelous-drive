@@ -8,6 +8,8 @@
  * What only a real browser can prove here:
  *   - the picture opens fitted (100%), and the multiplier is relative to the fit;
  *   - the three buttons and the double-click shortcut actually change the frame;
+ *   - zooming in upgrades the still photo's backing store to sharper pixels
+ *     without re-downloading the original or moving the fitted box;
  *   - a drag at 200% moves the picture and stops at its edge instead of paging
  *     the gallery, while the arrow keys and a swipe still page it at fit;
  *   - moving to another picture resets the multiplier, and closing the drawer
@@ -23,7 +25,8 @@ import { makePng } from './lib/png.mjs'
 const server = serverUrl()
 
 /** A 2400x1600 picture: big enough that 400% still has edges to pan to. */
-const BIG = makePng(2400, 1600)
+const BIG_WIDTH = 2400
+const BIG = makePng(BIG_WIDTH, 1600)
 const SECOND = makePng(1800, 1200)
 
 process.exit(await runBrowserCheck({ title: 'Picture zoom check', network: true }, async (page, check) => {
@@ -88,6 +91,22 @@ process.exit(await runBrowserCheck({ title: 'Picture zoom check', network: true 
     return true
   }, label)
 
+  // Counts full reads of big.png's original bytes, so the adaptive detail
+  // upgrade can be told apart from a second download of the same file. A range
+  // read or the list thumbnail route is not a full original and does not count.
+  // The harness reader is wrapped, not replaced: console errors, failed requests
+  // and the network log must keep working.
+  const bigContentPath = '/files/' + encodeURIComponent(ids['big.png']) + '/content'
+  let bigContentRequests = 0
+  const readNetworkEvent = page.onEvent.bind(page)
+  page.onEvent = (message) => {
+    const request = message.method === 'Network.requestWillBeSent' ? message.params.request : null
+    const headers = (request && request.headers) || {}
+    const ranged = Boolean(headers.Range || headers.range)
+    if (request && request.url && request.url.includes(bigContentPath) && !ranged) bigContentRequests += 1
+    readNetworkEvent(message)
+  }
+
   /* ── 1. it opens fitted, with the controls visible ───────────── */
   await open('big.png')
   const fitted = await zoomState()
@@ -97,8 +116,12 @@ process.exit(await runBrowserCheck({ title: 'Picture zoom check', network: true 
   check('放大 is offered at fit', fitted.inDisabled === 'false', String(fitted.inDisabled))
   check('the decoded picture is bounded, not the 2400px original',
     fitted.canvasWidth > 0 && fitted.canvasWidth <= 1600, String(fitted.canvasWidth))
+  check('no original big.png bytes are re-fetched while opening', bigContentRequests <= 1, String(bigContentRequests))
 
   /* ── 2. 放大 is a real, bounded step ───────────────────────── */
+  // Snapshot before the click: whatever the sharper detail needs must come from
+  // bytes the drawer already holds, never a second full read of the original.
+  const contentRequestsAtFit = bigContentRequests
   await clickButton('放大图片')
   await sleep(220)
   const zoomed = await zoomState()
@@ -106,6 +129,38 @@ process.exit(await runBrowserCheck({ title: 'Picture zoom check', network: true 
     zoomed.value === '150%' && Math.abs(zoomed.scale - 1.5) < 0.02, JSON.stringify(zoomed))
   check('the frame reports itself zoomed', zoomed.zoomedClass === true, JSON.stringify(zoomed))
   check('缩小 becomes available once zoomed', zoomed.outDisabled === 'false', String(zoomed.outDisabled))
+
+  /* ── 2b. the sharpened detail arrives without breaking the fit ── */
+  // A still photo is decoded for the fitted box first, so zooming in must be
+  // able to swap in a sharper backing store. The extra pixels are a decode, not
+  // a second download: only big.png's original bytes would be a regression.
+  const upgradesTo = Math.round(fitted.canvasWidth) + 1
+  let upgraded = zoomed
+  try {
+    // Null-safe: the upgrade swaps the canvas element, so it can be briefly
+    // absent between mounts and the wait must poll through that, not throw.
+    await page.waitFor(
+      '(() => { const canvas = document.querySelector(".preview-drawer:not(.is-closing) .picture-canvas");'
+        + ' return Boolean(canvas && canvas.width >= ' + upgradesTo + ') })()',
+      { timeout: 5000, label: 'the sharper detail for the zoomed picture' })
+    upgraded = await zoomState()
+  } catch {
+    // Recorded as a failed check below, not as a dead run: the rest of the zoom
+    // contract still deserves its evidence.
+  }
+  check('zooming in upgrades the canvas to a sharper backing store',
+    upgraded.canvasWidth > fitted.canvasWidth && upgraded.canvasWidth <= BIG_WIDTH,
+    JSON.stringify({ fitted: fitted.canvasWidth, upgraded: upgraded.canvasWidth, source: BIG_WIDTH }))
+  // The rect includes the inline zoom scale, so undo it: the CSS layout box must
+  // stay the fitted one, or sharper pixels would silently resize the picture.
+  const fittedLayoutWidth = fitted.pictureWidth / fitted.scale
+  const upgradedLayoutWidth = upgraded.pictureWidth / upgraded.scale
+  check('the sharper detail keeps the fitted box and the 150% zoom',
+    Math.abs(upgradedLayoutWidth - fittedLayoutWidth) <= 2
+      && Math.abs(upgraded.scale - zoomed.scale) <= 0.02,
+    JSON.stringify({ fitted: fittedLayoutWidth, upgraded: upgradedLayoutWidth, scale: upgraded.scale }))
+  check('the sharper detail reuses the original bytes instead of downloading them again',
+    bigContentRequests === contentRequestsAtFit, JSON.stringify({ before: contentRequestsAtFit, after: bigContentRequests }))
 
   // 150% → 200% → 300% → 400%; one more click must not go past the ceiling.
   await clickButton('放大图片')

@@ -50,6 +50,47 @@ function sleep(ms) {
 }
 
 /**
+ * An AbortSignal that aborts when any of the inputs does, plus the explicit way
+ * to release it: { signal, dispose }.
+ *
+ * Upload attempts need this because two independent stops exist: the attempt's
+ * own controller (pause/cancel) and the uploader's lifetime (sign-out). Native
+ * AbortSignal.any is used when present and needs no cleanup (dispose is a
+ * no-op); the fallback subscribes plain listeners to every source, so it must
+ * be disposed once the attempt settles. `once: true` only removes a listener
+ * that actually fired, and a normal completion, a failure or a retry must not
+ * leave one behind on the long-lived lifetime signal: such a listener keeps the
+ * whole attempt closure (and the File and onProgress it captures) reachable for
+ * as long as the account stays signed in.
+ */
+function composeSignals(...signals) {
+  const list = signals.filter(Boolean);
+  if (!list.length) return { signal: new AbortController().signal, dispose() {} };
+  if (list.length === 1) return { signal: list[0], dispose() {} };
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.any === 'function') {
+    try { return { signal: AbortSignal.any(list), dispose() {} }; } catch { /* fall through to the listeners */ }
+  }
+  const combined = new AbortController();
+  const stop = () => { combined.abort(); };
+  const subscribed = [];
+  for (const signal of list) {
+    if (signal.aborted) { combined.abort(); break; }
+    if (typeof signal.addEventListener !== 'function') continue;
+    signal.addEventListener('abort', stop, { once: true });
+    subscribed.push(signal);
+  }
+  const dispose = () => {
+    // Unsubscribe from every source, fired or not, so neither this attempt's
+    // controller nor the uploader's lifetime retains the attempt after it ends.
+    for (const signal of subscribed) {
+      try { signal.removeEventListener('abort', stop); } catch { /* ignore */ }
+    }
+    subscribed.length = 0;
+  };
+  return { signal: combined.signal, dispose };
+}
+
+/**
  * Tiny emitter: on(event, fn) -> off().
  * Events: progress (network bytes), hash-progress (hashing bytes), state, done.
  */
@@ -174,6 +215,18 @@ function abortError() {
 }
 
 /**
+ * The AbortError that means "the uploader for this account was retired", not
+ * "the user paused or canceled this row". Carries `interrupted` so a caller can
+ * tell a sign-out from a deliberate stop, and settles outcomeOf waiters of a
+ * folder plan with a distinguishable rejection.
+ */
+function interruptedError() {
+  const error = abortError();
+  error.interrupted = true;
+  return error;
+}
+
+/**
  * Ask the server whether it already holds these bytes.
  *
  * Resolves to { node, deduplicated } when the file was created without a body,
@@ -225,10 +278,16 @@ async function tryInstantUpload(task, file, options) {
 /**
  * Create an upload task.
  *
- * options: { file, parentId, onConflict, api }
+ * options: { file, parentId, onConflict, api, signal }
  *   api: { request, putRaw } — injected so the module stays testable.
+ *   signal: optional lifetime signal from the uploader that owns this task. It
+ *     is combined with each attempt's own signal, so retiring the uploader
+ *     aborts hashing and every network request without looking like a pause.
  * Returns a task with: id, name, size, state, progress, cancel(), pause(),
- * resume(), retry(), start(), and an emitter (on).
+ * resume(), retry(), start(), markQueued() (wait again without starting, emits
+ * `queued`), attachScheduler(), and an emitter (on). A task handed to a
+ * scheduler is "owned" by it: retry()/resume() then re-enter that scheduler as
+ * queued instead of starting a transfer that would ignore the live limit.
  */
 export function createUploadTask(options) {
   const opts = options || {};
@@ -246,9 +305,15 @@ export function createUploadTask(options) {
   const maxAttempts = Math.max(1, Number(opts.maxAttempts) || MAX_ATTEMPTS);
   const chunkParallel = Math.max(1, Number(opts.chunkParallel) || CHUNK_PARALLEL);
   const emitter = createEmitter();
+  // Lifetime signal of the uploader that created this row. Undefined for a raw
+  // task (every existing test and the headless path), which keeps its behaviour.
+  const lifetime = opts.signal || null;
   let controller = new AbortController();
   let running = null;
   let pauseRequested = false;
+  // Set once the owning uploader is retired: this row may never start again.
+  let retired = false;
+  let retiredError = null;
 
   const task = {
     id: nextId(),
@@ -297,14 +362,45 @@ export function createUploadTask(options) {
   function isPaused() {
     return pauseRequested || task.state === 'paused';
   }
+
+  /**
+   * Stop an attempt whose owner was retired (or whose signal was aborted) from
+   * reaching a terminal state. The API layer honours the signal, but a response
+   * that was already on its way can still resolve; a late `done` would be
+   * persisted into the next account's history and the old row would look
+   * finished when the session is really still resumable.
+   */
+  function assertLive(signal) {
+    if (isStopped()) throw retiredError || interruptedError();
+    if (signal && signal.aborted) throw abortError();
+  }
   function fail(error) {
+    if (isStopped()) {
+      // A retired row is never re-queued and its late terminal state is not a
+      // verdict: mark it interrupted and let the uploader persist the snapshot
+      // it took when it retired. A late response must not look like a failure
+      // the user has to retry (retry of a retired row is refused anyway).
+      task.error = interruptedError();
+      if (task.state !== 'canceled') setState('canceled', { interrupted: true });
+      return;
+    }
     if (error && error.name === 'AbortError') {
       task.error = null;
+      if (error.interrupted) {
+        // The uploader was retired mid-attempt: this is not a pause, and the
+        // late terminal state must not overwrite the interrupted snapshot.
+        if (task.state !== 'canceled') setState('canceled', { interrupted: true });
+        return;
+      }
       if (isPaused()) {
         pauseRequested = true;
         if (task.state !== 'paused') setState('paused');
         return;
       }
+      // Requeued (or already canceled) while this attempt was unwinding: the
+      // queue owns the row now, so the abort must not stamp it canceled again
+      // and drop the retry.
+      if (task.state === 'queued' || task.state === 'canceled') return;
       setState('canceled');
       return;
     }
@@ -312,12 +408,75 @@ export function createUploadTask(options) {
     setState('error', { message: error && error.message ? error.message : '上传失败' });
   }
 
+  /** The scheduler that owns this row, when it was queued through one. */
+  let owner = null;
+
+  /**
+   * May this row still be started?
+   *
+   * Three independent stops end a row's life: the uploader retired it
+   * explicitly, the uploader's lifetime signal was aborted (sign-out), or the
+   * scheduler that owns it was closed. A row held outside the active sets — a
+   * failed/canceled row the UI still shows, a raw task a closed queue adopted —
+   * can outlive all of them, so every entry point (start, resume, retry,
+   * markQueued) asks this before it does anything. This guard is also why the
+   * task does not subscribe to the lifetime signal any more: a listener there
+   * would capture the task for the whole signed-in session (see the note at the
+   * end of createUploadTask), and this check covers the same case without one.
+   */
+  function isStopped() {
+    return retired
+      || Boolean(lifetime && lifetime.aborted)
+      || Boolean(owner && owner.closed === true);
+  }
+
+  /**
+   * Hand the row back to the queue instead of starting a transfer directly.
+   *
+   * A task added to a scheduler must re-enter through that scheduler on retry
+   * or 继续: otherwise a manual retry ignores the live concurrency limit and
+   * can run beside the previous attempt. Returns false for a raw task (one
+   * created and used without a scheduler), which then starts itself as before.
+   */
+  function requeueViaOwner() {
+    if (owner && typeof owner.requeue === 'function') {
+      return owner.requeue(task) === true;
+    }
+    return false;
+  }
+
+  /**
+   * Put the row back in the waiting state without starting work. Small helper
+   * for the scheduler: it marks a row queued (and emits `queued`) when a
+   * retried/resumed task waits for a slot, or when 全部继续 revives a parked row.
+   */
+  task.markQueued = () => {
+    if (isStopped()) {
+      // A retired row may be re-emitted by an old caller, but it keeps its
+      // terminal state: nothing may revive it after sign-out.
+      emitter.emit('queued', { task, interrupted: true });
+      return false;
+    }
+    const changed = task.state !== 'queued';
+    if (changed) pauseRequested = false;
+    if (changed) setState('queued');
+    emitter.emit('queued', { task });
+    return changed;
+  };
+
+  /** Called by the scheduler that adopts the row (see createUploadScheduler). */
+  task.attachScheduler = (scheduler) => { owner = scheduler || null; };
+  task.detachScheduler = () => { owner = null; };
+
   /** Hard stop: aborts the transfer and drops the resumable session server side. */
   task.cancel = () => {
     if (task.state === 'done' || task.state === 'canceled') return;
     pauseRequested = false;
     controller.abort();
-    if (task.sessionId) {
+    // A stopped row must not issue anything, not even a cleanup DELETE: the
+    // uploader that is signing out already settled the snapshot, and the old
+    // account's bearer is on its way out.
+    if (task.sessionId && !isStopped()) {
       // Best effort: drop the temp chunks on the server.
       try {
         client.request('/uploads/sessions/' + encodeURIComponent(task.sessionId), { method: 'DELETE' }).catch(() => {});
@@ -332,6 +491,7 @@ export function createUploadTask(options) {
    */
   task.pause = () => {
     const state = task.state;
+    if (isStopped()) return false;
     if (state === 'done' || state === 'canceled' || state === 'error' || state === 'paused') return false;
     pauseRequested = true;
     controller.abort();
@@ -340,14 +500,20 @@ export function createUploadTask(options) {
   };
 
   task.resume = () => {
+    if (isStopped()) return Promise.resolve(task.node);
     if (task.state !== 'paused') return Promise.resolve(task.node);
+    // Queued (not started) when a scheduler owns the row: it re-enters there
+    // behind the live limit and behind the previous attempt's slot.
+    if (requeueViaOwner()) return Promise.resolve(task.node);
     pauseRequested = false;
     return task.start();
   };
 
   task.retry = () => {
+    if (isStopped()) return Promise.resolve(task.node);
     if (task.state !== 'error' && task.state !== 'canceled') return Promise.resolve(task.node);
     task.error = null;
+    if (requeueViaOwner()) return Promise.resolve(task.node);
     return task.start();
   };
 
@@ -398,6 +564,7 @@ export function createUploadTask(options) {
         ? null
         : await tryInstantUpload(task, file, { hash, parentId, onConflict, ...conditions, client, signal });
       if (instant) {
+        assertLive(signal);
         task.node = instant.node;
         task.deduplicated = true;
         setProgress(task.size, task.size);
@@ -427,6 +594,9 @@ export function createUploadTask(options) {
           parallel: chunkParallel,
         });
       }
+      // The request resolved, but the row may have been retired meanwhile: a
+      // late success is not a verdict any more.
+      assertLive(signal);
       setProgress(task.size, task.size);
       task.progress = 1;
       setState('done');
@@ -436,10 +606,16 @@ export function createUploadTask(options) {
       // A dropped connection is not a verdict. Network errors and 5xx get three
       // more attempts with backoff; every other failure (413, 409, CHECKSUM)
       // would fail identically again, so it goes straight to the row.
-      if (isRetryable(error) && task.attempts < maxAttempts && !isPaused()) {
+      if (isRetryable(error) && task.attempts < maxAttempts && !isPaused() && !isStopped()) {
         const delay = backoff[Math.min(task.attempts - 1, backoff.length - 1)];
         await sleep(delay);
-        if (!isPaused() && !controller.signal.aborted) return runUpload(controller.signal);
+        // Stopped during the backoff (retired, signed out, or the owning
+        // scheduler was closed): never issue the next request.
+        if (isStopped()) throw retiredError || interruptedError();
+        // Retry inside the same attempt: it reuses this run's exact signal (the
+        // same controller and the same composition), so a fallback composition
+        // is not built per retry and start()'s single dispose covers them all.
+        if (!isPaused() && !signal.aborted) return runUpload(signal);
       }
       fail(error);
       throw error;
@@ -447,17 +623,76 @@ export function createUploadTask(options) {
   }
 
   /**
+   * The signal for one attempt: the attempt controller combined with the
+   * uploader's lifetime signal. Both must be able to stop hashing and every
+   * request; the combination makes a retirement indistinguishable from an
+   * abort for any in-flight promise, while the flags above say which it was.
+   *
+   * Returns { signal, dispose }. dispose() is a no-op when the composition is
+   * native (AbortSignal.any holds no reference back to us); with the listener
+   * fallback it removes every abort listener from both sources. start() calls it
+   * in a finally block once the attempt has settled, so a completed, failed or
+   * paused attempt leaves nothing subscribed to the account's lifetime signal.
+   *
+   * This is the *only* use of the lifetime signal: an in-flight attempt is
+   * stopped by the signal itself, and a row that is not running is stopped by
+   * isStopped() at its entry point. Nothing subscribes to the lifetime per task
+   * across attempts: such a listener would capture the task, and with it the
+   * File and the emitter, for as long as the account stays signed in — the
+   * retention leak found on the finished-task path.
+   */
+  function createAttemptSignal() {
+    return composeSignals(controller.signal, lifetime);
+  }
+
+  /** Stop this row for good because the uploader that owns it was retired. */
+  task.retire = (reason) => {
+    if (retired) return;
+    retired = true;
+    retiredError = interruptedError();
+    const state = task.state;
+    pauseRequested = false;
+    controller.abort();
+    // Settle the row now, synchronously, so nothing that looks at it can decide
+    // to start it: a queued/parked row becomes an interrupted cancellation, and
+    // a late response can no longer overwrite that with done/error.
+    if (state !== 'done' && state !== 'canceled') {
+      task.error = retiredError;
+      setState('canceled', { interrupted: true });
+    }
+    // Only a resumable session is worth keeping: its chunks are on the server
+    // and the account can continue it after signing in again. No DELETE here —
+    // that would destroy the very progress a resume depends on — and no other
+    // request either, since this uploader may no longer talk to the server.
+  };
+
+  // No per-task lifetime listener. A row created after the uploader was retired
+  // (or after its lifetime signal fired) starts out already stopped: it records
+  // the interrupted error so a late observer still sees why, but it subscribes
+  // to nothing. A per-row abort listener would keep every task — and the File
+  // it closes over — reachable from the uploader's signal until sign-out, which
+  // is exactly the retention this file must not have.
+  if (lifetime && lifetime.aborted) task.retire();
+
+  /**
    * One attempt. A paused task keeps its task object (and its session id), so
    * resume() simply calls start() again; the AbortSignal is recreated because an
-   * aborted signal can never be reused.
+   * aborted signal can never be reused. The composition (and, with the listener
+   * fallback, its subscriptions) is disposed in a finally block: every exit from
+   * this run — done, error, canceled, paused, retired, or a retry that re-enters
+   * runUpload with the same signal — releases it.
    */
   task.start = function start() {
+    if (isStopped()) return Promise.resolve(task.node);
     if (running) return running;
     task.error = null;
     pauseRequested = false;
     controller = new AbortController();
-    const signal = controller.signal;
-    running = runUpload(signal).finally(() => { running = null; });
+    const attempt = createAttemptSignal();
+    running = runUpload(attempt.signal).finally(() => {
+      running = null;
+      attempt.dispose();
+    });
     return running;
   };
 
@@ -478,13 +713,19 @@ async function resumableUpload(task, file, options) {
   let session = null;
   if (task.sessionId) {
     try {
-      const resumed = await request('/uploads/sessions/' + encodeURIComponent(task.sessionId));
+      const resumed = await request('/uploads/sessions/' + encodeURIComponent(task.sessionId), { signal: options.signal });
       if (resumed && resumed.upload) session = resumed.upload;
-    } catch { session = null; }
+    } catch (error) {
+      // A retired/aborted attempt must not fall back to opening a new session:
+      // that would be a request after sign-out, under the wrong account.
+      if (error && error.name === 'AbortError') throw error;
+      session = null;
+    }
   }
   if (!session) {
     const created = await request('/uploads/sessions', {
       method: 'POST',
+      signal: options.signal,
       body: {
         name: file.name,
         size: file.size,
@@ -534,6 +775,9 @@ async function resumableUpload(task, file, options) {
   let cursor = 0;
   const worker = async () => {
     while (cursor < missing.length) {
+      // A retirement or pause may land between two chunks: never open the next
+      // request on a dead signal.
+      if (options.signal && options.signal.aborted) throw abortError();
       const index = missing[cursor];
       cursor += 1;
       const length = chunkLength(index);
@@ -561,51 +805,152 @@ async function resumableUpload(task, file, options) {
   const outcomes = await Promise.allSettled(Array.from({ length: lanes }, () => worker()));
   const failure = outcomes.find((outcome) => outcome.status === 'rejected');
   if (failure) throw failure.reason;
+  // A retirement/pause that landed after the last chunk must not be turned into
+  // a complete POST: nothing may be issued on an aborted attempt, even when the
+  // API layer would ignore the signal.
+  if (options.signal && options.signal.aborted) throw abortError();
 
   options.setState('finalizing');
   const completed = await request('/uploads/sessions/' + encodeURIComponent(session.id) + '/complete', {
     method: 'POST',
+    signal: options.signal,
     body: { onConflict: options.onConflict || undefined, expectedVersion: options.expectedVersion, expectedNodeId: options.expectedNodeId },
   });
   return completed && completed.node ? completed.node : completed;
+}
+
+const TERMINAL_STATES = new Set(['done', 'error', 'canceled']);
+
+/** done | error | canceled: a row the scheduler must never start again. */
+function isTerminalState(state) {
+  return TERMINAL_STATES.has(String(state || ''));
+}
+
+/** Put a row back in the waiting state without starting it. */
+function markQueued(task) {
+  if (!task) return;
+  if (typeof task.markQueued === 'function') task.markQueued();
+  else task.state = 'queued';
 }
 
 /**
  * The upload scheduler: keeps at most limit transfers in flight and refills a
  * slot as soon as one settles, so dropping 200 files starts 3 of them.
  *
+ * `limit` is live. setLimit() changes the slot count of the one shared
+ * scheduler, which is what lets a folder plan already running pick up the new
+ * number instead of being frozen at the value it started with: the plan keeps
+ * more files queued than any slot count it may be granted, and the pump below
+ * decides how many of them actually run.
+ *
  * pause() soft-stops every running task (their sessions stay valid) and parks
- * them; resume() puts the parked tasks back at the front of the queue. A failing
- * task only frees its own slot — the rest of the queue keeps going.
+ * them; resume() marks the parked rows queued again and puts them back at the
+ * front of the queue. A failing task only frees its own slot — the rest of the
+ * queue keeps going.
+ *
+ * retry()/resume() on a task owned by the queue must re-enter through
+ * requeue(), not start the transfer on its own: that is what keeps a manual
+ * retry behind the same live limit and behind the previous attempt's slot.
  */
 export function createUploadScheduler(options) {
   const opts = options || {};
-  const limit = Math.max(1, Math.floor(Number(opts.limit) || UPLOAD_CONCURRENCY));
+  let limit = Math.max(1, Math.floor(Number(opts.limit) || UPLOAD_CONCURRENCY));
   const startTask = typeof opts.start === 'function' ? opts.start : (task) => task.start();
   const pending = [];
   const active = new Set();
   const parked = [];
+  // Every task this scheduler has adopted. Ownership survives settling: a row
+  // that failed or was canceled is still this queue's row, so its manual retry
+  // must come back through the queue instead of starting beside the live limit.
+  // A WeakSet, not a Set: a settled task object (and the File it closes over)
+  // must be collectable once the UI drops the row instead of being retained here
+  // for the lifetime of the scheduler.
+  const owned = new WeakSet();
+  // Requeued while the previous attempt still held a slot: re-enter pending
+  // when that attempt releases it, never before (that would exceed the limit).
+  const waitingRelease = new Set();
   let paused = false;
   let idleWaiters = [];
+  // Set by close(): nothing may be adopted or started again, and every waiter
+  // that is still waiting for a slot is released as interrupted. Retiring an
+  // uploader flips this synchronously, so a sign-out cannot be raced by a
+  // folder walk or a click that queued something a microtask earlier.
+  let closed = false;
 
   const isIdle = () => active.size === 0 && pending.length === 0 && parked.length === 0;
+
+  /** Tell a raw task which scheduler owns it; the scheduler is reusable. */
+  function adopt(task) {
+    if (!task) return;
+    // WeakSet keys must be objects: a primitive task is not something this
+    // scheduler can own (the test mocks are plain objects and keep working).
+    if (typeof task !== 'object' && typeof task !== 'function') return;
+    owned.add(task);
+    if (typeof task.attachScheduler === 'function') task.attachScheduler(api);
+  }
+
   function settleIdle() {
-    if (!isIdle() || !idleWaiters.length) return;
+    if (!idleWaiters.length) return;
+    // A closed scheduler is idle for good: a folder plan waiting for a slot
+    // must not hang after the uploader it queued into was retired.
+    if (!closed && !isIdle()) return;
     const waiters = idleWaiters;
     idleWaiters = [];
     for (const resolve of waiters) resolve();
   }
 
+  /** Stop one adopted row for good; a stub without retire() is marked canceled. */
+  function retireTask(task) {
+    if (!task) return;
+    if (typeof task.retire === 'function') {
+      try { task.retire(); } catch { /* a broken row must not block retirement */ }
+      return;
+    }
+    if (typeof task === 'object' && !isTerminalState(task.state)) task.state = 'canceled';
+  }
+
   function pump() {
+    if (closed) {
+      // A closed scheduler never starts anything, but it must not look busy:
+      // release every waiter so a folder plan cannot hang on a dead uploader.
+      pending.length = 0;
+      parked.length = 0;
+      waitingRelease.clear();
+      settleIdle();
+      return;
+    }
     while (!paused && active.size < limit && pending.length) {
       const task = pending.shift();
+      // A row canceled (or finished/failed) while it was waiting must be
+      // dropped here, not started: with one slot the queue may sit for seconds
+      // while the user cancels the next file.
+      if (!task || isTerminalState(task.state)) continue;
+      // A waiting row the user paused is not runnable. Park it and keep going:
+      // a paused row must not block the runnable rows behind it, or one paused
+      // file would freeze every transfer still waiting for a free slot. 全部继续
+      // puts it back in front of the queue.
+      if (task.state === 'paused') {
+        parked.push(task);
+        continue;
+      }
       active.add(task);
       let job;
       try { job = Promise.resolve(startTask(task)); } catch (error) { job = Promise.reject(error); }
       job.then(() => {}, () => {}).finally(() => {
         active.delete(task);
-        // A parked task is unfinished, not settled: resume() restarts it.
-        if (task && task.state === 'paused') parked.push(task);
+        if (task) {
+          if (waitingRelease.has(task)) {
+            waitingRelease.delete(task);
+            // The old attempt has released its slot: only now may the
+            // retried/resumed row re-enter, and only if it is still runnable.
+            if (closed) { /* a closed scheduler re-admits nothing */ }
+            else if (task.state === 'paused') parked.push(task);
+            else if (!isTerminalState(task.state) && !pending.includes(task)) pending.push(task);
+          } else if (task.state === 'paused' && !closed) {
+            // A parked task is unfinished, not settled: resume() restarts it.
+            parked.push(task);
+          }
+        }
         pump();
         settleIdle();
       });
@@ -613,47 +958,212 @@ export function createUploadScheduler(options) {
     settleIdle();
   }
 
-  return {
-    limit,
+  const api = {
+    get limit() { return limit; },
+    /**
+     * Change the number of transfers allowed at once.
+     *
+     * Raising it pumps immediately, so a queued file starts on the next tick;
+     * lowering it does not abort anything — the active transfers run out and
+     * the pump simply stops refilling until it is back below the new limit.
+     * Returns the limit that is in force (clamped to at least one).
+     */
+    setLimit(value) {
+      const next = Math.max(1, Math.floor(Number(value) || limit));
+      if (next !== limit) limit = next;
+      if (!closed) pump();
+      return limit;
+    },
     get paused() { return paused; },
+    get closed() { return closed; },
     get activeCount() { return active.size; },
     get pendingCount() { return pending.length; },
 
     /** Queue one task; it starts immediately when a slot is free. */
     add(task) {
       if (!task) return;
+      if (closed) {
+        // The owner is gone: adopt nothing and start nothing. The task itself
+        // carries the lifetime signal when it came from this uploader, so it is
+        // already settling as interrupted; a foreign row is left untouched.
+        retireTask(task);
+        return;
+      }
+      adopt(task);
       pending.push(task);
       pump();
     },
     addAll(tasks) {
-      for (const task of tasks || []) if (task) pending.push(task);
-      pump();
+      for (const task of tasks || []) {
+        if (!task) continue;
+        if (closed) { retireTask(task); continue; }
+        adopt(task);
+        pending.push(task);
+      }
+      if (!closed) pump();
     },
 
     /** 全部暂停: abort what is running, keep everything else queued. */
     pause() {
-      if (paused) return;
+      if (paused || closed) return;
       paused = true;
       for (const task of Array.from(active)) {
         if (task && typeof task.pause === 'function') task.pause();
+      }
+      // A row the user paused while it was still waiting is unfinished too, so
+      // it belongs with the parked ones and comes back on 全部继续.
+      for (let index = pending.length - 1; index >= 0; index -= 1) {
+        const task = pending[index];
+        if (task && task.state === 'paused') { pending.splice(index, 1); parked.push(task); }
       }
     },
 
     /** 全部继续: re-queue the parked tasks in front of the untouched ones. */
     resume() {
-      if (!paused) return;
+      if (closed) return;
+      if (!paused && !parked.length) return;
       paused = false;
-      if (parked.length) pending.unshift(...parked.splice(0));
+      // Parked rows come back in front of the untouched queue. A row whose
+      // attempt is still active, however, must go through requeue(): that is
+      // the path that defers its re-entry until the old attempt releases its
+      // slot. Pushing it straight into pending here would either overrun the
+      // limit or — with one slot — leave it stranded, because the retiring
+      // attempt would never see it as waiting to re-enter.
+      const revived = parked.splice(0);
+      const front = [];
+      for (const task of revived) {
+        // A row canceled (or finished/failed) while parked must never be
+        // resurrected by 全部继续: markQueued() would wipe its terminal state.
+        if (!task || isTerminalState(task.state)) continue;
+        if (active.has(task)) {
+          api.requeue(task);
+          continue;
+        }
+        if (pending.includes(task)) continue;
+        markQueued(task);
+        front.push(task);
+      }
+      pending.unshift(...front);
+      // 全部暂停 paused these rows in place, where they still occupy a slot
+      // until the aborted request unwinds: they never reached parked, so the
+      // parked list above cannot bring them back. Re-enter each through
+      // requeue(), which marks it queued now and defers its re-entry to
+      // waitingRelease until the old attempt releases its slot — so the freed
+      // slot and the live limit still govern. Without this a task paused
+      // mid-request and resumed synchronously stays paused forever, because no
+      // other path ever moves it back to the queue.
+      for (const task of Array.from(active)) {
+        if (!task || task.state !== 'paused') continue;
+        api.requeue(task);
+      }
       pump();
     },
 
     /** The tasks currently transferring (a snapshot, safe to iterate). */
     activeTasks() { return Array.from(active); },
 
+    /**
+     * Drop one canceled row from this scheduler's waiting bookkeeping.
+     *
+     * A per-batch abort cancels the rows it owns while some of them are still
+     * pending, parked (全部暂停) or waiting for an old attempt to release its
+     * slot. Those entries are terminal now, but leaving them in the arrays
+     * would keep whenIdle() pinned on work that can never run and would let a
+     * later pump resurrect a canceled row. The active set is deliberately
+     * untouched: a running attempt still owns its slot until it unwinds, and
+     * its settle handler removes it and refills.
+     *
+     * No pump here: cancelBatch() calls this from an abort dispatch where the
+     * rest of the same batch may not have been canceled yet, so starting a
+     * freed slot now could run a file the user just canceled. The attempt that
+     * unwinds (or the next settle) refills as usual.
+     */
+    remove(task) {
+      if (!task) return;
+      for (let index = pending.length - 1; index >= 0; index -= 1) {
+        if (pending[index] === task) pending.splice(index, 1);
+      }
+      for (let index = parked.length - 1; index >= 0; index -= 1) {
+        if (parked[index] === task) parked.splice(index, 1);
+      }
+      waitingRelease.delete(task);
+      settleIdle();
+    },
+
+    /** Is this row owned by this scheduler? Ownership outlives a settled attempt. */
+    owns(task) {
+      return owned.has(task);
+    },
+
+    /** True while the user is waiting for 全部继续 on this row. */
+    isParked(task) {
+      return parked.includes(task);
+    },
+
+    /**
+     * Manual retry/resume of a row this scheduler already knows.
+     *
+     * The transfer must not start here: it goes queued and back into pending,
+     * so it waits for the live limit and, when the previous attempt is still
+     * unwinding, for that attempt to release its slot. Parked and duplicate
+     * entries of the same task are dropped first, so one row never runs twice.
+     * Canceling a row while it waits works as usual: the pump drops a
+     * terminal row instead of starting it.
+     * Returns false when the row is unknown (the raw task then starts itself).
+     */
+    requeue(task) {
+      if (!task || !this.owns(task)) return false;
+      // A closed scheduler has no runtime left: a manual 重试/继续 must not
+      // resurrect the row (the owning task's own guard also refuses).
+      if (closed) return true;
+      for (let index = parked.length - 1; index >= 0; index -= 1) if (parked[index] === task) parked.splice(index, 1);
+      for (let index = pending.length - 1; index >= 0; index -= 1) if (pending[index] === task) pending.splice(index, 1);
+      markQueued(task);
+      if (active.has(task)) {
+        // The old attempt still occupies a slot: mark it queued now, re-enter
+        // pending only when that attempt settles — never above the limit.
+        waitingRelease.add(task);
+        pump();
+        return true;
+      }
+      waitingRelease.delete(task);
+      pending.push(task);
+      pump();
+      return true;
+    },
+
+    /** Queue a task's retry/resume through this scheduler (alias of requeue). */
+    retry(task) { return this.requeue(task); },
+
+    /**
+     * Stop this scheduler for good (an uploader is being retired).
+     *
+     * Synchronous, and the only place that changes anything for pending rows:
+     * it drops the waiting/parked/waiting-release sets before retiring each
+     * row, so a pump triggered by a settling attempt cannot start one of them
+     * in between. Active attempts are retired too (their lifetime signal also
+     * aborts), and every idle waiter is released. Idempotent.
+     */
+    close() {
+      if (closed) return;
+      closed = true;
+      const waiting = pending.splice(0);
+      const parkedRows = parked.splice(0);
+      const releasing = Array.from(waitingRelease);
+      waitingRelease.clear();
+      const rows = new Set([...waiting, ...parkedRows, ...releasing, ...active]);
+      rows.delete(null);
+      rows.delete(undefined);
+      for (const task of rows) retireTask(task);
+      paused = false;
+      settleIdle();
+    },
+
     /** Resolves once nothing is running and nothing is waiting. */
     whenIdle() {
-      if (isIdle()) return Promise.resolve();
+      if (closed || isIdle()) return Promise.resolve();
       return new Promise((resolve) => { idleWaiters.push(resolve); });
     },
   };
+  return api;
 }

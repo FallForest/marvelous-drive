@@ -72,6 +72,35 @@ db.exec(`
     WHERE deleted_at IS NULL;
   CREATE INDEX IF NOT EXISTS nodes_live_parent ON nodes(parent_id)
     WHERE deleted_at IS NULL;
+  -- Merge preflight (POST /nodes/merge-children) resolves many exact child
+  -- lookups in one statement. The columns are in probe order -- folder, exact
+  -- name, kind -- and id closes the entry so the deterministic "lowest id"
+  -- choice is read straight from the index. Partial for the same reason as the
+  -- listing probes: a trashed child can never be a merge match.
+  CREATE INDEX IF NOT EXISTS nodes_live_parent_name_kind
+    ON nodes(parent_id, name, kind, id)
+    WHERE deleted_at IS NULL;
+
+  -- Folder covers (ops/folder-covers.js). One listing page probes each folder a
+  -- bounded number of times: its own newest photo, then up to six child folders
+  -- and their newest photos, then two levels down. Both indexes are keyed and
+  -- ordered exactly as those probes read them -- equality on parent_id, then
+  -- updated_at DESC and id -- so each probe is one seek with no sort.
+  --
+  -- They are partial for the same reason the probes are selective: a cover must
+  -- be a live file that actually has bytes, and a descent only follows live
+  -- folders. Keeping trashed rows, folders on the photo index and the other
+  -- kinds on the folder index out of the tree makes the six-child cap six
+  -- entries rather than six filtered candidates. The photo predicate is the
+  -- "has decodable content" half of the query's own filter; the MIME/name half
+  -- stays in the query so the index never needs rewriting when that list grows.
+  CREATE INDEX IF NOT EXISTS nodes_live_photo_cover
+    ON nodes(parent_id, updated_at DESC, id)
+    WHERE kind='file' AND deleted_at IS NULL
+      AND blob_hash IS NOT NULL AND size > 0;
+  CREATE INDEX IF NOT EXISTS nodes_live_folder_cover
+    ON nodes(parent_id, updated_at DESC, id)
+    WHERE kind='folder' AND deleted_at IS NULL;
 
   CREATE TABLE IF NOT EXISTS blobs (
     hash       TEXT PRIMARY KEY,

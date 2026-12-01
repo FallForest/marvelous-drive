@@ -14,6 +14,7 @@
  */
 
 import { h } from './dom.js';
+import { renderSelect } from './select.js';
 import { isTrashDeletedWithin, routePath } from './state.js';
 
 /** Keep in step with the server's TRASH_QUERY_MAX; the field enforces it too. */
@@ -121,15 +122,6 @@ export function trashFilterEmptyText(route) {
 }
 
 /**
- * One <option>. `value` is written as an attribute (not the IDL property) so the
- * markup and the live control agree before any script touches the select, and
- * `select.value = kind` then reflects the route.
- */
-function option(value, label, selected) {
-  return h('option', { attrs: { value, selected: selected ? true : null } }, label);
-}
-
-/**
  * The filter control that triggered the current navigation, by field name.
  *
  * A filter change IS a navigation, and the shell rebuilds the form for it, so
@@ -211,25 +203,27 @@ export function renderTrashFilter(ctx) {
     style: CONTROL_STYLE,
   });
 
-  const select = h('select', {
-    class: 'input',
+  // The app's own dropdown in place of <select>: same `name`, same `.value`,
+  // same `change` event, so the filter path below and the shell's "refocus the
+  // control that filtered" logic are unchanged. What changes is the popup: the
+  // OS no longer paints a light sheet over this dark page.
+  const select = renderSelect({
     name: 'kind',
-    attrs: { 'aria-label': '按类型筛选回收站' },
-    style: CONTROL_STYLE,
-  }, ...KIND_OPTIONS.map(([value, label]) => option(value, label, value === kind)));
-  select.value = kind;
+    className: 'trash-select',
+    label: '按类型筛选回收站',
+    value: kind,
+    align: 'start',
+    options: KIND_OPTIONS.map(([value, label]) => ({ value, label })),
+  });
 
-  // Same native <select> pattern as the type filter: one keystroke choice, the
-  // platform's own picker on a phone, and the value IS the route value. A row of
-  // segmented buttons would look nice and cost a custom tab/arrow implementation
-  // for no extra information.
-  const withinSelect = h('select', {
-    class: 'input',
+  const withinSelect = renderSelect({
     name: 'deletedWithin',
-    attrs: { 'aria-label': '按删除时间筛选回收站' },
-    style: CONTROL_STYLE,
-  }, ...WITHIN_OPTIONS.map(([value, label]) => option(value, label, value === deletedWithin)));
-  withinSelect.value = deletedWithin;
+    className: 'trash-select',
+    label: '按删除时间筛选回收站',
+    value: deletedWithin,
+    align: 'start',
+    options: WITHIN_OPTIONS.map(([value, label]) => ({ value, label })),
+  });
 
   const submit = h('button', { class: 'btn', attrs: { type: 'submit' } }, '搜索');
 

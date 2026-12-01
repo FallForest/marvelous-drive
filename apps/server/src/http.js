@@ -153,7 +153,7 @@ function parseRange(header, size) {
  * for a remote one. Every user-facing download goes through here instead, so
  * swapping the backend later does not mean rewriting the routes.
  */
-export async function sendBlob(req, res, backend, key, { mime, download = false, filename, headers: extraHeaders, acceptRanges = true, onStart } = {}) {
+export async function sendBlob(req, res, backend, key, { mime, download = false, inline = false, filename, headers: extraHeaders, acceptRanges = true, onStart } = {}) {
   const info = await backend.stat(key)
   if (!info) throw fail(404, 'NOT_FOUND', 'File was not found.')
   // The client can vanish while the backend answers; do not start a body (or
@@ -166,13 +166,16 @@ export async function sendBlob(req, res, backend, key, { mime, download = false,
     'cache-control': 'private, max-age=0, must-revalidate',
     ...extraHeaders,
   }
-  if (download) {
+  if (download || inline) {
     const name = basename(filename || key).toWellFormed()
     // HTTP field values cannot contain Chinese or emoji. Keep an ASCII
     // fallback for older clients and carry the real name in RFC 5987 UTF-8.
     const fallback = name.replace(/[^\x20-\x7e]|["\\]/g, '_')
     const encoded = encodeURIComponent(name).replace(/[!'()*]/g, (char) => '%' + char.charCodeAt(0).toString(16).toUpperCase())
-    headers['content-disposition'] = `attachment; filename="${fallback}"; filename*=UTF-8''${encoded}`
+    // `inline` is the same filename contract for a document a browser should
+    // paint itself (the PDF reader) rather than hand to the download manager.
+    const disposition = download ? 'attachment' : 'inline'
+    headers['content-disposition'] = `${disposition}; filename="${fallback}"; filename*=UTF-8''${encoded}`
   }
   // A caller that answers one immutable representation (a thumbnail) must not
   // honour Range: a 206 would fragment a response the client caches per URL.

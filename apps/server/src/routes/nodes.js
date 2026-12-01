@@ -7,6 +7,7 @@ import {
   closeArchiveDownload, createArchiveDownload, openArchiveDownload, releaseArchiveDownload,
 } from '../ops/archive-downloads.js'
 import { recordAudit } from '../ops/audit.js'
+import { folderCovers } from '../ops/folder-covers.js'
 import { acquireLock, activeLock, releaseLock } from '../ops/locks.js'
 import { removeFromIndex, renameInIndex } from '../ops/search-index.js'
 import { queueIndex as indexNode } from '../ops/index-jobs.js'
@@ -37,6 +38,16 @@ const SORTS = {
  * one pass, so above it the endpoint says so instead of truncating.
  */
 const MERGE_MANIFEST_LIMIT = 5000
+
+/**
+ * Bounds for the batch child lookup a merge preflight sends.
+ *
+ * The client resolves one folder at a time, so 256 lookups is already far more
+ * than a single merge step needs; the cap is what keeps the request body, the
+ * number of parent prechecks and the JSON array SQLite has to parse bounded.
+ */
+const MERGE_CHILDREN_MAX = 256
+const MERGE_PARENT_ID_MAX = 128
 
 /**
  * Longest trash search term the server will look at.
@@ -170,6 +181,9 @@ function listNodes(userId, { parentId, trash, starred, sort = 'name', kind, q = 
       GROUP BY parent_id`).all(...folderIds, userId, userId)
     for (const count of counts) childCounts.set(count.parent_id, { files: count.files, folders: count.folders })
   }
+  // One batched lookup for the page's folders, reusing the ids above. The map
+  // is optional: callers that do not know about covers keep the old shape.
+  const folderCoverById = folderIds.length ? folderCovers(userId, folderIds) : null
   // Trashed rows keep where they were: the originalPath is the same breadcrumb
   // shape as GET /nodes/:id/path, root-to-immediate-parent. Resolved once per
   // distinct parent in the page, and only through pathTo/getNode, so ancestors
@@ -191,6 +205,8 @@ function listNodes(userId, { parentId, trash, starred, sort = 'name', kind, q = 
       const extra = !trash && row.kind === 'folder'
         ? { childCounts: childCounts.get(row.id) ?? { files: 0, folders: 0 } }
         : {}
+      const cover = !trash && row.kind === 'folder' ? folderCoverById?.get(row.id) : null
+      if (cover) extra.folderCover = cover
       if (trash) {
         extra.originalPath = originalPathFor(row.parent_id)
         // Paged trash rows also name the deletion they belong to, so the client
@@ -427,6 +443,98 @@ export function registerNodeRoutes(router) {
         const { buildZipFrom } = await import('../text/zip.js')
         return buildZipFrom(user.id, roots, { signal, onProgress })
       },
+    })
+  })
+
+  /**
+   * Resolves many (parent, name, kind) triples at once for a merge preflight.
+   *
+   * Read-only and additive: this is the "what does the server already have
+   * under these names?" half of merging a local folder into an existing one,
+   * and it creates, renames and deletes nothing. `matches` is aligned
+   * one-for-one with `lookups`; a name the caller cannot see is null, which is
+   * the same answer a missing one gets.
+   *
+   * Authorisation is per lookup, not per request. The root is the caller's own
+   * namespace only — a member's shared folder is never "root" for them. Every
+   * distinct non-null parent is checked first through requireNode plus the live
+   * folder check, exactly as the listing route does it, so a missing parent is
+   * a 404 and a file parent a 400 before anything is resolved.
+   *
+   * The lookup itself is a single statement: `json_each` turns the payload into
+   * one row per triple, and the partial `nodes_live_parent_name_kind` index
+   * answers each of them by seek. Inside a folder visibility is the folder's
+   * (owner or workspace member), matching every other child listing; at the
+   * root it stays the caller's own rows, matching `nodes_unique_name`. Rows the
+   * caller cannot read and trashed rows are simply not selected, and `ORDER BY`
+   * position then ascending id makes the lowest id the first row per triple.
+   */
+  router.post('/api/v1/nodes/merge-children', async (ctx) => {
+    const user = userFromRequest(ctx.req, ctx.url)
+    const input = await ctx.json(512 * 1024)
+    const lookups = input.lookups
+    if (!Array.isArray(lookups)) ctx.fail(400, 'INVALID_INPUT', 'lookups must be an array.')
+    if (!lookups.length) ctx.fail(400, 'INVALID_INPUT', 'lookups must contain at least one entry.')
+    if (lookups.length > MERGE_CHILDREN_MAX) {
+      ctx.fail(400, 'INVALID_INPUT', `At most ${MERGE_CHILDREN_MAX} lookups can be resolved at once.`)
+    }
+    const wanted = []
+    const parents = new Set()
+    for (const lookup of lookups) {
+      if (lookup === null || typeof lookup !== 'object' || Array.isArray(lookup)) {
+        ctx.fail(400, 'INVALID_INPUT', 'Every lookup must be an object.')
+      }
+      const kind = lookup.kind
+      if (kind !== 'file' && kind !== 'folder') ctx.fail(400, 'INVALID_INPUT', 'kind must be "file" or "folder".')
+      if (!Object.hasOwn(lookup, 'parentId')) ctx.fail(400, 'INVALID_INPUT', 'Every lookup needs a parentId (null for the root).')
+      const parentId = lookup.parentId
+      if (parentId !== null && (typeof parentId !== 'string' || !parentId || parentId.length > MERGE_PARENT_ID_MAX)) {
+        ctx.fail(400, 'INVALID_INPUT', 'parentId must be null or a folder id.')
+      }
+      // A name is a string, and normalizeName is the one definition of a legal
+      // one, so a lookup can never accept a name create/rename would reject.
+      // Not coerced: `{"name": 5}` is a client bug, not a file called "5".
+      if (typeof lookup.name !== 'string') ctx.fail(400, 'INVALID_INPUT', 'Every lookup needs a string name.')
+      const name = normalizeName(lookup.name)
+      wanted.push({ parentId, name, kind })
+      if (parentId !== null) parents.add(parentId)
+    }
+    // One precheck per distinct parent, never per lookup: an unknown id keeps
+    // requireNode's 404, a file parent the listing routes' 400.
+    for (const parentId of parents) {
+      const parent = requireNode(user.id, parentId)
+      if (parent.deleted_at) ctx.fail(404, 'NOT_FOUND', 'Folder was not found.')
+      if (parent.kind !== 'folder') ctx.fail(400, 'NOT_FOLDER', 'The parent must be a folder.')
+    }
+    const rows = db.prepare(`SELECT j.key AS position, n.id, n.parent_id, n.kind, n.name, n.size, n.blob_hash, n.version
+        FROM json_each(?) AS j
+        JOIN nodes n ON n.parent_id IS json_extract(j.value, '$.parentId')
+                    AND n.name = json_extract(j.value, '$.name')
+                    AND n.kind = json_extract(j.value, '$.kind')
+       WHERE n.deleted_at IS NULL
+         AND (n.user_id=?
+              OR (json_extract(j.value, '$.parentId') IS NOT NULL
+                  AND EXISTS (SELECT 1 FROM memberships m WHERE m.user_id=? AND m.workspace_id=n.workspace_id)))
+       ORDER BY j.key, n.id`)
+      .all(JSON.stringify(wanted), user.id, user.id)
+    const first = new Map()
+    for (const row of rows) if (!first.has(row.position)) first.set(row.position, row)
+    // The compact node shape on purpose: a merge compares ids, sizes and blob
+    // hashes, and the full node payload would balloon a 256-entry answer.
+    sendJson(ctx.res, 200, {
+      matches: wanted.map((lookup, index) => {
+        const row = first.get(index)
+        if (!row) return null
+        return {
+          id: row.id,
+          parentId: row.parent_id ?? null,
+          kind: row.kind,
+          name: row.name,
+          size: row.size,
+          blobHash: row.blob_hash ?? null,
+          version: row.version,
+        }
+      }),
     })
   })
 

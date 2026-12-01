@@ -1,28 +1,43 @@
 /*
  * uploads.js — the client-side upload gestures.
  *
- * The transfer machinery (chunking, resume, dedupe, the 3-slot scheduler) lives
- * in upload.js and upload-queue.js; folder trees in folder-upload.js. What lives
- * here is the glue app.js used to hold: the hidden file input, the
- * "文件 / 文件夹" menu, and the toasts around a batch.
+ * The transfer machinery (chunking, resume, dedupe, the shared scheduler whose
+ * slot count is the user's 同时上传 setting) lives in upload.js and
+ * upload-queue.js; folder trees in folder-upload.js. What lives here is the glue
+ * app.js used to hold: the hidden file input, the "文件 / 文件夹" menu, and the
+ * toasts around a batch.
  */
 
 import { h } from './dom.js';
 import { request } from './api.js';
 import { toast, openMenu, dialog } from './ui.js';
 import { bytes } from './format.js';
-import { createFolder } from './files.js';
 import { pickDirectoryPlan, prepareFolderFiles, uploadPlan } from './folder-upload.js';
 import { sha256 } from './upload.js';
 import { store, session } from './session.js';
 import {
-  clearLiveHandle, fileFromHandle, forgetHandle, listHandles, matchSessions, receivedBytes,
-  rememberHandle, resumeKey, resumeLabel, setLiveHandle,
+  fileFromHandle, forgetHandle, listHandles, matchSessions, receivedBytes,
+  rememberHandle, resumeKey, resumeLabel,
 } from './upload-resume.js';
 import { runtime } from './runtime.js';
 
+/**
+ * How many files one folder plan may hand to the shared scheduler at once.
+ *
+ * The plan's own worker count is not the transfer limit — uploader.setLimit()
+ * is, and it applies to the single scheduler every path shares. Planning six
+ * files ahead is what keeps a raised limit effective for a folder that is
+ * already running: the extra tasks are queued in the scheduler, so going from
+ * 3 to 6 slots starts the next three immediately instead of waiting for the
+ * plan to walk to them.
+ */
+const FOLDER_UPLOAD_SLOTS = 6;
+
 /** The lazily created <input type=file>. One per page, kept for the session. */
 export function pickFiles(uploader) {
+  // The gesture belongs to the account it was started for: opening a picker
+  // after a sign-out would remember handles into the next account.
+  if (isRetired(uploader)) return;
   if (session.filePicker) {
     session.filePicker.click();
     return;
@@ -34,18 +49,25 @@ export function pickFiles(uploader) {
   // through to the plain input below.
   if (typeof window !== 'undefined' && typeof window.showOpenFilePicker === 'function') {
     window.showOpenFilePicker({ multiple: true, mode: 'read' }).then(async (handles) => {
+      if (isRetired(uploader)) return;
       const picked = [];
       for (const handle of handles || []) {
+        // Check before every handle: the picker can return after a sign-out and
+        // its getFile() can resolve after the account switched pages.
+        if (isRetired(uploader)) return;
         try {
           const file = await handle.getFile();
-          setLiveHandle(file, handle);
-          rememberHandle(file, handle);
+          if (isRetired(uploader)) return;
+          await rememberHandle(file, handle, undefined, uploader.userId);
+          if (isRetired(uploader)) return;
           picked.push(file);
         } catch { /* a handle that cannot be read is simply skipped */ }
       }
-      if (picked.length) uploadFiles(uploader, picked);
+      if (isRetired(uploader) || !picked.length) return;
+      uploadFiles(uploader, picked);
     }).catch((error) => {
       if (error && error.name === 'AbortError') return; // the user cancelled
+      if (isRetired(uploader)) return;
       openPlainPicker(uploader);
     });
     return;
@@ -55,16 +77,22 @@ export function pickFiles(uploader) {
 
 /** The fallback picker: no handles, so no cross-reload resume for these files. */
 function openPlainPicker(uploader) {
+  if (isRetired(uploader)) return;
   if (!session.filePicker) {
-    session.filePicker = h('input', {
+    // The listener closes over its own input, not the shared session slot: a
+    // later account must never read files left on an older element, and the
+    // value is cleared before any upload so the same file can be picked again.
+    const input = h('input', {
       attrs: { type: 'file', multiple: 'multiple', style: 'position:fixed;left:-9999px;opacity:0', 'aria-hidden': 'true', tabindex: '-1' },
       on: { change: () => {
-        const files = Array.from(session.filePicker.files || []);
-        session.filePicker.value = '';
+        const files = Array.from(input.files || []);
+        input.value = '';
+        if (isRetired(uploader)) return;
         if (files.length) uploadFiles(uploader, files);
       } },
     });
-    document.body.appendChild(session.filePicker);
+    session.filePicker = input;
+    document.body.appendChild(input);
   }
   session.filePicker.click();
 }
@@ -74,16 +102,21 @@ function openPlainPicker(uploader) {
  * only take loose files is not a drive. Both branches land in the same queue.
  */
 export function pickUploadKind(uploader, anchor) {
+  // The menu is a browser affordance of one account: an old closure must not
+  // put a "上传文件夹" entry in front of the next account's session.
+  if (isRetired(uploader)) return;
   openMenu({
     anchor,
     items: [
-      { label: '上传文件', icon: 'file', onSelect: () => pickFiles(uploader) },
+      { label: '上传文件', icon: 'file', onSelect: () => { if (!isRetired(uploader)) pickFiles(uploader); } },
       {
         label: '上传文件夹',
         icon: 'folder',
         onSelect: async () => {
+          if (isRetired(uploader)) return;
           const target = currentParentId();
           if (target === undefined) return;
+          if (isRetired(uploader)) return;
           // The picker is entered as a FACTORY, not as a resolved plan: nothing
           // is queued while the OS dialog is open, and the walk that follows
           // reports its own counts into the same preparation row.
@@ -116,6 +149,49 @@ function isAbort(error) {
 }
 
 /**
+ * The account lifetime signal of the uploader a gesture captured, or null.
+ *
+ * Every gesture here closes over the uploader it started with. That signal is
+ * what makes the closure safe: once the account signs out (or switches), the
+ * signal is aborted and no old continuation may write a request, a row, a toast
+ * or a remembered handle into the new account.
+ */
+function accountSignal(uploader) {
+  const signal = uploader && uploader.signal;
+  return signal && typeof signal.addEventListener === 'function' ? signal : null;
+}
+
+/** True once the captured uploader was retired (sign-out or account switch). */
+function isRetired(uploader) {
+  return !!(uploader && (uploader.retired === true || (uploader.signal && uploader.signal.aborted)));
+}
+
+/**
+ * One signal that aborts when the account dies or this gesture is cancelled.
+ *
+ * Native AbortSignal.any is used when present; the listener fallback keeps the
+ * module working in an older browser or a test stub. Null is returned only when
+ * there is nothing to listen to, which keeps the headless callers unchanged.
+ */
+function combineSignals(...signals) {
+  const list = signals.filter(Boolean);
+  if (!list.length) return null;
+  if (list.length === 1) return list[0];
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.any === 'function') {
+    try { return AbortSignal.any(list); } catch { /* fall through to the listeners */ }
+  }
+  const combined = new AbortController();
+  for (const signal of list) {
+    if (signal.aborted) { combined.abort(); break; }
+  }
+  const stop = () => combined.abort();
+  for (const signal of list) {
+    if (typeof signal.addEventListener === 'function') signal.addEventListener('abort', stop, { once: true });
+  }
+  return combined.signal;
+}
+
+/**
  * Repaints the shell after a walk, swallowing a failure: the caller is already
  * on the error or cancel path and must not be derailed by a refresh.
  */
@@ -140,9 +216,14 @@ function hashBytesLabel(hashed, total) {
  * dialog is open — the factory is the thing that opens it.
  */
 export async function uploadFolderPlan(uploader, planOrFactory, parentId) {
+  if (isRetired(uploader)) return;
   try {
     return await mergeFolderPlan(uploader, planOrFactory, parentId);
   } catch (error) {
+    // A retired account gets no report at all: the rows and the refresh belong
+    // to a session that no longer exists, and the toast would surface in the
+    // next account's page.
+    if (isRetired(uploader)) return;
     if (isAbort(error)) {
       toast('已取消这次上传。', { type: 'info', timeout: 2400 });
       await refreshQuietly();
@@ -170,6 +251,10 @@ export async function uploadFolderPlan(uploader, planOrFactory, parentId) {
  */
 function openPreparation(uploader) {
   const controller = new AbortController();
+  // The walk is cancelled by its own row OR by the account that started it. The
+  // combined signal is what every request and stage listener receives, so a
+  // sign-out stops the walk exactly like the row's cancel button does.
+  const signal = combineSignals(controller.signal, accountSignal(uploader)) || controller.signal;
   let cancelDialog = null;
   let preparation = null;
   let entered = false;
@@ -187,8 +272,8 @@ function openPreparation(uploader) {
   };
   const noopRow = { update() {}, end() {}, cancel() { return false; } };
   const handle = {
-    signal: controller.signal,
-    get aborted() { return controller.signal.aborted; },
+    signal,
+    get aborted() { return signal.aborted || controller.signal.aborted || isRetired(uploader); },
     /**
      * Creates the row on first use. `name`/`count` are only read the first time;
      * later calls keep the row's identity so a scan cannot rename the batch.
@@ -197,6 +282,7 @@ function openPreparation(uploader) {
       // A walk that already finished never resurrects its row: the buffer is
       // dropped instead, so a late report cannot reopen a settled batch.
       if (entered) return null;
+      if (handle.aborted) return null;
       if (preparation) return preparation;
       const label = String(name || '文件夹');
       const total = Math.max(0, Math.floor(Number(count) || 0));
@@ -214,7 +300,7 @@ function openPreparation(uploader) {
     setDialog(close) { cancelDialog = close; },
     clearDialog(close) { if (!close || cancelDialog === close) cancelDialog = null; },
     update(patch) {
-      if (!patch || entered) return;
+      if (!patch || entered || handle.aborted) return;
       if (!preparation) {
         pending = Object.assign({}, pending || {}, patch);
         return;
@@ -277,6 +363,15 @@ function presentProgress(state) {
     patch.progress = total ? Math.min(1, done / total) : null;
     return patch;
   }
+  if (state.stage === 'file-metadata') {
+    // Per-file exact lookups, unlike the directory pass above: this one counts
+    // files that were really checked, so the percentage is honest as it moves.
+    const done = Math.max(0, Number(state.done) || 0);
+    const total = Math.max(0, Number(state.total) || 0);
+    patch.detail = '正在核对 ' + done + '/' + total + ' 个文件是否已在云端';
+    patch.progress = total ? Math.min(1, done / total) : null;
+    return patch;
+  }
   if (state.stage === 'files') {
     const done = Math.max(0, Number(state.done) || 0);
     const total = Math.max(0, Number(state.total) || 0);
@@ -290,8 +385,26 @@ function presentProgress(state) {
     patch.progress = hashTotal > 0 ? Math.min(1, hashed / hashTotal) : null;
     return patch;
   }
+  if (state.stage === 'transfer') {
+    // The transfer stage counts FILES, not bytes: a per-file outcome is what the
+    // row can promise honestly, so no byte claim is made here. `phase` is the
+    // optional hint queue.js uses to keep this row in charge of the transfer.
+    const done = Math.max(0, Number(state.done) || 0);
+    const total = Math.max(0, Number(state.total) || 0);
+    const uploaded = Math.max(0, Number(state.uploaded) || 0);
+    const skipped = Math.max(0, Number(state.skipped) || 0);
+    const failed = Math.max(0, Number(state.failed) || 0);
+    patch.phase = 'transfer';
+    patch.detail = '已处理 ' + done + '/' + total + ' · ' + uploaded + ' 个已上传 · ' + skipped + ' 个已跳过'
+      + (failed ? ' · ' + failed + ' 个失败' : '');
+    patch.progress = total ? Math.min(1, done / total) : null;
+    return patch;
+  }
   return patch;
 }
+
+/** The most lookups one merge-children request may carry. */
+const LOOKUP_BATCH = 256;
 
 /**
  * Uses one server folder's subtree manifest when — and only when — it can
@@ -301,14 +414,142 @@ function presentProgress(state) {
  * what is already below it. The manifest answers that in one request, empty
  * directories included. `complete: false` means the server refused to describe
  * the whole tree (it caps the walk), and a partial answer must never be used:
- * it reads as "these files are gone". Everything then falls back to the
- * original per-directory listing, unchanged.
+ * it reads as "these files are gone", so the caller keeps the targeted walk.
+ * A shape that is not the documented one at all is the same answer.
  */
 async function readMergeManifest(root, signal) {
   if (!root || root.kind !== 'folder' || !root.id) return null;
   const payload = await request('/nodes/' + encodeURIComponent(root.id) + '/merge-manifest', { signal });
   if (!payload || payload.complete !== true || !Array.isArray(payload.nodes)) return null;
   return payload.nodes.filter((node) => node && node.id && node.kind);
+}
+
+/**
+ * Why one lookup could not be answered by the exact-children route.
+ *
+ * A missing route (404/405) is the old-server answer and the ONLY network
+ * failure that unlocks the per-directory listing fallback. Everything else — a
+ * 500, a dead connection, an abort — is a failure of this merge, never proof
+ * that nothing matches, so it propagates.
+ */
+function lookupUnsupported(error) {
+  if (!error) return false;
+  return error.status === 404 || error.status === 405;
+}
+
+/**
+ * The POST body of one exact lookup: parent + name + kind, nothing else.
+ * A null parentId is the drive root and is sent as-is by the server contract.
+ */
+function lookupBody(lookups) {
+  return { lookups: lookups.map((lookup) => ({
+    parentId: lookup.parentId || null,
+    name: lookup.name,
+    kind: lookup.kind,
+  })) };
+}
+
+/** How many names one index of a directory bucket may hold before it is dropped. */
+const LOCAL_INDEX_LIMIT = 200000;
+
+/**
+ * The one name normalization every lookup uses: trimmed, inner whitespace
+ * collapsed. A request and its answer must be compared after this, never raw.
+ */
+function normalizeName(name) {
+  return String(name === undefined || name === null ? '' : name).trim().replace(/\s+/g, ' ');
+}
+
+/** A stable Map key for an absent parent: the drive root. */
+function bucketKey(parentId) {
+  return parentId || 'root';
+}
+
+/**
+ * name -> node for one bucket, built once and reused.
+ *
+ * Keyed by the bucket ARRAY (plus its length, so a push of a just-created folder
+ * into an existing bucket invalidates it) in a WeakMap: a single manifest bucket
+ * with thousands of names is indexed in one pass, not scanned once per lookup.
+ * The key is `kind + '\u0000' + name`, so a file and a folder of the same name
+ * stay distinct, and the first node in listing order wins — exactly what the
+ * old `find` did.
+ */
+const localIndexes = new WeakMap();
+function localIndex(bucket) {
+  if (!Array.isArray(bucket)) return null;
+  const cached = localIndexes.get(bucket);
+  if (cached && cached.length === bucket.length) return cached.byKey;
+  const byKey = new Map();
+  let added = 0;
+  for (const node of bucket) {
+    if (!node || typeof node !== 'object' || typeof node.name !== 'string') continue;
+    if (node.kind !== 'file' && node.kind !== 'folder') continue;
+    const key = node.kind + '\u0000' + normalizeName(node.name);
+    if (byKey.has(key)) continue;
+    byKey.set(key, node);
+    added += 1;
+    // An unbounded cache of a pathological bucket is worse than a rescan: stop
+    // before it can grow without limit, and let this lookup miss the tail.
+    if (added > LOCAL_INDEX_LIMIT) break;
+  }
+  localIndexes.set(bucket, { length: bucket.length, byKey });
+  return byKey;
+}
+
+/** The node one complete bucket already holds for kind+name, or null. */
+function bucketNode(bucket, name, kind) {
+  const byKey = localIndex(bucket);
+  if (!byKey) return null;
+  return byKey.get(kind + '\u0000' + normalizeName(name)) || null;
+}
+
+/**
+ * Why one answer from the exact-children route is not the documented envelope.
+ *
+ * A non-array, a length that does not match the request, or an entry that is
+ * neither null nor a well-formed compact node of the requested kind/name/parent
+ * is a protocol failure. Such a payload must never be read as "these names are
+ * absent": that would hide existing files, so the caller falls back to a safe
+ * full listing for the batch and never asks the route again.
+ */
+function lookupMalformed(detail) {
+  const error = new Error('同名查询返回的数据不完整：' + detail);
+  error.code = 'MALFORMED_LOOKUP';
+  return error;
+}
+
+/**
+ * Turns one server `matches` array into per-lookup results, or throws.
+ *
+ * Position IS the alignment: `matches[i]` belongs to `lookups[i]`. A non-null
+ * entry must carry a real id and agree with its request on kind, name and
+ * parentId (after normalization) — anything else is an invalid envelope, not a
+ * missing file. Fields beyond those four are trusted as-is.
+ */
+function alignMatches(lookups, matches) {
+  if (!Array.isArray(matches)) throw lookupMalformed('matches 不是数组');
+  if (matches.length !== lookups.length) {
+    throw lookupMalformed('期望 ' + lookups.length + ' 项，实际 ' + matches.length + ' 项');
+  }
+  return lookups.map((lookup, index) => {
+    const node = matches[index];
+    if (node === null) return null;
+    if (!node || typeof node !== 'object' || Array.isArray(node)) {
+      throw lookupMalformed('第 ' + (index + 1) + ' 项不是节点');
+    }
+    if (node.id === undefined || node.id === null || node.id === '') {
+      throw lookupMalformed('第 ' + (index + 1) + ' 项缺少 id');
+    }
+    if (node.kind !== lookup.kind) throw lookupMalformed('第 ' + (index + 1) + ' 项的 kind 不符');
+    if (normalizeName(node.name) !== normalizeName(lookup.name)) {
+      throw lookupMalformed('第 ' + (index + 1) + ' 项的 name 不符');
+    }
+    if (bucketKey(node.parentId) !== bucketKey(lookup.parentId)) {
+      throw lookupMalformed('第 ' + (index + 1) + ' 项的 parentId 不符');
+    }
+    return node;
+  });
 }
 
 /**
@@ -353,9 +594,22 @@ async function mergeFolderPlan(uploader, planOrFactory, parentId) {
   const prep = openPreparation(uploader);
   let plan = null;
   let summary = null;
+  // The last `transfer` report, kept only to say something true on a cancel:
+  // files that were already uploaded stay uploaded, and that is worth naming.
+  let lastTransfer = null;
+  const cancelNotice = () => {
+    const detail = lastTransfer && Math.max(0, Number(lastTransfer.uploaded) || 0) > 0
+      ? '已完成的 ' + Math.max(0, Number(lastTransfer.uploaded) || 0) + ' 个文件已保留。'
+      : undefined;
+    toast('已取消这次上传。', { type: 'info', timeout: 2400, detail });
+  };
   const report = (state) => {
     if (!state) return;
+    // A report that arrives after retirement must not reopen a row, advance a
+    // count or draw an indeterminate bar into a page that has moved on.
+    if (isRetired(uploader) || prep.aborted) return;
     const patch = presentProgress(state);
+    if (state.stage === 'transfer') lastTransfer = state;
     // A scan names the batch with its root folder, so the row can appear the
     // moment one directory has been counted. Earlier reports only buffer.
     if (state.stage === 'scan') {
@@ -365,13 +619,166 @@ async function mergeFolderPlan(uploader, planOrFactory, parentId) {
     prep.update(patch);
   };
   const directories = new Map();
-  const listFiles = async (targetParent) => {
-    const key = targetParent || 'root';
-    if (!directories.has(key)) {
+  // The exact-children route, once this plan has proven the server has it. A
+  // plan that met a 404/405, or answered with an envelope that could not be
+  // trusted, never asks again: every later lookup goes straight to the
+  // per-directory listing fallback, which an old server can always answer.
+  let lookupRoute = true;
+  const markLookupUnavailable = () => { lookupRoute = false; };
+  /**
+   * The ordinary per-directory read, shared with prepareFolderFiles.
+   *
+   * Returns this plan's bucket when it already has one; `options.live` forces a
+   * fresh read. Every bucket in this Map is a COMPLETE snapshot of its parent —
+   * a complete merge manifest, a full legacy listing, or a folder this plan just
+   * created (empty) — so a name absent from one is honestly absent.
+   */
+  const readForLookup = async (targetParent, options = {}) => {
+    const key = bucketKey(targetParent);
+    const fresh = options.live === true;
+    let bucket = directories.get(key);
+    if (fresh || !bucket) {
       const live = await request('/nodes?parentId=' + encodeURIComponent(key), { signal: prep.signal });
-      directories.set(key, live.nodes || []);
+      if (isRetired(uploader) || prep.aborted) throw abortError();
+      bucket = Array.isArray(live.nodes) ? live.nodes : [];
+      directories.set(key, bucket);
     }
-    return directories.get(key);
+    return bucket;
+  };
+
+  /**
+   * The original per-directory fallback, for a route that is unavailable.
+   *
+   * Reads are cached per plan, so one answer serves every lookup in that
+   * directory; a name that is absent from a complete listing stays absent. Two
+   * names in the same directory therefore cost one request, not two. Every
+   * answered item counts as settled — a miss is an answer too — and the report
+   * fires per directory/item while the fallback is still awaiting.
+   */
+  const listLookups = async (batch, results, options = {}, onSettled) => {
+    let answered = 0;
+    for (const item of batch) {
+      if (isRetired(uploader) || prep.aborted) throw abortError();
+      const bucket = await readForLookup(item.lookup.parentId || null, options);
+      if (isRetired(uploader) || prep.aborted) throw abortError();
+      results[item.index] = bucketNode(bucket, item.lookup.name, item.lookup.kind);
+      answered += 1;
+      if (onSettled) onSettled(answered);
+    }
+    return answered;
+  };
+
+  /**
+   * Exact children for one batch, never more than LOOKUP_BATCH at a time.
+   *
+   * Resolves one aligned entry per lookup. A known `directories` bucket answers
+   * both ways locally — a hit IS the node, and a miss in a complete bucket is a
+   * real absence — so a plan that already holds the snapshot settles the whole
+   * batch without a request. Only the remainder goes to the server, in
+   * sequential batches of at most LOOKUP_BATCH.
+   *
+   * Progress counts settled ITEMS, misses included, because a percentage must
+   * say how many names were really answered, not how many were found. It fires
+   * once after the local pass and once after every fully answered batch (or per
+   * directory/item while a legacy listing fallback is still working), never
+   * after an abort and never after cancellation.
+   */
+  const lookupChildren = async (lookups, options = {}) => {
+    const opts = options || {};
+    const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : null;
+    // `live` is the createFolder 409 probe: the conflict just proved a snapshot
+    // wrong, so no cached bucket may answer it.
+    const live = opts.live === true;
+    const list = Array.isArray(lookups) ? lookups : [];
+    const normalized = list.map((lookup) => {
+      if (!lookup || (lookup.kind !== 'file' && lookup.kind !== 'folder')) return null;
+      const name = normalizeName(lookup.name);
+      if (!name) return null;
+      return { parentId: lookup.parentId || null, name, kind: lookup.kind };
+    });
+    const results = new Array(list.length).fill(null);
+    const pending = [];
+    let settled = 0;
+    for (let index = 0; index < normalized.length; index += 1) {
+      const lookup = normalized[index];
+      // An unusable request item has no answer to ask for; it settles at null so
+      // the caller's one-per-item alignment still holds.
+      if (!lookup) { settled += 1; continue; }
+      const bucket = live ? null : directories.get(bucketKey(lookup.parentId));
+      if (!bucket) { pending.push({ index, lookup }); continue; }
+      results[index] = bucketNode(bucket, lookup.name, lookup.kind);
+      settled += 1;
+    }
+    const reportProgress = () => {
+      if (!onProgress) return;
+      try { onProgress(settled, list.length); } catch { /* a broken listener */ }
+    };
+    reportProgress();
+    if (!pending.length) return results;
+
+    /**
+     * Safe full-listing fallback for one batch: the route is unavailable from
+     * here on, and every item is answered from a complete directory listing.
+     */
+    const fallback = async (batch) => {
+      markLookupUnavailable();
+      return listLookups(batch, results, live ? { live: true } : undefined, (answered) => {
+        settled += 1;
+        reportProgress();
+      });
+    };
+
+    for (let start = 0; start < pending.length; start += LOOKUP_BATCH) {
+      if (isRetired(uploader) || prep.aborted) throw abortError();
+      const batch = pending.slice(start, start + LOOKUP_BATCH);
+      // A route already proven unavailable is never asked again: the full
+      // listing answers the batch directly.
+      if (!lookupRoute) {
+        await fallback(batch);
+        continue;
+      }
+      let payload;
+      try {
+        payload = await request('/nodes/merge-children', {
+          method: 'POST',
+          body: lookupBody(batch.map((item) => item.lookup)),
+          signal: prep.signal,
+        });
+      } catch (error) {
+        // Abort is never a fallback: it must not read or mutate anything else.
+        if (isRetired(uploader) || isAbort(error) || prep.aborted) throw abortError();
+        // Anything but a missing route propagates: a 500 or a dead connection is
+        // a failure of this merge, not proof that nothing matches.
+        if (!lookupUnsupported(error)) throw error;
+        await fallback(batch);
+        continue;
+      }
+      if (isRetired(uploader) || prep.aborted) throw abortError();
+      let aligned;
+      try {
+        // A payload that is not the documented, complete envelope is treated as
+        // a route that cannot answer honestly: full listing for this batch.
+        aligned = alignMatches(batch.map((item) => item.lookup), payload && payload.matches);
+      } catch (error) {
+        if (isAbort(error) || isRetired(uploader) || prep.aborted) throw abortError();
+        if (error && error.code === 'MALFORMED_LOOKUP') {
+          await fallback(batch);
+          continue;
+        }
+        throw error;
+      }
+      for (let i = 0; i < batch.length; i += 1) results[batch[i].index] = aligned[i] || null;
+      // One valid network result answers the whole batch, so it settles it in
+      // one step: this is what makes the row's counts match the request batch.
+      settled += batch.length;
+      reportProgress();
+    }
+    return results;
+  };
+  /** One exact lookup with the plan's own rules: local buckets first, then batches. */
+  const lookupOne = async (targetParent, name, kind, options = {}) => {
+    const results = await lookupChildren([{ parentId: targetParent || null, name, kind }], options);
+    return results[0] || null;
   };
   try {
     if (isFactory) {
@@ -379,6 +786,7 @@ async function mergeFolderPlan(uploader, planOrFactory, parentId) {
     } else {
       plan = planOrFactory;
     }
+    if (isRetired(uploader)) return;
     if (prep.aborted) throw abortError();
     if (!plan) {
       // Cancelled at the OS picker: no row was created, and an empty toast
@@ -387,6 +795,7 @@ async function mergeFolderPlan(uploader, planOrFactory, parentId) {
       return;
     }
     if (!plan.files.length && plan.dirs.size <= 1) {
+      if (isRetired(uploader) || prep.aborted) return;
       toast('这个文件夹是空的，没有可上传的内容。', { type: 'info' });
       prep.finish();
       return;
@@ -397,72 +806,105 @@ async function mergeFolderPlan(uploader, planOrFactory, parentId) {
     prep.update({ count: total, detail: '共 ' + total + ' 个文件，正在准备上传', progress: null });
 
     // The plan's single top-level folder may already exist under the parent.
-    // Finding it here is the one place the manifest can help: it describes that
-    // folder's whole subtree, so the per-directory listing below becomes a map
-    // lookup instead of one request per folder. A plan with several top-level
-    // folders has no single root to match, so it keeps the per-directory walk.
+    // One exact lookup answers that — no listing of the parent, so a current
+    // server is never asked for a directory page just to find one name. When the
+    // root is found, its merge manifest can describe the whole subtree in one
+    // more request, which turns the per-directory listings below into a map
+    // lookup. A manifest the server caps (complete:false) is never used, so an
+    // oversized tree keeps the honest per-directory walk.
     const topLevel = [...plan.dirs].filter((path) => path && !path.includes('/'));
     const rootDir = topLevel.length === 1 ? topLevel[0] : '';
     const rootName = rootDir ? rootDir.trim().replace(/\s+/g, ' ') : '';
     if (rootName) {
       prep.update({ detail: '正在核对已存在的「' + rootName + '」文件夹', progress: null });
-      try {
-        const parentNodes = await listFiles(parentId);
-        const root = parentNodes.find((node) => node.kind === 'folder' && node.name === rootName);
-        if (root) {
+      let root = await lookupOne(parentId, rootName, 'folder');
+      if (isRetired(uploader) || prep.aborted) throw abortError();
+      if (root) {
+        try {
           const nodes = await readMergeManifest(root, prep.signal);
+          if (isRetired(uploader) || prep.aborted) throw abortError();
           if (nodes) {
+            // A capped manifest returns null above, which keeps the targeted walk;
+            // it must never be mistaken for "the folder is empty".
             const fromManifest = manifestDirectories(nodes);
             for (const [key, list] of fromManifest) {
               if (!directories.has(key)) directories.set(key, list);
             }
             // An existing EMPTY root has no child row, so it needs its bucket
-            // seeded explicitly: otherwise the preflight would list it again.
+            // seeded explicitly: otherwise the preflight would look it up again.
             if (!directories.has(root.id)) directories.set(root.id, []);
           }
+        } catch (error) {
+          // A manifest is an optimisation: no route, an old server, a network
+          // blip or a cancelled request all leave the exact lookup in charge.
+          if (isRetired(uploader) || isAbort(error) || prep.aborted) throw abortError();
         }
-      } catch (error) {
-        // A manifest is an optimisation: no route, an old server, a network blip
-        // or a cancelled request all leave the original listing in charge.
-        if (isAbort(error) || prep.aborted) throw abortError();
       }
     }
-    if (prep.aborted) throw abortError();
+    if (isRetired(uploader) || prep.aborted) throw abortError();
 
     summary = await uploadPlan(plan, {
       parentId,
       signal: prep.signal,
       onProgress: report,
-      // Read-only: resolves the existing tree and lists each destination
-      // directory through the same cache createFolder and the merge manifest
-      // already fill, so nothing is fetched twice and nothing is changed. The
-      // first mkdir happens only after the file comparison and the user's
-      // decision, which is what keeps a cancel from leaving empty folders.
-      lookupFolder: async (targetParent, name) => {
-        const cleanName = String(name).trim().replace(/\s+/g, ' ');
-        const nodes = await listFiles(targetParent);
-        return nodes.find((node) => node.kind === 'folder' && node.name === cleanName) || null;
-      },
+      // Read-only: the bulk form of the directory preflight. It is the plan's own
+      // lookupChildren, so a complete manifest/listing bucket answers locally and
+      // only the remainder costs one batched request — never a listing of a parent
+      // just to resolve one child. Nothing is mutated here; the first mkdir happens
+      // only after the file comparison and the user's decision, which is what keeps
+      // a cancel from leaving folders behind.
+      lookupChildren: (lookups, options) => lookupChildren(lookups, options),
       createFolder: async (targetParent, name) => {
-        const cleanName = String(name).trim().replace(/\s+/g, ' ');
-        const existingFolder = (await listFiles(targetParent)).find((node) => node.kind === 'folder' && node.name === cleanName);
-        if (existingFolder) {
+        if (isRetired(uploader) || prep.aborted) throw abortError();
+        const cleanName = normalizeName(name);
+        // The read-only preflight already resolved every existing folder from a
+        // cached bucket; only a genuine cache hit is refused here, without a
+        // network read before the POST. A cache that says "absent" is not proof:
+        // the server's own 409 below is, and that one is re-checked live.
+        const knownBucket = directories.get(bucketKey(targetParent));
+        const knownFolder = knownBucket ? bucketNode(knownBucket, cleanName, 'folder') : null;
+        if (knownFolder) {
           const conflict = new Error('exists');
           conflict.status = 409;
-          conflict.existing = existingFolder;
+          conflict.existing = knownFolder;
           throw conflict;
         }
         try {
-          const created = await createFolder(targetParent, name);
-          const bucket = directories.get(targetParent || 'root');
+          // The folder request is the first mutating call of the walk: it
+          // carries the combined signal so a cancel cannot leave a half-created
+          // tree, and only a response naming the created node is accepted.
+          const payload = await request('/nodes', {
+            method: 'POST',
+            body: { name: cleanName, kind: 'folder', parentId: targetParent || undefined },
+            signal: prep.signal,
+          });
+          const created = payload && payload.node;
+          if (isRetired(uploader) || prep.aborted) throw abortError();
+          if (!created) {
+            const missing = new Error('文件夹创建没有返回节点');
+            missing.status = 502;
+            throw missing;
+          }
+          // The real node is what the rest of THIS plan must see: a folder the
+          // preflight missed is now known, so a later lookup is a cache hit. The
+          // index notices the push through the bucket's length.
+          const bucket = directories.get(bucketKey(targetParent));
           if (bucket) bucket.push(created);
+          // A folder created under its own path gets an empty bucket: its
+          // children cannot exist yet, so a lookup of any name in it is honestly
+          // absent and needs no request.
+          if (created.id && !directories.has(created.id)) directories.set(created.id, []);
           return created;
         } catch (error) {
-          // Mirror what the server says: a same-named folder is reusable, not fatal.
+          if (isRetired(uploader) || prep.aborted) throw abortError();
+          // Mirror what the server says: a same-named folder is reusable, not
+          // fatal. The 409 proves the snapshot right here is stale (a bucket said
+          // absent), so the answer must come from a FRESH exact lookup, never
+          // from the plan's cache — and only a FOLDER is reusable.
           if (error && error.status === 409) {
-            const live = await request('/nodes?parentId=' + encodeURIComponent(targetParent || 'root'), { signal: prep.signal });
-            const existing = (live.nodes || []).find((node) => node.kind === 'folder' && node.name === cleanName);
-            if (existing) {
+            const existing = await lookupOne(targetParent, cleanName, 'folder', { live: true });
+            if (isRetired(uploader) || prep.aborted) throw abortError();
+            if (existing && existing.kind === 'folder') {
               const conflict = new Error('exists');
               conflict.status = 409;
               conflict.existing = existing;
@@ -472,66 +914,102 @@ async function mergeFolderPlan(uploader, planOrFactory, parentId) {
           throw error;
         }
       },
-      // One file per slot, no more: the plan keeps `concurrency` files in flight
-      // and the shared scheduler caps the real transfers, so this number only has
-      // to be big enough to keep every slot fed. It used to be 1, which meant the
-      // three-scheduler never saw a second file until the first had finished
-      // — a folder upload was a strict relay of single requests.
-      concurrency: Math.max(1, Number(uploader.limit) || 1),
+      // Six files queued ahead of the shared scheduler, one per possible slot:
+      // the scheduler itself decides how many of them transfer, so this number
+      // only has to be big enough to keep every slot fed — including after the
+      // user raises the limit while this folder is still uploading. It used to
+      // be 1, which made a folder upload a strict relay of single requests.
+      concurrency: FOLDER_UPLOAD_SLOTS,
       prepareFiles: async (entries) => {
         prep.update({ count: entries.length, detail: '正在比对文件内容和变更 · 共 ' + entries.length + ' 个文件', progress: null });
         const prepared = await prepareFolderFiles(entries, {
-          signal: prep.signal,
+          // The walk's own abort AND the account's lifetime, so a sign-out stops
+          // hashing and comparison instead of leaving them to finish silently.
+          signal: combineSignals(prep.signal, accountSignal(uploader)) || prep.signal,
           onProgress: report,
-          listFiles: (targetParent) => listFiles(targetParent),
+          // The legacy listing walk, for a hook-less path only. Every bucket this
+          // plan holds is already a complete snapshot; the hook below is what the
+          // compare uses.
+          listFiles: (targetParent) => readForLookup(targetParent),
+          // Exact file lookups: known manifest/listing buckets answer locally, the
+          // rest go out in sequential batches of at most LOOKUP_BATCH, so a current
+          // server is never asked for a whole directory page per destination.
+          lookupChildren,
           hashFile: (file, options) => sha256(file, options),
           chooseConflict: (count) => {
             prep.update({ detail: '有 ' + count + ' 个文件需要确认如何处理', progress: null });
             return askConflictStrategy(count, true, {
-              signal: prep.signal,
+              signal: combineSignals(prep.signal, accountSignal(uploader)),
               onOpen: (close) => prep.setDialog(close),
               onSettled: (close) => prep.clearDialog(close),
             });
           },
         });
+        if (isRetired(uploader) || prep.aborted) throw abortError();
         if (prepared) prep.update({ detail: '准备完成，共 ' + prepared.length + ' 个文件，开始上传', progress: null });
         return prepared;
       },
       uploadFile: (file, targetParent, options) => {
-        // Enqueue first: the synchronous head of enqueueAndWait registers the
-        // task, so ending the preparation row after it cannot empty the batch
-        // and let the summary reset the caller's collapsed folders.
-        const pending = uploader.enqueueAndWait(file, targetParent, options.onConflict, options);
-        prep.finish();
-        return pending;
+        if (isRetired(uploader) || prep.aborted) throw abortError();
+        // The row stays in charge of the whole batch, transfer included: the
+        // preparation row is NOT ended here. `prep.signal` rides along as the
+        // fifth argument so this one file's abort is isolated — enqueueAndWait
+        // implements that — while the row and its cancel keep owning the batch
+        // until the finally below settles it.
+        return uploader.enqueueAndWait(file, targetParent, options.onConflict, options, prep.signal);
       },
     });
+    if (isRetired(uploader)) {
+      prep.finish();
+      return;
+    }
     if (summary.canceled || prep.aborted) {
       prep.finish();
-      toast('已取消这次上传。', { type: 'info', timeout: 2400 });
-      await runtime.refreshData();
+      cancelNotice();
+      await refreshQuietly();
       return;
     }
     const failed = summary.total - summary.uploaded - summary.skipped;
     const detail = summary.skipped ? '已跳过 ' + summary.skipped + ' 个文件（其中 ' + summary.unchanged + ' 个内容未变，无需重传）。' : undefined;
-    await runtime.refreshData();
+    // The transfer is already settled: a shell refresh that fails must not turn
+    // a successful merge into an error report.
+    try { await runtime.refreshData(); } catch { /* the toast below reports the transfer */ }
+    if (isRetired(uploader) || prep.aborted) {
+      prep.finish();
+      return;
+    }
     if (failed || summary.failedFolders) {
       toast('已上传 ' + summary.uploaded + ' 个文件，' + failed + ' 个文件、' + summary.failedFolders + ' 个文件夹未完成', { type: 'warning', detail });
     } else {
       toast('「' + label + '」已合并：上传 ' + summary.uploaded + ' 个文件，跳过 ' + summary.skipped + ' 个文件', { type: 'success', detail });
     }
     if (plan.name) {
-      const rootNode = (await request('/nodes?parentId=' + encodeURIComponent(parentId || 'root'))).nodes
-        .find((node) => node.kind === 'folder' && node.name === plan.name);
-      if (rootNode) {
-        store.state.expanded.add(rootNode.id);
-        runtime.renderShell();
-      }
+      // The refresh just changed the tree, so this is the only way to learn the
+      // new root's id. One exact lookup on the plan's signal — an old server is
+      // answered by the cached listing fallback — and never a listing of the
+      // parent on a current one. Expansion is a convenience: a failed lookup, a
+      // broken tree payload or an unavailable route leaves the tree as it is and
+      // must never surface as a failed upload after the files are already there.
+      try {
+        const rootNode = await lookupOne(parentId, plan.name, 'folder');
+        if (isRetired(uploader) || prep.aborted) {
+          prep.finish();
+          return;
+        }
+        if (rootNode) {
+          store.state.expanded.add(rootNode.id);
+          runtime.renderShell();
+        }
+      } catch { /* optional browsing metadata: the transfer is what matters */ }
     }
   } catch (error) {
+    if (isRetired(uploader)) {
+      prep.finish();
+      return;
+    }
     if (isAbort(error) || prep.aborted) {
       prep.finish();
-      toast('已取消这次上传。', { type: 'info', timeout: 2400 });
+      cancelNotice();
       await refreshQuietly();
       return;
     }
@@ -675,6 +1153,9 @@ function askConflictStrategy(count, folderMerge = false, options = {}) {
 }
 
 export async function uploadFiles(uploader, files) {
+  // The gesture captured an uploader: once that account is gone, the pick and
+  // the queue it would touch belong to a page that no longer exists.
+  if (isRetired(uploader)) return;
   const route = store.state.route;
   if (route.name !== 'drive') {
     toast('请先回到某个文件夹再上传。', { type: 'warning' });
@@ -683,18 +1164,25 @@ export async function uploadFiles(uploader, files) {
   const parentId = route.folderId || null;
   const list = Array.from(files || []).filter(Boolean);
   if (!list.length) return;
+  // One signal for the whole gesture: the list request, the conflict question
+  // and the queue hand-off all stop together when the account is retired.
+  const signal = accountSignal(uploader);
   try {
     // The visible page is deliberately incomplete. Check the target directory
     // before asking about collisions so an off-page name cannot be overwritten
     // without offering the same replace / keep-both / skip choice.
-    const payload = await request('/nodes?parentId=' + encodeURIComponent(parentId || 'root') + '&kind=file');
+    const payload = await request('/nodes?parentId=' + encodeURIComponent(parentId || 'root') + '&kind=file', { signal });
+    if (isRetired(uploader)) return;
     const existing = new Map((payload.nodes || []).map((node) => [node.name, node]));
     const conflicts = conflictingNames(new Set(existing.keys()), list);
     if (!conflicts.size) { startUpload(uploader, list, parentId, null, existing); return; }
-    const strategy = await askConflictStrategy(conflicts.size);
+    const strategy = await askConflictStrategy(conflicts.size, false, { signal });
+    if (isRetired(uploader)) return;
     if (!strategy) { toast('已取消这次上传。', { type: 'info', timeout: 2400 }); return; }
     startUpload(uploader, list, parentId, strategy, existing);
   } catch (error) {
+    // A retired account gets no toast: it would surface in the next account.
+    if (isRetired(uploader) || isAbort(error)) return;
     toast('无法检查同名文件，本次上传尚未开始。', { type: 'error', detail: error.message });
   }
 }
@@ -708,6 +1196,7 @@ function wasTakenCount(list, existing) {
 
 /** Queues the batch, watches it, and reports what the conflict strategy did. */
 function startUpload(uploader, list, parentId, strategy, existing) {
+  if (isRetired(uploader)) return;
   // Hand the whole list to the scheduler: it keeps UPLOAD_CONCURRENCY transfers
   // in flight and refills a slot as soon as one settles, so dropping 200 files
   // no longer means 200 parallel requests.
@@ -716,14 +1205,17 @@ function startUpload(uploader, list, parentId, strategy, existing) {
   // entry is what the next page would offer to resume.
   for (const task of tasks) {
     task.on('state', (event) => {
-      if (event.state === 'done' || event.state === 'canceled') {
-        forgetHandle({ name: task.name, size: task.size, lastModified: task.lastModified });
-        const original = list.find((file) => resumeKey(file) === resumeKey(task));
-        if (original) clearLiveHandle(original);
-      }
+      // A task row settled after the account died must not be matched against
+      // this session's list or delete a handle the next account now owns.
+      if (isRetired(uploader)) return;
+      if (event.state !== 'done' && event.state !== 'canceled') return;
+      try {
+        forgetHandle({ name: task.name, size: task.size, lastModified: task.lastModified }, uploader.userId);
+      } catch { /* a handle store that is gone must not break the task row */ }
     });
   }
   uploader.whenIdle().then(async () => {
+    if (isRetired(uploader)) return;
     const settled = tasks.filter((task) => task.state === 'done');
     const failed = tasks.length - settled.length;
     // A skipped completion comes back as the node that was already there, so
@@ -751,6 +1243,11 @@ function startUpload(uploader, list, parentId, strategy, existing) {
       toast('已上传 ' + uploaded + ' 个文件', { type: 'success', detail });
     }
     await runtime.refreshData();
+  }).catch((error) => {
+    // An ordinary abort is quiet; anything else is only reported while the
+    // account that started the batch is still the live one.
+    if (isRetired(uploader) || isAbort(error)) return;
+    toast('上传结果未能汇总，请刷新页面查看。', { type: 'warning', detail: error && error.message });
   });
   toast('开始上传 ' + list.length + ' 个文件', { type: 'info', timeout: 1800 });
 }
@@ -769,9 +1266,13 @@ function startUpload(uploader, list, parentId, strategy, existing) {
  */
 export function restoreUploads(uploader) {
   if (session.uploadsRestored) return;
+  if (isRetired(uploader)) return;
   session.uploadsRestored = true;
   const interrupted = uploader.restore();
   claimResumables(uploader).then((claimed) => {
+    // The boot recovery belongs to the account that started it: a late answer
+    // must not toast into a page that already signed out or switched.
+    if (isRetired(uploader)) return;
     if (claimed === 0) {
       if (interrupted > 0) {
         toast('上次有 ' + interrupted + ' 个上传未完成', {
@@ -787,17 +1288,21 @@ export function restoreUploads(uploader) {
       detail: '文件已在服务器上分段保存，点队列里的「继续」即可，不必重传。',
       timeout: 6000,
     });
-  });
+  }).catch(() => { /* recovery is best-effort: a retired or failed pass is silent */ });
 }
 
 /** Matches stored handles to live sessions and parks them in the queue. */
 async function claimResumables(uploader) {
+  if (isRetired(uploader)) return 0;
   let records = [];
   try {
-    records = await listHandles();
+    // Handles are stored per account: reading another account's records would
+    // offer a resume whose file can never match.
+    records = await listHandles(uploader.userId);
   } catch {
     records = [];
   }
+  if (isRetired(uploader)) return 0;
   const result = await uploader.claimSessions({
     match: (sessions) => matchSessions(sessions, records).map((hit) => ({
       ...hit,
@@ -811,7 +1316,10 @@ async function claimResumables(uploader) {
     },
     onResume: (item) => resumeClaimed(uploader, item),
   });
-  return result.claimed;
+  // The claim itself is an async stage: a list that lands after the account was
+  // retired must not be counted as resumable in the page that follows.
+  if (isRetired(uploader)) return 0;
+  return Number(result && result.claimed) || 0;
 }
 
 /**
@@ -823,6 +1331,7 @@ async function claimResumables(uploader) {
  * complete time with a checksum error after the whole upload.
  */
 async function resumeClaimed(uploader, item) {
+  if (isRetired(uploader)) return;
   const record = item.record || {};
   const session = item.session || {};
   const handle = record.handle || null;
@@ -830,6 +1339,9 @@ async function resumeClaimed(uploader, item) {
 
   if (handle) {
     file = await fileFromHandle(record, handle);
+    // The read is async: the account may have gone while the handle was being
+    // opened, and the row/original file it produced belong to that account.
+    if (isRetired(uploader)) return;
     if (!file) {
       toast('「' + session.name + '」所在文件已改动，无法接着上次的进度。', {
         type: 'warning',
@@ -839,40 +1351,83 @@ async function resumeClaimed(uploader, item) {
       return;
     }
   } else {
-    const picked = await pickMatchingFile(session);
+    const picked = await pickMatchingFile(session, accountSignal(uploader));
+    if (isRetired(uploader)) return;
     if (!picked) return;
     file = picked;
   }
 
   uploader.claimSessionRow(session.id);
   const task = uploader.enqueueResume(file, session, record.parentId ?? session.parentId ?? null);
+  // A claimed session that cannot be queued (already resumed, or dropped while
+  // the picker was open) is simply a row with nothing to start.
+  if (!task || typeof task.on !== 'function') return;
+  // forgetHandle expects the PLAIN resumeKey() and scopes it with the account
+  // itself: record.key is already "${userId}:${plain}", so passing it here would
+  // delete a double-scoped row and leave this account's real handle retained.
+  const key = resumeKey(file);
   task.on('state', (event) => {
-    if (event.state === 'done' || event.state === 'canceled') forgetHandle(record.key || resumeKey(file));
+    if (isRetired(uploader)) return;
+    if (event.state !== 'done' && event.state !== 'canceled') return;
+    // An interrupted cancellation is a sign-out or a reload, not a finished
+    // upload: the handle is exactly what the next page resumes from.
+    if (event.interrupted) return;
+    try { forgetHandle(key, uploader.userId); } catch { /* already gone */ }
   });
+  if (isRetired(uploader)) return;
   toast('继续上传「' + session.name + '」', { type: 'info', timeout: 2000 });
 }
 
-/** One-file picker used when a session has no stored handle. */
-function pickMatchingFile(session) {
+/**
+ * One-file picker used when a session has no stored handle.
+ *
+ * The gesture belongs to the account that asked for it: `signal` is that
+ * account's lifetime. An abort (sign-out or account switch) removes the hidden
+ * input and resolves null, so neither a stale element nor a "文件大小不一致"
+ * toast can outlive the session that opened the dialog. Every settle path —
+ * a match, a wrong size, a cancel, an abort — goes through `finish`, which is
+ * also what unregisters the abort listener.
+ */
+function pickMatchingFile(session, signal) {
   return new Promise((resolve) => {
     const input = h('input', {
       attrs: { type: 'file', style: 'position:fixed;left:-9999px;opacity:0', 'aria-hidden': 'true', tabindex: '-1' },
-      on: {
-        change: () => {
-          const file = input.files && input.files[0];
-          input.remove();
-          if (!file) { resolve(null); return; }
-          if (Number(file.size) !== Number(session.size)) {
-            toast('选择的文件大小不一致，无法继续这个上传。', { type: 'warning' });
-            resolve(null);
-            return;
-          }
-          resolve(file);
-        },
-        cancel: () => { input.remove(); resolve(null); },
-      },
     });
+    let settled = false;
+    let detachAbort = null;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      if (detachAbort) { detachAbort(); detachAbort = null; }
+      input.remove();
+      resolve(value);
+    };
+    input.addEventListener('change', () => {
+      // A dialog that reports after it was already settled (abort, cancel,
+      // picker dismissal) must not speak a second time.
+      if (settled) return;
+      const file = (input.files && input.files[0]) || null;
+      // The account can be retired while the OS dialog is open: drop the input
+      // and stay silent rather than toast into the page that comes next.
+      if (signal && signal.aborted) { finish(null); return; }
+      if (!file) { finish(null); return; }
+      if (Number(file.size) !== Number(session.size)) {
+        finish(null);
+        toast('选择的文件大小不一致，无法继续这个上传。', { type: 'warning' });
+        return;
+      }
+      finish(file);
+    });
+    input.addEventListener('cancel', () => finish(null));
+    // Guard before opening too: a picker must not appear for a retired account,
+    // and its input must not be left behind in the next account's document.
+    if (signal && signal.aborted) { finish(null); return; }
     document.body.appendChild(input);
+    if (signal && typeof signal.addEventListener === 'function') {
+      const onAbort = () => finish(null);
+      signal.addEventListener('abort', onAbort, { once: true });
+      detachAbort = () => signal.removeEventListener('abort', onAbort);
+    }
     input.click();
   });
 }

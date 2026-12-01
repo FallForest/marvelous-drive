@@ -38,6 +38,13 @@ export const runtime = {
   loadMoreNodes() {},
   /** Reloads page one after sorting, keeping shared navigation/stat caches. */
   reloadRoute() {},
+  /**
+   * Saves the 传输设置 draft for the signed-in account and applies it to the
+   * live uploader and download center. Returns `{ persisted, settings }`.
+   */
+  saveTransferSettings() { return { persisted: false, settings: null }; },
+  /** Forgets the applied limits, so the next account starts from its own. */
+  clearTransferSettings() {},
 };
 
 /** Called once by app.js, after every module has defined its functions. */

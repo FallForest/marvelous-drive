@@ -10,7 +10,7 @@
 import { h, raw, mount } from './dom.js';
 import { icon, kindIcon, fileKind, isMarkdown, isTextLike, bytes, formatDate, relativeTime, renderMarkdown, shortHash } from './format.js';
 import { drawer, dialog, confirmDialog, toast } from './ui.js';
-import { fetchBlob, contentUrl, request, saveBlob } from './api.js';
+import { fetchBlob, fetchTextPreview, contentUrl, request, saveBlob } from './api.js';
 import { isOfficeKind, loadOfficePreview } from './office-preview.js';
 import { highlight, languageOf } from './highlight.js';
 import { peekThumbUrl } from './files.js';
@@ -19,40 +19,85 @@ import {
   positionLabel, prefetchWindow, stepIndex,
 } from './gallery.js';
 import { createImageCache } from './image-cache.js';
-import { imageRequestUrl, loadPicture } from './image-loader.js';
+import { decodePictureDetail, imageRequestUrl, loadPicture } from './image-loader.js';
 import { attachGallerySwipe } from './gallery-gesture.js';
 import { createImageZoom } from './image-zoom.js';
 import { canEditText, openTextEditor } from './text-editor.js';
+import { createPreviewProgress } from './preview-progress.js';
 
-const TEXT_PREVIEW_LIMIT = 2 * 1024 * 1024; // 2 MiB of text is plenty for a peek
 const IMAGE_PREVIEW_LIMIT = 40 * 1024 * 1024;
+
+/**
+ * The most PDF bytes the drawer will ever buffer in this tab.
+ *
+ * A PDF reader does not need the whole file up front: it paints page one from
+ * the first bytes and streams the rest as the user reads. Buffering a 300 MB
+ * document into a Blob to hand the viewer a `blob:` URL meant the drawer sat on
+ * a spinner — and held the whole file in memory — before the first page could
+ * appear. Past this size the drawer stops buffering and gives the browser's own
+ * reader a scoped, range-capable URL instead.
+ */
+const PDF_PREVIEW_LIMIT = 64 * 1024 * 1024;
+
+/** FitH is a hint to fit the page width and navpanes=0 hides the rail; the viewer owns the rest. */
+const PDF_FIT_FRAGMENT = '#view=FitH&navpanes=0';
+
+/** Same-origin endpoint that mints the reader's scoped URL (see download-ticket.js). */
+const PDF_PREVIEW_TICKET_URL = '/api/v1/pdf-preview-ticket';
 
 /**
  * One cache for the whole page, not one per drawer.
  *
  * Opening a picture, arrowing away and coming back is the normal gesture, and
  * it has to cost zero bytes the second time. The cache is byte-bounded and LRU
- * (see image-cache.js), and object URLs are revoked as entries are evicted —
+ * (see image-cache.js): one entry is charged its decoded bitmap AND its
+ * retained Blob, and the entry's disposer closes the bitmap as it is evicted —
  * so "keep it across opens" does not mean "leak until the tab dies".
  */
 const imageCache = createImageCache();
 
 /**
- * Decoded bitmaps are cached, not object URLs.
+ * A cache entry is a record: the fitted bitmap, the Blob it came from, and the
+ * loader's `source` selector.
  *
  * A cached bitmap costs one decode for the whole session; a cached object URL
  * still costs a decode on every paint, and on a photograph that decode is the
- * slowest part of showing it. The entry stores the encoded size for accounting
- * even though the resident cost is the bitmap's RGBA — see image-fit.js for why
- * the bitmap is capped well below its source size.
+ * slowest part of showing it. The entry retains the encoded Blob too, so the
+ * zoom upgrade can decode the detail from bytes already in memory instead of
+ * touching the network; that is why one entry is charged BOTH members — the
+ * bitmap's RGBA (width × height × 4, its real resident cost) and the Blob's
+ * encoded bytes (see image-fit.js for why the bitmap is capped well below its
+ * source size).
+ *
+ * Returns the cache's set() result; `.stored === false` means the entry was too
+ * large to keep, so the caller still owns the bitmap and must close it.
  */
-function storeBitmap(node, bitmap, encodedSize) {
+function storeBitmap(node, record) {
+  const bitmap = record && record.bitmap ? record.bitmap : null;
+  const blob = record && record.blob ? record.blob : null;
+  const width = bitmap && Number(bitmap.width) > 0 ? Number(bitmap.width) : 0;
+  const height = bitmap && Number(bitmap.height) > 0 ? Number(bitmap.height) : 0;
+  const cost = width * height * 4 + (blob ? Number(blob.size) || 0 : 0);
   // The cache calls the disposer on eviction, replacement and clear, so a
   // bitmap never outlives its entry: ImageBitmap holds GPU memory that GC
   // does not free promptly on its own.
-  imageCache.set(pictureKey(node), bitmap, encodedSize, () => {
+  return imageCache.set(pictureKey(node), record, cost, () => {
     if (bitmap && typeof bitmap.close === 'function') bitmap.close();
   });
+}
+
+/** Closes a bitmap the cache refused to keep; the frame already owns pixels. */
+function disposeBitmap(bitmap) {
+  if (bitmap && typeof bitmap.close === 'function') bitmap.close();
+}
+
+/**
+ * Drops every retained picture, including the Blob bytes kept for the zoom
+ * upgrade. Called at an auth transition so the next account cannot inherit a
+ * previous account's decoded photos.
+ */
+export function clearPreviewImageCache() {
+  imageCache.clear();
 }
 
 /**
@@ -216,6 +261,12 @@ export function openPreview(node, options) {
   });
   const zoomAnnounce = h('span', { class: 'visually-hidden zoom-announce', attrs: { role: 'status', 'aria-live': 'polite' } });
   let zoomAnnounceTimer = 0;
+  /**
+   * The upgrade for the picture on screen: decodes the same Blob at its true
+   * detail only once the user zooms in. One per view — paintBody() replaces it,
+   * onClose() clears it — and it decodes at most once per view (see below).
+   */
+  let detailUpgrade = null;
   const zoomBar = h('div', {
     class: 'preview-zoom', attrs: { hidden: 'hidden', role: 'group', 'aria-label': '图片缩放' },
   }, zoomOutBtn, zoomFitBtn, zoomInBtn, zoomValue);
@@ -227,6 +278,10 @@ export function openPreview(node, options) {
       if (usable) zoomBar.removeAttribute('hidden');
       else zoomBar.setAttribute('hidden', 'hidden');
       zoomValue.textContent = state.label;
+      // Fit stays untouched — the fitted decode is what makes opening a folder
+      // fast. Only a real enlargement is worth the full-size decode, and the
+      // upgrade's own started flag makes it happen once per view.
+      if (usable && state.scale >= 1.5 && detailUpgrade) detailUpgrade();
       const atFit = !state.zoomed;
       zoomOutBtn.setAttribute('aria-disabled', atFit ? 'true' : 'false');
       zoomOutBtn.classList.toggle('is-disabled', atFit);
@@ -303,8 +358,14 @@ export function openPreview(node, options) {
     ],
     onClose: () => {
       disposed = true;
+      // The tracked requests first: an in-flight normal close stops them
+      // before the body they would have painted into is emptied.
       for (const { controller } of inflight) controller.abort();
       inflight.clear();
+      // No upgrade survives the drawer: a detail decode that lands late finds
+      // this cancelled and closes its bitmap, and the high-detail canvas goes
+      // away with the frame below.
+      if (detailUpgrade) detailUpgrade = null;
       swipe?.destroy();
       zoom.destroy();
       if (zoomAnnounceTimer) clearTimeout(zoomAnnounceTimer);
@@ -572,6 +633,9 @@ export function openPreview(node, options) {
   function paintBody() {
     const revision = ++paintRevision;
     const gone = () => disposed || revision !== paintRevision;
+    // The outgoing frame's upgrade dies with the frame: its own gone() check
+    // then discards and closes any detail decode that still lands.
+    detailUpgrade = null;
     swipe?.cancel();
     // A new picture starts fitted: 300% of the previous photo is meaningless
     // here, and the controls must disappear while the next one loads.
@@ -603,27 +667,48 @@ export function openPreview(node, options) {
         untrack,
         // The zoom layer binds to the frame only once a picture is actually
         // painted, so a spinner, an error card or a non-picture never offers
-        // controls that cannot work.
-        onFrame: (frame) => {
+        // controls that cannot work. `detail` carries the Blob and the loader's
+        // source for the upgrade, and is absent for an animation or a failure.
+        onFrame: (frame, detail) => {
           if (!frame) { zoomable = false; zoom.detach(); return; }
           zoomable = true;
           zoom.attach(frame);
+          // The one upgrade for this frame: it reuses the fitted pixels already
+          // in this canvas and holds no network of its own.
+          const canvas = frame.querySelector ? frame.querySelector('.picture-canvas') : null;
+          const blob = detail && detail.blob ? detail.blob : null;
+          const source = detail ? detail.source : null;
+          if (canvas && blob && source) {
+            const baseWidth = Number(canvas.getAttribute('width')) || canvas.width || 0;
+            const baseHeight = Number(canvas.getAttribute('height')) || canvas.height || 0;
+            detailUpgrade = createDetailUpgrade({
+              canvas, blob, source, baseWidth, baseHeight, gone,
+            });
+          } else {
+            detailUpgrade = null;
+          }
         },
       });
       prefetchNeighbours();
       return;
     }
     if (kind === 'audio' || kind === 'video') {
-      loadMedia(current, kind, body, objectUrl, gone);
+      loadMedia(current, kind, body, objectUrl, gone, { track, untrack });
       return;
     }
     if (kind === 'pdf') {
       body.style.padding = '0';
-      loadPdf(current, body, objectUrl, gone);
+      loadPdf(current, body, objectUrl, gone, {
+        track,
+        untrack,
+        // Only the notice asks for this: a PNG/JPEG is never downloaded, but a
+        // browser without a PDF reader must still offer the reader's one exit.
+        onDownload: () => { if (opts.onDownload) opts.onDownload(current); },
+      });
       return;
     }
     if (isTextLike(current.mime, current.name)) {
-      loadText(current, body, kind === 'markdown' || isMarkdown(current.mime, current.name), gone);
+      loadText(current, body, kind === 'markdown' || isMarkdown(current.mime, current.name), gone, { track, untrack });
       return;
     }
     body.classList.add('centered');
@@ -659,14 +744,19 @@ export function openPreview(node, options) {
         dpr: window.devicePixelRatio || 1,
         signal: controller.signal,
       })
-        .then(({ bitmap, blob }) => {
+        .then(({ bitmap, blob, source }) => {
           untrack(tracked);
           if (!bitmap) return;
           // A neighbour that arrived after the drawer closed, or after the user
           // moved past it, must not sit in memory; close it and move on.
-          if (disposed) { if (typeof bitmap.close === 'function') bitmap.close(); return; }
-          if (imageCache.has(key)) { if (typeof bitmap.close === 'function') bitmap.close(); return; }
-          storeBitmap(neighbour, bitmap, blob ? blob.size : 0);
+          if (disposed) { disposeBitmap(bitmap); return; }
+          if (imageCache.has(key)) { disposeBitmap(bitmap); return; }
+          // No detail decode from a prefetch: only the fitted bitmap and its
+          // bytes are kept, exactly what a paint needs.
+          const result = storeBitmap(neighbour, { bitmap, blob: blob || null, source });
+          // Too large for an entry: the cache refused it, so this warm is not
+          // a hit and the bitmap is ours to close.
+          if (!result.stored) disposeBitmap(bitmap);
         })
         .catch(() => { untrack(tracked); });
     }
@@ -701,16 +791,38 @@ function notice(title, hint, iconName) {
 }
 
 /**
+ * The PDF drawer's failure surface, with the caller's own download action.
+ *
+ * A reader that cannot be shown is still a file that can be saved, so the
+ * notice offers the same `opts.onDownload/current` the footer already uses —
+ * no second download path, and no silent dead end when the reply is 415, a
+ * broken stream, or a browser that has no PDF viewer at all.
+ */
+function pdfNotice(title, hint, onDownload) {
+  const root = notice(title, hint, 'file-pdf');
+  if (typeof onDownload !== 'function') return root;
+  root.appendChild(h('div', { class: 'stack', style: { gap: '8px', alignItems: 'center', marginTop: '4px' } },
+    h('button', {
+      class: 'btn btn-primary', attrs: { type: 'button' },
+      on: { click: onDownload },
+    }, raw(icon('download', 14)), '下载 PDF'),
+  ));
+  return root;
+}
+
+/**
  * Paints one picture into the drawer.
  *
  * Four things happen, in this order, and the order is the point:
  *
- *  1. a cached bitmap is painted on the same tick — no network, no decode, so
- *     arrowing back to a picture already seen never shows a spinner;
+ *  1. a cached record (fitted bitmap + its Blob) is painted on the same tick —
+ *     no network, no decode, so arrowing back to a picture already seen never
+ *     shows a spinner;
  *  2. otherwise the 96px list thumbnail (already fetched for the row) is
  *     stretched as a blurred backdrop, so the frame is never an empty hole;
  *  3. the picture is fetched from the immutable thumbnail route and decoded
- *     straight to the drawer's box, never to its native size;
+ *     straight to the drawer's box, never to its native size — the full-detail
+ *     decode belongs to the zoom upgrade, not to opening the drawer;
  *  4. the bitmap fades in over the backdrop. A failure falls back to an <img>
  *     over the object URL rather than an error card.
  */
@@ -720,11 +832,12 @@ async function loadImage(node, body, context) {
   const gone = () => (typeof context.disposed === 'function' ? context.disposed() : !!context.disposed);
   const { objectUrls } = context;
   // Every successful paint reports its frame so the zoom controls can bind to
-  // the element that is actually on screen; a failure reports null and the
+  // the element that is actually on screen, and — for a bitmap paint — the Blob
+  // and source the zoom upgrade will need. A failure reports null and the
   // controls stay hidden. Never announced for a stale revision.
-  const painted = (frame) => {
+  const painted = (frame, detail) => {
     if (gone()) return;
-    if (typeof context.onFrame === 'function') context.onFrame(frame);
+    if (typeof context.onFrame === 'function') context.onFrame(frame, detail);
   };
 
   // An animated picture must NOT go through createImageBitmap(): a bitmap is a
@@ -755,10 +868,12 @@ async function loadImage(node, body, context) {
   }
 
   const cached = imageCache.get(pictureKey(node));
-  if (cached) {
-    const frame = pictureFrame(node, cached);
+  if (cached && cached.bitmap) {
+    const frame = pictureFrame(node, cached.bitmap);
     mount(body, frame);
-    painted(frame);
+    // The retained Blob and source are what make the zoom upgrade possible
+    // without a second request; the fitted pixels come from the cached bitmap.
+    painted(frame, { blob: cached.blob || null, source: cached.source });
     return;
   }
 
@@ -776,7 +891,7 @@ async function loadImage(node, body, context) {
 
   try {
     const box = pictureBox(body);
-    const { bitmap, blob } = await loadPicture(node, {
+    const { bitmap, blob, source } = await loadPicture(node, {
       boxWidth: box.width,
       boxHeight: box.height,
       dpr: window.devicePixelRatio || 1,
@@ -784,14 +899,19 @@ async function loadImage(node, body, context) {
     });
     context.untrack(tracked);
     if (gone() || controller.signal.aborted) {
-      if (bitmap && typeof bitmap.close === 'function') bitmap.close();
+      disposeBitmap(bitmap);
       return;
     }
     if (bitmap) {
-      storeBitmap(node, bitmap, blob ? blob.size : 0);
+      const result = storeBitmap(node, { bitmap, blob: blob || null, source });
       const frame = pictureFrame(node, bitmap);
       mount(body, frame);
-      painted(frame);
+      painted(frame, { blob: blob || null, source });
+      // A picture too large for an entry still paints its fitted frame; the
+      // rejected bitmap is closed AFTER the paint (the canvas owns its own
+      // pixels by then), while its Blob and source go to the upgrade so one
+      // zoom is not left with a fit-only image.
+      if (!result.stored) disposeBitmap(bitmap);
       return;
     }
     // No createImageBitmap (or an undecodable format): the bytes are still here.
@@ -823,6 +943,114 @@ function pictureFrame(node, bitmap) {
     context.drawImage(bitmap, 0, 0, width, height);
   }
   return h('div', { class: 'picture-frame' }, canvas);
+}
+
+/**
+ * One picture's detail upgrade, created per frame and used at most once.
+ *
+ * The viewer always paints the fast path first (a bitmap decoded to the
+ * drawer's fit box), because opening a folder must not wait for full-resolution
+ * decodes. When the user deliberately zooms past 1.5× the fitted pixels stop
+ * being enough, so the same Blob — already in memory from the paint, never a
+ * second request — is decoded at its true detail and drawn into the SAME
+ * `.picture-canvas` backing store. The canvas's CSS box is pinned to the fitted
+ * size first, so swapping the backing pixels keeps the displayed box and the
+ * zoom transform exactly where they were: this is a resolution upgrade, not a
+ * layout change, and it adds no control the user has to press.
+ *
+ * Returns a function; the caller (the zoom onChange) invokes it. Everything it
+ * needs is captured once:
+ *   - `started` guards one decode per view, so a wheel's dozens of changes and
+ *     a zoom-out/zoom-in cycle still cost one bitmap;
+ *   - `gone()` is the painter's revision check: a frame that the gallery or the
+ *     close button already replaced must not be repainted, and a detail bitmap
+ *     that lands after that is closed in `finally` either way;
+ *   - a failed decode is swallowed: the fitted paint is already on screen and
+ *     must stay exactly as it is.
+ */
+function createDetailUpgrade(options) {
+  const { canvas, blob, source, baseWidth, baseHeight, gone } = options;
+  let started = false;
+  return function upgrade() {
+    if (started) return;
+    if (!canvas || !blob || !source) return;
+    if (typeof decodePictureDetail !== 'function') return;
+    const width = Number(baseWidth) > 0 ? Number(baseWidth) : 0;
+    const height = Number(baseHeight) > 0 ? Number(baseHeight) : 0;
+    if (!width || !height) return;
+    started = true;
+    let detail = null;
+    let pending;
+    try {
+      pending = decodePictureDetail(blob, source, width, height);
+    } catch {
+      // A decode that cannot even start is the same as a failed one.
+      return;
+    }
+    Promise.resolve(pending)
+      .then((bitmap) => {
+        detail = bitmap || null;
+        if (!detail) return;
+        // The revision is re-read HERE, after the await: the drawer may have
+        // closed, or the gallery may have moved on, while the decode ran.
+        if (gone()) return;
+        const context = canvas.getContext('2d');
+        if (!context) return;
+        // Snapshot the fitted paint BEFORE the backing store or the CSS box
+        // changes: assigning width/height clears the pixels, so without this
+        // copy a failed drawImage would leave a transparent canvas where the
+        // fit used to be. Only a decoded detail bitmap reaches here, and the
+        // frame was just proven current, so the copy is never wasted work.
+        const fitMaxWidth = canvas.style.maxWidth;
+        const fitMaxHeight = canvas.style.maxHeight;
+        let fittedPixels = null;
+        try {
+          fittedPixels = context.getImageData(0, 0, width, height);
+        } catch {
+          // A readback that fails (a tainted canvas) cannot be undone, so the
+          // fitted canvas is left exactly as it is rather than cleared for a
+          // swap that could not be rolled back.
+          return;
+        }
+        // Pin the displayed box to the fitted size BEFORE the backing store
+        // changes. width/height stay `auto` in CSS, so the aspect ratio is
+        // preserved by the attributes themselves on narrow and short windows
+        // alike; only the CSS max box is capped by the fit dimensions.
+        canvas.style.maxWidth = 'min(100%, ' + width + 'px)';
+        canvas.style.maxHeight = 'min(100%, ' + height + 'px)';
+        try {
+          canvas.width = detail.width || width;
+          canvas.height = detail.height || height;
+          context.imageSmoothingQuality = 'high';
+          context.drawImage(detail, 0, 0, canvas.width, canvas.height);
+          // The swap landed: the backup is no longer needed.
+          fittedPixels = null;
+        } catch {
+          // Roll the update back as one transaction: the fitted backing size,
+          // the original inline caps and the fitted pixels, in that order.
+          // The zoom transform and pan are CSS on the frame, untouched here,
+          // and detail is still closed by `finally`.
+          canvas.style.maxWidth = fitMaxWidth;
+          canvas.style.maxHeight = fitMaxHeight;
+          canvas.width = width;
+          canvas.height = height;
+          try {
+            context.putImageData(fittedPixels, 0, 0);
+          } catch {
+            // Nothing better remains; the fitted box and caps are restored.
+          }
+          fittedPixels = null;
+        }
+      })
+      .catch(() => {
+        // Ignore a failed detail decode: the fitted canvas is the paint.
+      })
+      .finally(() => {
+        // Closed even when obsolete, and never cached: a high-detail bitmap
+        // must not join the fit-sized cache (its bytes would dwarf an entry).
+        if (detail && typeof detail.close === 'function') detail.close();
+      });
+  };
 }
 
 /** The drawer's usable picture box, in CSS pixels. */
@@ -861,37 +1089,176 @@ function legacyImage(node, blob, objectUrls) {
   );
 }
 
-async function loadPdf(node, body, objectUrl, disposed) {
-  const status = h('div', { class: 'empty', style: { padding: '32px' } }, h('span', { class: 'spinner' }), h('p', { text: '正在载入 PDF…' }));
-  body.replaceChildren(status);
+/**
+ * Paints a PDF, buffering it only when that is affordable.
+ *
+ * There are two ways to show one, and the size decides which:
+ *
+ *  - Up to PDF_PREVIEW_LIMIT the bytes are fetched as a Blob through
+ *    `fetchBlob(maxBytes)`, which reports how much really arrived. The drawer
+ *    keeps its measured progress bar, and the Blob's object URL goes straight
+ *    into the same reader iframe as before. This is also the path taken when
+ *    the size is unknown, so a server or row that never reported one behaves
+ *    exactly as it used to — until the cap proves otherwise.
+ *
+ *  - Over the cap (a known large row, or a DOWNLOAD_TOO_LARGE answer after the
+ *    fetch started, including the non-streaming fallback inside fetchBlob) the
+ *    drawer stops trying to hold the document at all. It mints a short-lived,
+ *    same-origin preview ticket and hands the browser's reader that URL. The
+ *    reader then fetches the document itself: the reader can use byte ranges
+ *    when supported, and the drawer does not buffer a Blob. The reader may
+ *    still fetch the whole PDF before painting, so what happens next depends on
+ *    the browser's PDF viewer. Nothing here should be read as "the file is
+ *    rendered": on this path the drawer has handed the document over, and the
+ *    iframe's load event only says the reader took control, never that the
+ *    transfer finished.
+ *
+ * A browser with no PDF viewer (`navigator.pdfViewerEnabled === false`) is told
+ * about honestly. Handing it either URL would open an empty frame or make the
+ * browser spontaneously download the file, so neither is fetched or mounted:
+ * the drawer shows a notice and, when the caller wired one, a download action.
+ * `undefined` means an older browser that never implemented the flag; that one
+ * keeps the normal paths, since it may well have a viewer.
+ *
+ * Cancellation is the drawer's, not this function's: the controller is tracked
+ * with the same lifecycle as every other request (aborted by close), and a
+ * response — or a minted ticket — that lands after a close or after the body
+ * moved on is dropped before any DOM is swapped, any object URL is created, or
+ * any iframe is mounted.
+ */
+async function loadPdf(node, body, objectUrl, disposed, requests) {
+  // A browser that cannot paint a PDF must not be handed one. Checked before
+  // any request: `src`-ing a PDF at a viewer-less browser is exactly what opens
+  // the blank frame or fires the download this path exists to avoid. The flag is
+  // `undefined` in browsers that never implemented it, and those keep the normal
+  // paths below — absence is not a "no".
+  if (typeof navigator !== 'undefined' && navigator.pdfViewerEnabled === false) {
+    body.replaceChildren(pdfNotice(
+      '此浏览器无法在页面内显示 PDF。',
+      '你仍可以下载后使用本地阅读器打开，页面内不再尝试加载它。',
+      typeof requests.onDownload === 'function' ? () => { if (!disposed()) requests.onDownload(); } : null,
+    ));
+    return;
+  }
+
+  // A known size over the cap never starts a buffered read at all: the ticket
+  // path can stream it now, and pulling the bytes in only to fail would be a
+  // wasted download for a reader that already knows the size.
+  const size = Number(node.size);
+  if (Number.isFinite(size) && size > PDF_PREVIEW_LIMIT) {
+    await loadPdfStreamed(node, body, disposed, requests);
+    return;
+  }
+
+  const controller = new AbortController();
+  const tracked = requests.track(controller, -1);
+  const progress = createPreviewProgress({ title: '正在载入 PDF…' });
+  body.replaceChildren(progress.el);
   try {
-    const blob = await fetchBlob(contentUrl(node.id));
-    if (disposed()) return;
+    const blob = await fetchBlob(contentUrl(node.id), {
+      signal: controller.signal,
+      // The cap is enforced on the wire, so a file whose size was never
+      // reported, or has changed since the row was read, is stopped as soon as
+      // it crosses the limit instead of being buffered to the end.
+      maxBytes: PDF_PREVIEW_LIMIT,
+      onProgress: (loaded, total) => progress.update(loaded, total),
+    });
+    progress.stop();
+    // A late answer must not paint over the current one, and must not reach
+    // URL.createObjectURL(): either would leak a blob for a preview nobody sees.
+    if (disposed() || controller.signal.aborted) return;
     const frame = h('iframe', {
       class: 'preview-frame',
-      // #view=FitH&navpanes=0 is a hint to the native PDF viewer, not part of
-      // the resource: Chrome/Adobe honour it best-effort by fitting the width
-      // and hiding the bookmark rail, while their own toolbar (zoom, page
-      // field, print) is left alone. A viewer that ignores it still loads the
-      // same blob, so there is nothing to feature-detect.
+      // FitH is a hint to fit the page width and navpanes=0 hides the rail; the
+      // reader's own toolbar (zoom, page field, print) is left alone. A viewer
+      // that ignores the fragment still loads the same blob.
       attrs: {
-        src: objectUrl(new Blob([blob], { type: 'application/pdf' })) + '#view=FitH&navpanes=0',
+        src: objectUrl(new Blob([blob], { type: 'application/pdf' })) + PDF_FIT_FRAGMENT,
         title: 'PDF 预览：' + node.name,
       },
     });
     body.replaceChildren(frame);
   } catch (error) {
-    if (disposed()) return;
-    body.replaceChildren(notice('无法载入 PDF。', (error && error.message) || '请重试。', 'file-pdf'));
+    if (disposed() || controller.signal.aborted) return;
+    // A size that was unknown (or stale) overran the cap mid-stream. That is
+    // not a failure to report: it is the signal to stop buffering and let the
+    // browser's reader stream the document instead. The buffered attempt is
+    // unbound here; loadPdfStreamed() tracks its own mint.
+    if (error && error.code === 'DOWNLOAD_TOO_LARGE') {
+      requests.untrack(tracked);
+      await loadPdfStreamed(node, body, disposed, requests);
+      return;
+    }
+    body.replaceChildren(pdfNotice('无法载入 PDF。', (error && error.message) || '请重试。',
+      typeof requests.onDownload === 'function' ? () => { if (!disposed()) requests.onDownload(); } : null));
+  } finally {
+    // Unbind on every exit — success, failure, abort — so a finished preview
+    // never keeps a controller in the drawer's in-flight set.
+    progress.stop();
+    requests.untrack(tracked);
   }
 }
 
-async function loadMedia(node, kind, body, objectUrl, disposed) {
-  const status = h('div', { class: 'empty', style: { padding: '32px' } }, h('span', { class: 'spinner' }), h('p', { text: '正在载入媒体…' }));
-  body.replaceChildren(status);
+/**
+ * Hands the document to the browser's own reader through a scoped URL.
+ *
+ * The ticket is minted with the session (a normal authenticated POST) and the
+ * URL carries only that ticket, so the iframe needs no bearer header and the
+ * document is streamed with Range support instead of being buffered here. The
+ * mint is tracked like any other request: closing the drawer aborts it, and a
+ * ticket that arrives anyway is dropped without touching the DOM.
+ */
+async function loadPdfStreamed(node, body, disposed, requests) {
+  if (disposed()) return;
+  const controller = new AbortController();
+  const tracked = requests.track(controller, -1);
+  // An honest status, not a percentage: the drawer is not transferring the
+  // document and has no bytes to count. The browser's reader owns the actual
+  // loading from here on, so nothing here can say "rendered" or "complete".
+  body.replaceChildren(h('div', { class: 'preview-progress', attrs: { role: 'status', 'aria-live': 'polite' } },
+    h('p', { class: 'preview-progress-title', text: '正在交给浏览器阅读器…' }),
+    h('p', { class: 'preview-progress-detail', text: '浏览器阅读器会直接载入这份 PDF。加载进度请以阅读器为准。' }),
+  ));
   try {
-    const blob = await fetchBlob(contentUrl(node.id));
-    if (disposed()) return;
+    const payload = await request(PDF_PREVIEW_TICKET_URL, {
+      method: 'POST',
+      body: { id: node.id },
+      signal: controller.signal,
+    });
+    const ticket = payload && payload.ticket;
+    if (!ticket) throw new Error('服务器未返回预览地址。');
+    if (disposed() || controller.signal.aborted) return;
+    const frame = h('iframe', {
+      class: 'preview-frame',
+      attrs: {
+        src: PDF_PREVIEW_TICKET_URL + '?t=' + encodeURIComponent(ticket) + PDF_FIT_FRAGMENT,
+        title: 'PDF 预览：' + node.name,
+      },
+    });
+    body.replaceChildren(frame);
+  } catch (error) {
+    if (disposed() || controller.signal.aborted) return;
+    body.replaceChildren(pdfNotice('无法载入 PDF。', (error && error.message) || '请重试。',
+      typeof requests.onDownload === 'function' ? () => { if (!disposed()) requests.onDownload(); } : null));
+  } finally {
+    requests.untrack(tracked);
+  }
+}
+
+async function loadMedia(node, kind, body, objectUrl, disposed, requests) {
+  // The same reason and the same lifecycle as the PDF: the bearer header makes a
+  // blob fetch unavoidable, so the wait reports real bytes and closing aborts it.
+  const controller = new AbortController();
+  const tracked = requests.track(controller, -1);
+  const progress = createPreviewProgress({ title: '正在载入媒体…' });
+  body.replaceChildren(progress.el);
+  try {
+    const blob = await fetchBlob(contentUrl(node.id), {
+      signal: controller.signal,
+      onProgress: (loaded, total) => progress.update(loaded, total),
+    });
+    progress.stop();
+    if (disposed() || controller.signal.aborted) return;
     if (kind === 'video') {
       body.replaceChildren(h('video', { class: 'preview-media', attrs: { controls: 'controls', src: objectUrl(blob), playsinline: 'playsinline' } }));
     } else {
@@ -901,8 +1268,11 @@ async function loadMedia(node, kind, body, objectUrl, disposed) {
       ));
     }
   } catch (error) {
-    if (disposed()) return;
+    if (disposed() || controller.signal.aborted) return;
     body.replaceChildren(notice('无法载入媒体。', (error && error.message) || '请重试。', 'file-audio'));
+  } finally {
+    progress.stop();
+    requests.untrack(tracked);
   }
 }
 
@@ -914,16 +1284,19 @@ function escapeSuffix(value) {
     .replace(/>/g, '&gt;');
 }
 
-async function loadText(node, body, markdown, disposed) {
+async function loadText(node, body, markdown, disposed, requests) {
   body.classList.remove('centered');
   const status = h('div', { class: 'empty', style: { padding: '32px' } }, h('span', { class: 'spinner' }), h('p', { text: '正在载入文本…' }));
   body.replaceChildren(status);
+  // The drawer's own cancellation lifecycle: closing aborts the read, and a
+  // response that lands afterwards is dropped before any DOM is swapped.
+  const controller = new AbortController();
+  const tracked = requests.track(controller, -1);
   try {
-    const blob = await fetchBlob(contentUrl(node.id));
-    const truncated = blob.size > TEXT_PREVIEW_LIMIT;
-    const slice = truncated ? blob.slice(0, TEXT_PREVIEW_LIMIT) : blob;
-    const text = await slice.text();
-    if (disposed()) return;
+    // Only the first 2 MiB are requested and read; the limit lives in api.js so
+    // the preview, the request and the truncation note cannot disagree.
+    const { text, truncated } = await fetchTextPreview(contentUrl(node.id), { signal: controller.signal });
+    if (disposed() || controller.signal.aborted) return;
     if (markdown) {
       const article = h('article', { class: 'preview-md' });
       article.innerHTML = renderMarkdown(text);
@@ -948,8 +1321,10 @@ async function loadText(node, body, markdown, disposed) {
       }
     }
   } catch (error) {
-    if (disposed()) return;
+    if (disposed() || controller.signal.aborted) return;
     body.replaceChildren(notice('无法载入文本。', (error && error.message) || '请重试。', 'file-text'));
+  } finally {
+    requests.untrack(tracked);
   }
 }
 

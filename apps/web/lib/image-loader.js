@@ -39,13 +39,15 @@ export function imageRequestUrl(node, options) {
 /**
  * Fetches and decodes `node` into a bitmap no larger than the drawer needs.
  *
- * Resolves to `{ bitmap, blob, cached }`:
+ * Resolves to `{ bitmap, blob, cached, source }`:
  *   bitmap  an ImageBitmap the caller must `close()`, or null when the platform
  *           (or the format) forces the <img> fallback;
  *   blob    the encoded bytes, so the fallback can make an object URL;
  *   cached  true when the browser answered from HTTP cache without a body —
  *           only useful for logging today, but it is the number that proves the
- *           route choice was worth making.
+ *           route choice was worth making;
+ *   source  the header dimensions `{ width, height }`, or null when the header
+ *           could not be read — kept so a zoom can ask for real extra detail.
  */
 export async function loadPicture(node, options) {
   const opts = options || {};
@@ -66,7 +68,7 @@ export async function loadPicture(node, options) {
     : { dimension: fit.width >= fit.height ? 'width' : 'height', size: Math.max(fit.width, fit.height) };
 
   let bitmap = await decodeCapped(blob, first);
-  if (!bitmap) return { bitmap: null, blob, cached: false };
+  if (!bitmap) return { bitmap: null, blob, cached: false, source };
 
   // A width-capped portrait comes back too tall; a panorama comes back with an
   // enormous area. One corrective decode is cheap (the blob is in memory) and
@@ -80,7 +82,98 @@ export async function loadPicture(node, options) {
     }
   }
 
-  return { bitmap, blob, cached: false };
+  return { bitmap, blob, cached: false, source };
+}
+
+/** The largest long edge a detail decode may ask for. */
+const DETAIL_MAX_EDGE = 3200;
+
+/** The largest decoded area a detail decode may accept (4 MP of RGBA = 16 MB). */
+const DETAIL_MAX_AREA = 4 * 1024 * 1024;
+
+/**
+ * Decodes a sharper bitmap than `loadPicture` produced.
+ *
+ * Called ONLY on an intentional zoom: the preview decode is bounded by the
+ * drawer box, so this is the one place allowed to spend extra pixels and time.
+ * It is deliberately one `createImageBitmap` call with no recap and no uncapped
+ * fallback — a zoom that cannot be served inside the budget simply keeps the
+ * bitmap the caller already has.
+ *
+ * Resolves to an ImageBitmap the caller must `close()`, or null when the source
+ * offers no extra detail (already small, unknown dimensions, no real gain) or
+ * the platform cannot produce an acceptable one.
+ */
+export async function decodePictureDetail(blob, source, baseWidth, baseHeight) {
+  const bw = Math.round(Number(baseWidth));
+  const bh = Math.round(Number(baseHeight));
+  if (!blob || typeof createImageBitmap !== 'function') return null;
+  if (!(bw > 0) || !(bh > 0)) return null;
+  const sw = Math.round(Number(source && source.width));
+  const sh = Math.round(Number(source && source.height));
+  if (!(sw > 0) || !(sh > 0)) return null;
+
+  const baseLong = Math.max(bw, bh);
+  const baseShort = Math.min(bw, bh);
+  const sourceLong = Math.max(sw, sh);
+  const ratio = baseLong / baseShort;
+
+  // The target long edge is three ceilings in one: the source's own long edge
+  // (never bigger than the file), a fixed 3200px ceiling, four times the bitmap
+  // already in hand, and the area budget expressed as a long edge for this
+  // aspect ratio. Floor, then give back a pixel of rounding slack.
+  let target = Math.floor(Math.min(sourceLong, DETAIL_MAX_EDGE, baseLong * 4, Math.sqrt(DETAIL_MAX_AREA * ratio)));
+  while (target > baseLong && Math.ceil(target) * Math.ceil(target / ratio) > DETAIL_MAX_AREA) target -= 1;
+  if (target <= baseLong) return null;
+
+  // The resize axis follows the LONGER axis of the bitmap actually decoded, not
+  // of the raw header: only one of resizeWidth/resizeHeight may be passed, and
+  // it is the long edge that the target refers to.
+  const request = { resizeQuality: 'high' };
+  if (bw >= bh) request.resizeWidth = target;
+  else request.resizeHeight = target;
+
+  let bitmap = null;
+  try {
+    bitmap = await createImageBitmap(blob, request);
+  } catch {
+    return null;
+  }
+  if (!bitmap || !bitmap.width || !bitmap.height) {
+    closeBitmap(bitmap);
+    return null;
+  }
+
+  // Trust nothing: a decoder may ignore the request, round differently, or hand
+  // back the full-size bitmap. Same orientation and aspect within rounding, a
+  // genuinely larger long edge, and every budget still intact, or no dice.
+  const rw = bitmap.width;
+  const rh = bitmap.height;
+  const longIsWidth = rw >= rh;
+  const resultLong = Math.max(rw, rh);
+  const resultShort = Math.min(rw, rh);
+  const expectedShort = Math.round(resultLong * baseShort / baseLong);
+  const valid = resultLong > baseLong
+    && rw <= DETAIL_MAX_EDGE
+    && rh <= DETAIL_MAX_EDGE
+    && rw * rh <= DETAIL_MAX_AREA
+    && longIsWidth === (bw >= bh)
+    && resultLong <= sourceLong
+    && Math.abs(resultShort - expectedShort) <= 1;
+  if (!valid) {
+    closeBitmap(bitmap);
+    return null;
+  }
+  return bitmap;
+}
+
+/** Closes a bitmap when the platform gave us one; never throws. */
+function closeBitmap(bitmap) {
+  try {
+    if (bitmap && typeof bitmap.close === 'function') bitmap.close();
+  } catch {
+    // A bitmap we cannot close is still a bitmap we are not going to use.
+  }
 }
 
 /** The picture's real dimensions, read from its header; null when unknown. */

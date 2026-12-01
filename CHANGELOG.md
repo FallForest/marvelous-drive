@@ -6,6 +6,138 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-12-01
+
+Transfers get limits, and links learn to hand off.
+
+Three things this release is built around. A browser can only send
+`Authorization` on a fetch it performs itself, so every download that outlived
+the page — a native client, the OS download manager, a PDF the browser should
+paint itself — needed a different answer than "put the bearer token in the URL":
+tickets. A folder card had no picture to show, and resolving one per folder by
+walking the tree would have been N queries per page: covers. And "upload three,
+download two at a time" was a constant inside the scheduler: a setting.
+
+### Added
+
+- **Native download tickets** (`routes/download-ticket.js`, `security.js`).
+  `POST /api/v1/download-ticket {kind,id}` mints a scoped capability;
+  `GET /api/v1/download-ticket?t=` answers the bytes as an attachment. The
+  ticket is deliberately not a JWT — two base64url segments, no `sub`, signed
+  with a key derived from the JWT secret under the distinct label
+  `md-drive-native-download` — so it is useless as a login credential and
+  invisible to `verifyToken`. Verification pins the exact field set, the version,
+  the closed kind vocabulary and the expiry, and compares the signature with
+  `timingSafeEqual`. The lifetime belongs to the signed kind (10 minutes for a
+  file or archive hand-off), never to the caller.
+- **A PDF preview ticket** (`kind: 'pdf-preview'`, 30 minutes, Range and HEAD).
+  A personal PDF over 64 MiB stops being buffered: the drawer mints a
+  file-and-version-scoped ticket and points the iframe at that URL, so the
+  browser's own reader streams the document. It answers inline as
+  `application/pdf` on its own endpoint and is never interchangeable with a
+  download capability. If the file's bytes changed, the ticket's `hash` no longer
+  matches and the request is refused.
+- **Folder covers** (`ops/folder-covers.js`, `index`ed in `db.js`). A paged
+  listing attaches `folderCover` — the photo a folder card shows instead of its
+  icon — for live folders only. One prepared statement answers a whole page: each
+  folder probes its own newest photo, then up to six child folders and their
+  photos, then two levels down, all through two partial indexes keyed and ordered
+  exactly as the probes read them. A folder with its own picture costs one index
+  seek. Visibility is the same rule `getNode` uses and is checked at every level,
+  so a private row in someone else's drive is never named, not even as an id.
+- **Per-account transfer limits** (`lib/transfer-settings.js`). 同时上传 (1–6,
+  default 3) is the slot count of the shared upload scheduler and applies live,
+  including to a folder plan already running; 同时下载 (1–4, default 2) is handed
+  to the download center's own queue. The dialog edits a draft — only 保存
+  applies and persists, 取消 throws it away, 恢复默认 only fills the fields —
+  and the scope is stated in the dialog: one browser's `localStorage` for one
+  account, not a server preference. The queue header's gear opens the same
+  dialog, so a stalled batch does not require hunting through the account menu.
+- **A bulk merge preflight** (`POST /nodes/merge-children`). A local folder being
+  merged into an existing one now resolves a whole level of `(parent, name, kind)`
+  triples in one read-only request, aligned one-for-one with the request, capped
+  at 256. Authorisation is per lookup, not per request; a name the caller cannot
+  see answers null, exactly like a missing one. A short or non-array answer is a
+  protocol failure that stops the read-only pass before any directory or file is
+  mutated.
+- **`lib/preview-progress.js`** — the loading surface of a binary preview. A PDF,
+  audio or video reaches the page as a Blob, so the drawer used to sit on an
+  anonymous spinner for the whole body. One shared surface (title, one native
+  `<progress>`, the bytes that really crossed the wire) is used by the personal
+  PDF/media previews and by the public share's PDF reader. A trustworthy
+  `Content-Length` makes it determinate; without one it stays indeterminate and
+  prints only received bytes — never `0%`, never the node's stored size.
+- **One optional detail decode on zoom** (`image-loader.js`). A static photo
+  zoomed to 150% or more may decode sharper pixels from the bytes already in
+  memory, bounded to 3200px and about 4.2 MP, with no new network request. The
+  displayed size, zoom and pan do not depend on it, and a result that arrives
+  after the drawer moved on is discarded.
+- **`scripts/test/browser-lifecycle.test.mjs`** — a real Chrome run proves the
+  shared harness takes down exactly what it started: the owned profile is
+  removed, the page it reported as wired up was real, and a body that throws
+  still leaves neither a profile nor a browser. Skipped, not faked, when no
+  Chrome or Edge is installed.
+
+### Changed
+
+- **The browser harness owns its Chrome** (`scripts/lib/browser.mjs`). Each run
+  gets a profile it created and is responsible for: DevTools bootstrap is bounded
+  per step so a published-but-silent port fails the check instead of hanging
+  until the CI timeout, a dropped socket rejects everything still in flight
+  instead of leaving a caller awaiting forever, and cleanup retries profile
+  removal briefly on Windows, where Chrome sometimes holds a file for a moment
+  after exiting. Downloads land inside that profile and go away with it.
+- **The download center has a queue** (`lib/downloads.js`). Over the limit a task
+  waits in FIFO state `queued`: no controller, no request, still cancelable.
+  `setLimit(n)` drains it immediately instead of waiting for the next finish. A
+  page cannot promise a 2 GiB Blob — the tab would die before the save dialog —
+  so anything above `PRIVATE_BLOB_LIMIT` (64 MiB) is handed to the browser
+  through a ticket and the row says where to look instead of inventing a
+  percentage. Both deliveries pass one serial save throttle, and a cancel during
+  the wait drops the waiter rather than handing bytes over.
+- **One uploader per account** (`app.js`, `upload-queue.js`). The uploader is
+  created lazily for the signed-in user; switching accounts retires the previous
+  one first: its lifetime `AbortSignal` aborts synchronously, its unfinished rows
+  (queued included) are snapshotted into that account's history key, the
+  scheduler closes so nothing waiting can start, and every `outcomeOf` waiter
+  settles with an interrupted `AbortError`. A retired instance can never issue a
+  request again.
+- **PDF, video and text previews take the whole viewport** (`.reader-viewer`).
+  A PDF used to be painted into the narrow drawer; the reading measure stays
+  narrow, the panel does not. Folder and audio previews keep the plain drawer.
+- **Six more native `<select>`s are gone** (`search-form.js`, `trash-filter.js`,
+  `shares-view.js`). The search page, the recycle bin and 我的分享 filter forms now
+  use `lib/select.js`, keeping the native form contract (`name`, `.value`,
+  `change`) so a filter is still one navigation with the URL as the only state.
+  The dropdowns also stopped being 0px tall: they are `<button>`s, and the rule
+  that gave them an input's height only existed in the toolbar.
+
+### Fixed
+
+- **Clicking row B 20 ms after opening row A did nothing.** The echo guard was a
+  bare "any row click within 320 ms of an open", so a real gesture died with it.
+  An echo has a physical shape: it now remembers where the opening press
+  happened and compares distance (6 px), keeps the time window as the fallback
+  only for the rebuilt-row echo it cannot otherwise prove, and trusts `detail > 1`
+  as the browser's own verdict on a continuous click. A keyboard open, a scripted
+  click or a node without an id forgets the record instead of leaving a stale one
+  that would swallow the next honest click.
+- **A text preview downloaded the whole file to show a peek.** Text is now read
+  as a bounded `Range` prefix of 2 MiB, and the `206` is checked against exactly
+  that prefix — start at 0, end at `min(total, 2 MiB) - 1`, body exactly that
+  long. A garbage `Content-Range`, an extra byte or a body that closed early
+  fails instead of painting half a file as if it were whole. A server that
+  ignores Range still works: a trusted length is truncated at 2 MiB, and without
+  one the reader stops at one byte past the limit — which is what tells an
+  exactly-2-MiB file apart from a truncated one.
+- **A folder re-upload asked its conflict question after creating directories.**
+  A cancelled repeat now leaves the server untouched. The conflict question is
+  one per level, and a bulk answer that is short or not an array stops before the
+  first mutation.
+- **`sendBlob` could only express `attachment`.** It takes `inline` now, which is
+  the same RFC 5987 filename contract with the disposition a document reader
+  needs.
+
 ## [0.28.0] - 2026-11-25
 
 Links become manageable, and the trash becomes searchable.

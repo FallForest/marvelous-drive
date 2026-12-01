@@ -23,8 +23,10 @@ process.exit(await runBrowserCheck({ title: 'UI audit regression check', network
   // reported to the page as a synthetic 204 with an empty body. Every archive
   // here is served as an attachment, so the download has to be allowed before a
   // fetch of one can be read — otherwise the check would be measuring the
-  // harness, not the product. Nothing is asserted about the files on disk.
-  await page.send('Page.setDownloadBehavior', { behavior: 'allow', downloadPath: '.tmp/ui-regression-downloads' }).catch(() => {})
+  // harness, not the product. The files land inside this run's owned profile, so
+  // teardown removes them; nothing is asserted about them on disk.
+  const downloadPath = page.downloadDirectory()
+  await page.send('Page.setDownloadBehavior', { behavior: 'allow', downloadPath }).catch(() => {})
   await page.navigate(server + '/')
   const session = await signUpInPage(page, { prefix: 'ui-regression', password: 'ui regression password' })
   check('signed in', Boolean(session.token))
@@ -128,7 +130,7 @@ process.exit(await runBrowserCheck({ title: 'UI audit regression check', network
     return previousHandler(message)
   }
   await page.send('Browser.setDownloadBehavior', {
-    behavior: 'allow', downloadPath: '.tmp/ui-regression-downloads', eventsEnabled: true,
+    behavior: 'allow', downloadPath, eventsEnabled: true,
   }).catch(() => {})
   const folderPage = await page.run(() => ({
     // The header block and every listed entry share .public-file; the trail only

@@ -19,6 +19,7 @@ import { backend } from './storage/backend.js'
 import { registerOfficeRoutes } from './routes/office.js'
 import { registerPreviewImageRoutes } from './routes/preview-image.js'
 import { registerUpdateRoutes } from './routes/updates.js'
+import { registerDownloadTicketRoutes } from './routes/download-ticket.js'
 import { userFromRequest } from './auth.js'
 
 /**
@@ -44,6 +45,7 @@ registerMaintenanceRoutes(router)
 registerClusterRoutes(router)
 registerOfficeRoutes(router)
 registerPreviewImageRoutes(router)
+registerDownloadTicketRoutes(router)
 // System updates answer per instance rather than per user, but starting one is
 // an administrator action, so the routes resolve the caller themselves.
 registerUpdateRoutes(router, deps, { userFromRequest })
