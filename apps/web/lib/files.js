@@ -46,7 +46,7 @@ function selectionBox(ctx, node, selected, extraClass) {
         ctx.onSelectToggle(node);
       },
       dblclick: (event) => event.stopPropagation(),
-      keydown: (event) => event.stopPropagation(),
+      keydown: (event) => { if (event.key !== 'Escape') event.stopPropagation(); },
     },
   });
   return box;
@@ -66,7 +66,7 @@ function selectAllBox(ctx, nodes, selectedCount) {
         event.stopPropagation();
         ctx.onSelectAll(nodes);
       },
-      keydown: (event) => event.stopPropagation(),
+      keydown: (event) => { if (event.key !== 'Escape') event.stopPropagation(); },
     },
   });
   // A half-checked header is the honest picture of "some of these are selected".
@@ -234,7 +234,7 @@ function searchLocation(ctx, node) {
         if (ctx.navigate) ctx.navigate(node.parentId ? '/folder/' + encodeURIComponent(node.parentId) : '/');
       },
       // The row listens for keys to open and rename; this button is its own target.
-      keydown: (event) => { event.stopPropagation(); },
+      keydown: (event) => { if (event.key !== 'Escape') event.stopPropagation(); },
     },
   });
   Object.assign(button.style, {
@@ -314,7 +314,7 @@ function renderRow(ctx, node, selected) {
       html: icon('star', 13),
       on: {
         click: (event) => { event.stopPropagation(); ctx.onToggleStar(node); },
-        keydown: (event) => event.stopPropagation(),
+        keydown: (event) => { if (event.key !== 'Escape') event.stopPropagation(); },
       },
     });
     if (node.starred) starBtn.classList.add('is-on');
@@ -327,7 +327,7 @@ function renderRow(ctx, node, selected) {
     html: icon('more-horizontal', 14),
     on: {
       click: (event) => { event.stopPropagation(); openRowMenu(ctx, node, moreBtn); },
-      keydown: (event) => event.stopPropagation(),
+      keydown: (event) => { if (event.key !== 'Escape') event.stopPropagation(); },
     },
   });
 

@@ -229,7 +229,9 @@ export function buildContext(ancestors, selectionSlot) {
     onRowKey: (event, node) => {
       // Buttons and editors inside a row keep their native keyboard actions.
       // Stop the event here so the shell's selected-item shortcuts cannot also
-      // open or delete a file while its star/menu button has focus.
+      // open or delete a file while its star/menu button has focus — except Escape,
+      // which must always reach the global overlay stack.
+      if (event.key === 'Escape') return;
       if (event.target !== event.currentTarget) { event.stopPropagation(); return; }
       const key = event.key;
       if (matchesShortcut(event, 'open')) { event.preventDefault(); event.stopPropagation(); ctx.onOpen(node); }

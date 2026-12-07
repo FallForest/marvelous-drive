@@ -125,10 +125,19 @@ function renderDatePicker({ name, value, label }) {
     if (morph && typeof morph.close === 'function') {
       const m = morph;
       morph = null;
-      m.close(() => {
+      el.classList.add('is-closing');
+      let finished = false;
+      let fallback = 0;
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        if (fallback) { clearTimeout(fallback); fallback = 0; }
+        try { m.stop(); } catch { /* noop */ }
         unmountGlass(el);
         el.remove();
-      });
+      };
+      fallback = setTimeout(finish, 450);
+      m.close(finish);
       return;
     }
     unmountGlass(el);

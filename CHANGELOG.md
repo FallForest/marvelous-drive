@@ -6,6 +6,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.30.1] - 2026-12-07
+
+### Fixed
+
+- **Menu morph teardown & row `Escape` bubbling** (`lib/ui.js`, `lib/search-form.js`, `lib/files.js`, `lib/context.js`).
+  Flushed closing morphing menus immediately when opening a new menu or modal (with a 450 ms fallback timer) so a closing menu never overlaps a newly opened popup, and allowed `Escape` to bubble past row child controls and `onRowKey` so nested dialogs always dismiss on `Escape`.
+
 ## [0.30.0] - 2026-12-07
 
 iOS 27 Liquid Glass UI overhaul, bidirectional fluid animations, and Split-View Settings.

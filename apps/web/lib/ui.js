@@ -129,6 +129,7 @@ export function toast(message, options) {
  * Returns { el, scrim, body, footer, close, setBusy, closed }.
  */
 export function dialog(options) {
+  flushClosingMenus();
   const opts = options || {};
   const titleId = 'dlg-title-' + Math.random().toString(36).slice(2, 8);
   const body = h('div', { class: 'dialog-body' });
@@ -389,6 +390,11 @@ function dismissOverlay(panel, scrim) {
  * it and Tab walked straight out of both (see lib/focus.js).
  */
 let activeMenu = null;
+const closingMenus = new Set();
+
+function flushClosingMenus() {
+  for (const finish of [...closingMenus]) finish();
+}
 
 export function openMenu(options) {
   const opts = options || {};
@@ -396,7 +402,10 @@ export function openMenu(options) {
   if (activeMenu) {
     const sameAnchor = Boolean(anchor && activeMenu.anchor === anchor);
     activeMenu.close({ restore: sameAnchor });
+    flushClosingMenus();
     if (sameAnchor) return { close() {}, el: null };
+  } else {
+    flushClosingMenus();
   }
   const role = opts.role || 'menu';
   const menu = h('div', {
@@ -492,10 +501,21 @@ export function openMenu(options) {
     if (morph && typeof morph.close === 'function') {
       const m = morph;
       morph = null;
-      m.close(() => {
+      menu.classList.add('is-closing');
+      let finished = false;
+      let fallback = 0;
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        if (fallback) { clearTimeout(fallback); fallback = 0; }
+        closingMenus.delete(finish);
+        try { m.stop(); } catch { /* noop */ }
         unmountGlass(menu);
         menu.remove();
-      });
+      };
+      closingMenus.add(finish);
+      fallback = setTimeout(finish, 450);
+      m.close(finish);
       return;
     }
     unmountGlass(menu);
