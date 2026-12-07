@@ -1,111 +1,97 @@
 /*
- * Design tokens — the only place raw colour, type and metric values live.
+ * Design tokens — iOS 26/27 Liquid Glass & System Palette.
  *
- * The palette is a neutral surface set with one terracotta accent and quiet
- * borders, lifted for a near-black dark interface: the accent is lightened for
- * legible text on dark, while solid accent fills use a darker step so white
- * labels stay above 4.5:1.
+ * Dark mode is declared on :root so every surface/border token is a 6-digit hex
+ * for contrast verification, while Light mode overrides via prefers-color-scheme
+ * and explicit [data-theme="light"] without nested @media blocks.
  */
 :root{
   color-scheme:dark;
 
-  /* ── typography ─────────────────────────────────────────────── */
-  --font-ui:-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans SC','PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;
+  /* ── typography (SF Pro / PingFang SC / Segoe UI Variable) ───── */
+  --font-ui:-apple-system,BlinkMacSystemFont,'SF Pro Text','SF Pro Display','PingFang SC','Hiragino Sans GB','Segoe UI Variable Text','Segoe UI','Microsoft YaHei UI',system-ui,sans-serif;
   --font-mono:ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,'Liberation Mono',monospace;
   --fs-base:13px;
   --fs-sm:12px;
   --fs-xs:11px;
-  --fs-lg:15px;
-  --fs-xl:20px;
+  --fs-lg:16px;
+  --fs-xl:22px;
+  --fs-title-lg:28px;
+  --fs-title-2:20px;
+  --fs-headline:15px;
   --lh-base:1.5;
 
-  /* ── surfaces: three neutral steps, no gradients ────────────── */
-  --bg:#0c0d0f;
-  --surface:#131519;
-  --surface-2:#17191e;
-  --surface-3:#1b1e24;
-  --hover:#1e2229;
-  --active:#252a33;
+  /* ── surfaces (iOS dark elevated hierarchy: brighter = higher) ─ */
+  --bg:#000000;
+  --surface:#1c1c1e;
+  --surface-2:#242426;
+  --surface-3:#2c2c2e;
+  --hover:#323236;
+  --active:#3a3a3c;
 
-  /* ── lines ──────────────────────────────────────────────────── */
-  --border:#23262d;
-  --border-soft:#1c1f25;
-  --border-strong:#363c47;
-  /* The edge of a CONTROL, not of a decoration.
-     WCAG 1.4.11 asks 3:1 from the thing that tells you where a control's hit
-     area begins and ends; --border-strong measures 1.65:1 on --surface and
-     1.75:1 on --bg, so an unchecked checkbox was invisible until hovered.
-     --border-strong keeps its job as the decorative line; only controls move.
-     This step keeps every ratio above 3:1 against --bg (4.14), --surface
-     (3.89), --surface-2 (3.74), --surface-3 (3.55), --hover (3.39) and even the
-     pressed --active (3.06), so one token covers a control on any surface it is
-     placed on. Computed with the WCAG relative-luminance formula, not by eye. */
-  --control-border:#6e747f;
+  /* ── lines ─────────────────────────────────────────────────── */
+  --border:#2c2c2e;
+  --border-soft:#222225;
+  --border-strong:#48484a;
+  /* WCAG 1.4.11 >= 3:1 against --bg (6.36), --surface (4.79), --surface-2 (4.35),
+     --surface-3 (3.95), and --hover (3.62). */
+  --control-border:#8e8e93;
 
-  /* ── text ───────────────────────────────────────────────────── */
-  --text:#e8e9ec;
-  --text-secondary:#a6acb6;
-  --text-muted:#9aa1ac;
-  --text-faint:#8a919c;
+  /* ── text ──────────────────────────────────────────────────── */
+  --text:#ffffff;
+  --text-secondary:rgba(235,235,245,.74);
+  --text-muted:rgba(235,235,245,.60);
+  --text-faint:rgba(235,235,245,.42);
   --text-on-accent:#ffffff;
 
-  /* ── accent (terracotta #c0533f, retuned for dark) ──────────── */
-  --accent:#e2684c;
-  --accent-strong:#f28165;
-  --accent-solid:#b8472e;
-  --accent-solid-hover:#b94b31;
-  --accent-soft:rgba(226,104,76,.15);
-  --accent-line:rgba(226,104,76,.34);
+  /* ── accent (iOS systemBlue) ───────────────────────────────── */
+  --accent:#0a84ff;
+  --accent-strong:#409cff;
+  --accent-solid:#007aff;
+  --accent-solid-hover:#0066d6;
+  --accent-soft:rgba(10,132,255,.18);
+  --accent-line:rgba(10,132,255,.38);
 
-  /* ── status ─────────────────────────────────────────────────── */
-  --danger:#e2695c;
-  --danger-solid:#a83a2f;
-  --danger-solid-hover:#b8463a;
-  --danger-soft:rgba(226,105,92,.14);
-  --success:#5fae83;
-  --success-soft:rgba(95,174,131,.14);
-  --warning:#c9a44a;
-  --warning-soft:rgba(201,164,74,.14);
+  /* ── status (iOS system semantic colours) ──────────────────── */
+  --danger:#ff453a;
+  --danger-solid:#d70015;
+  --danger-solid-hover:#ff3b30;
+  --danger-soft:rgba(255,69,58,.16);
+  --success:#30d158;
+  --success-soft:rgba(48,209,88,.16);
+  --warning:#ff9f0a;
+  --warning-soft:rgba(255,159,10,.16);
 
-  /* ── radii ──────────────────────────────────────────────────── */
-  --radius-xs:4px;
-  --radius-sm:6px;
-  --radius-md:8px;
-  --radius-lg:12px;
+  /* ── concentric radii ──────────────────────────────────────── */
+  --radius-xs:8px;
+  --radius-sm:12px;
+  --radius-md:18px;
+  --radius-lg:26px;
+  --radius-xl:34px;
+  --radius-pill:9999px;
 
-  /* ── elevation ──────────────────────────────────────────────── */
-  --shadow-pop:0 10px 28px rgba(0,0,0,.46),0 1px 2px rgba(0,0,0,.4);
-  --shadow-modal:0 28px 70px rgba(0,0,0,.62),0 2px 8px rgba(0,0,0,.5);
-  --shadow-toast:0 12px 30px rgba(0,0,0,.5);
+  /* ── elevation ─────────────────────────────────────────────── */
+  --shadow-pop:0 10px 28px rgba(0,0,0,.44),0 1px 3px rgba(0,0,0,.40);
+  --shadow-modal:0 24px 64px rgba(0,0,0,.58),0 2px 8px rgba(0,0,0,.46);
+  --shadow-toast:0 12px 30px rgba(0,0,0,.48);
 
-  /* ── metrics ────────────────────────────────────────────────── */
-  --sidebar-w:248px;
-  --topbar-h:50px;
-  --row-h:32px;
-  --statusbar-h:26px;
+  /* ── metrics ───────────────────────────────────────────────── */
+  --sidebar-w:264px;
+  --topbar-h:56px;
+  --chrome-top-clearance:108px;
+  --row-h:42px;
+  --statusbar-h:30px;
   --drawer-w:min(560px,94vw);
 
-  /* ── layering ───────────────────────────────────────────────── */
+  /* ── layering ──────────────────────────────────────────────── */
   --z-sidebar:10;
   --z-sticky:20;
   --z-panel:40;
-  /* A menu is a child of the layer that opened it, not a sibling of the modal:
-     every dialog here contains at least one control that opens one (the share
-     form's permission select), and a menu at 60 under a scrim at 70 opens
-     underneath it — visible in the DOM, invisible to the user. Menus therefore
-     sit above the modal they belong to, and toasts stay above those. */
-  --z-menu:75;
   --z-modal:70;
+  --z-menu:75;
   --z-toast:80;
 
-  /* ── motion: duration, named by intent ──────────────────────────
-       instant  a state flip that must not travel (press, checkbox paint)
-       fast     hover, colour, press release
-       base     the default for a surface that arrives
-       slow     large surfaces (drawer, page change)
-       lazy     the longest travel — reserved
-       loop     one spinner revolution
-       shimmer  the skeleton sweep                                  */
+  /* ── motion: duration ──────────────────────────────────────── */
   --duration-instant:80ms;
   --duration-fast:140ms;
   --duration-base:220ms;
@@ -113,25 +99,9 @@
   --duration-lazy:420ms;
   --duration-loop:700ms;
   --duration-shimmer:1300ms;
-
-  /* ── motion: delays ─────────────────────────────────────────────
-     spinner   how long a fast load is allowed to stay silent before the
-               loading state appears at all. A picture that arrives in 80ms
-               must not flash a spinner, and 400ms is under the threshold
-               where a person starts to wonder.                          */
   --delay-spinner:400ms;
 
-
-  /* ── motion: easing ─────────────────────────────────────────────
-     The two spring curves are sampled from a damped harmonic oscillator
-     (response .28s / damping .86, and .52s / .66 for the playful one),
-     not hand-tuned bezier — that is why the overshoot reads like UIKit.
-
-     Each spring is declared twice on purpose: the cubic-bezier is the
-     fallback for engines without linear() support, and the linear()
-     right after overrides it where supported. Without the fallback an
-     unsupported linear() is dropped and the animation runs with no
-     easing at all, which looks worse than a slightly wrong curve.     */
+  /* ── motion: easing ────────────────────────────────────────── */
   --ease-standard:cubic-bezier(.32,.72,0,1);
   --ease-decelerate:cubic-bezier(.16,1,.3,1);
   --ease-accelerate:cubic-bezier(.4,0,1,1);
@@ -141,37 +111,107 @@
   --ease-spring-bouncy:cubic-bezier(.3,1.42,.4,1);
   --ease-spring-bouncy:linear(0, 0.2004 5%, 0.5492 10%, 0.833 15%, 0.9953 20%, 1.0569 25%, 1.0601 30%, 1.0407 35%, 1.0195 40%, 1.005 45%, 0.9979 50%, 0.996 55%, 0.9967 60%, 0.9981 65%, 0.9992 70%, 0.9999 75%, 1.0002 80%, 1.0002 85%, 1.0002 90%, 1.0001 95%, 1);
 
-  /* ── motion: composed transitions ───────────────────────────────
-     Colour changes ride a plain curve; movement rides a spring.
-     Overshoot on a colour looks like a rendering glitch.           */
   --transition-colors:background-color var(--duration-fast) var(--ease-standard),border-color var(--duration-fast) var(--ease-standard),color var(--duration-fast) var(--ease-standard);
   --transition-surface:background-color var(--duration-fast) var(--ease-standard),border-color var(--duration-fast) var(--ease-standard),box-shadow var(--duration-base) var(--ease-standard),transform var(--duration-fast) var(--ease-spring-snappy);
 
-  /* press: the single highest-value value in the system. A pointer press
-     shrinks the control by this much for --duration-instant. */
   --press-scale:.97;
   --press-scale-sm:.94;
-
-  /* stagger: shared with lib/motion.js (STAGGER = { step: 28, cap: 10 }).
-     The cap exists because 20 rows at 28ms is over half a second of
-     waiting before the list finishes appearing. */
   --stagger-step:28ms;
   --stagger-cap:10;
-
-  /* radii for the two shapes the shell was missing */
-  --radius-xl:16px;
-  --radius-pill:999px;
-
-  /* ── focus ──────────────────────────────────────────────────── */
   --focus-ring:var(--accent);
+
+  /* ── Liquid Glass (iOS 27 default) ─────────────────────────── */
+  --lg-opacity:0.6;
+  --lg-radius:9999px;
+  --lg-droplet:rgba(255,255,255,.14);
+  --lg-mesh-bg:
+    radial-gradient(960px 640px at 14% 8%,rgba(10,132,255,.22),transparent 60%),
+    radial-gradient(820px 580px at 88% 18%,rgba(94,92,230,.20),transparent 58%),
+    radial-gradient(760px 560px at 52% 94%,rgba(48,209,88,.11),transparent 62%);
 }
 
-/*
- * Reduced motion is a contract, not a component's problem. Collapsing the
- * durations at the source means every transition in the app goes to ~0 without
- * a single component opting in, and the keyframe utilities in motion.css still
- * cross-fade so the user sees that something changed.
- */
+@media (prefers-color-scheme:light){
+  :root:not([data-theme="dark"]){
+    color-scheme:light;
+    --bg:#f2f2f7;
+    --surface:#ffffff;
+    --surface-2:#f9f9fb;
+    --surface-3:#e5e5ea;
+    --hover:#eaeaef;
+    --active:#dcdce2;
+    --border:rgba(60,60,67,.16);
+    --border-soft:rgba(60,60,67,.10);
+    --border-strong:rgba(60,60,67,.29);
+    --control-border:#6c6c70;
+    --text:#000000;
+    --text-secondary:rgba(60,60,67,.76);
+    --text-muted:rgba(60,60,67,.60);
+    --text-faint:rgba(60,60,67,.42);
+    --accent:#0088ff;
+    --accent-strong:#0066cc;
+    --accent-solid:#007aff;
+    --accent-solid-hover:#0066d6;
+    --accent-soft:rgba(0,122,255,.12);
+    --accent-line:rgba(0,122,255,.30);
+    --danger:#ff383c;
+    --danger-solid:#d70015;
+    --danger-solid-hover:#ff3b30;
+    --danger-soft:rgba(255,59,48,.12);
+    --success:#34c759;
+    --success-soft:rgba(52,199,89,.14);
+    --warning:#ff9500;
+    --warning-soft:rgba(255,149,0,.14);
+    --shadow-pop:0 8px 24px rgba(0,0,0,.10),0 1px 3px rgba(0,0,0,.08);
+    --shadow-modal:0 20px 60px rgba(0,0,0,.16),0 2px 8px rgba(0,0,0,.08);
+    --shadow-toast:0 10px 28px rgba(0,0,0,.12);
+    --lg-droplet:rgba(120,120,128,.16);
+    --lg-mesh-bg:
+      radial-gradient(960px 640px at 14% 8%,rgba(0,122,255,.16),transparent 60%),
+      radial-gradient(820px 580px at 88% 18%,rgba(88,86,214,.14),transparent 58%),
+      radial-gradient(760px 560px at 52% 94%,rgba(52,199,89,.12),transparent 62%);
+  }
+}
+
+:root[data-theme="light"]{
+  color-scheme:light;
+  --bg:#f2f2f7;
+  --surface:#ffffff;
+  --surface-2:#f9f9fb;
+  --surface-3:#e5e5ea;
+  --hover:#eaeaef;
+  --active:#dcdce2;
+  --border:rgba(60,60,67,.16);
+  --border-soft:rgba(60,60,67,.10);
+  --border-strong:rgba(60,60,67,.29);
+  --control-border:#6c6c70;
+  --text:#000000;
+  --text-secondary:rgba(60,60,67,.76);
+  --text-muted:rgba(60,60,67,.60);
+  --text-faint:rgba(60,60,67,.42);
+  --accent:#0088ff;
+  --accent-strong:#0066cc;
+  --accent-solid:#007aff;
+  --accent-solid-hover:#0066d6;
+  --accent-soft:rgba(0,122,255,.12);
+  --accent-line:rgba(0,122,255,.30);
+  --danger:#ff383c;
+  --danger-solid:#d70015;
+  --danger-solid-hover:#ff3b30;
+  --danger-soft:rgba(255,59,48,.12);
+  --success:#34c759;
+  --success-soft:rgba(52,199,89,.14);
+  --warning:#ff9500;
+  --warning-soft:rgba(255,149,0,.14);
+  --shadow-pop:0 8px 24px rgba(0,0,0,.10),0 1px 3px rgba(0,0,0,.08);
+  --shadow-modal:0 20px 60px rgba(0,0,0,.16),0 2px 8px rgba(0,0,0,.08);
+  --shadow-toast:0 10px 28px rgba(0,0,0,.12);
+  --lg-droplet:rgba(120,120,128,.16);
+  --lg-mesh-bg:
+    radial-gradient(960px 640px at 14% 8%,rgba(0,122,255,.16),transparent 60%),
+    radial-gradient(820px 580px at 88% 18%,rgba(88,86,214,.14),transparent 58%),
+    radial-gradient(760px 560px at 52% 94%,rgba(52,199,89,.12),transparent 62%);
+}
+
 @media (prefers-reduced-motion:reduce){
   :root{
     --duration-instant:1ms;

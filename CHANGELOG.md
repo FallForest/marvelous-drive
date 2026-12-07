@@ -6,6 +6,19 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.30.0] - 2026-12-07
+
+iOS 27 Liquid Glass UI overhaul, bidirectional fluid animations, and Split-View Settings.
+
+### Added
+
+- **iOS 27 Liquid Glass engine & visual overhaul** (`apps/web/vendor/liquid-glass/`, `ui/liquid-glass.js`, `styles/liquid-glass.css`).
+  Vendored the Snell's-law squircle refraction and 3-channel RGB dispersion engine with 24-entry LRU `filterPool` + `Image.decode()` gating, 60% balanced default opacity (`--lg-opacity: 0.6`), 180° vertical top/bottom specular rim with `0.75px` dark edge, `.lg-popover` balanced diffusion tier, `.lg-squircle` continuous curvature for panels/cards/dialogs, prominent/destructive button tiers, and 3-layer progressive blur scroll edges (`.lg-scroll-edge-top` / `.lg-scroll-edge-bottom`).
+- **Bidirectional fluid animations & iOS components** (`lib/ui.js`, `lib/search-form.js`, `ui/controls.js`, `lib/sidebar.js`).
+  Single-droplet in-place `createMorph` open and close lifecycles for menus and the custom compact iOS DatePicker on `/search`, 1:1 track-lens `.lg-switch`, decoupled 3-lifecycle `.segmented` spring control, `.search-clear` pill in sidebar search, colored sidebar functional icons with neutral full-pill active state, and delayed-visibility mobile sidebar drawer.
+- **Unified Split-View Settings & customizable keyboard shortcuts** (`ui/settings.js`, `lib/shortcuts.js`, `ui/keyboard.js`).
+  Four-pane Settings dialog (`外观与玻璃`, `传输`, `键盘与快捷键`, `工作区与系统`) with Category Summary Header Cards, live Liquid Glass preview badge, thumb-center-aligned 60% opacity slider tick, `.lg-stepper` concurrency controls, and conflict-aware keyboard shortcut recorder.
+
 ## [0.29.0] - 2026-12-01
 
 Transfers get limits, and links learn to hand off.

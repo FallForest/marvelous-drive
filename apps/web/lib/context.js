@@ -23,6 +23,7 @@ import { openShareDialog } from './share.js';
 import { visibleNodes } from './views.js';
 import { saveDirectoryPrefs } from './directory-prefs.js';
 import { onRowDragStart, onRowDragEnd, onFolderDragOver, onFolderDragLeave, onFolderDrop } from './dnd.js';
+import { matchesShortcut } from './shortcuts.js';
 
 /* The sidebar is re-created on every render, so the search field keeps its
    focus + caret across a debounced navigation. */
@@ -231,11 +232,11 @@ export function buildContext(ancestors, selectionSlot) {
       // open or delete a file while its star/menu button has focus.
       if (event.target !== event.currentTarget) { event.stopPropagation(); return; }
       const key = event.key;
-      if (key === 'Enter') { event.preventDefault(); event.stopPropagation(); ctx.onOpen(node); }
+      if (matchesShortcut(event, 'open')) { event.preventDefault(); event.stopPropagation(); ctx.onOpen(node); }
       // Space is the keyboard's checkbox, not its click: it must never navigate.
       else if (key === ' ') { event.preventDefault(); event.stopPropagation(); ctx.onSelectToggle(node); }
-      else if (key === 'F2') { event.preventDefault(); event.stopPropagation(); ctx.onRename(node); }
-      else if (key === 'Delete') {
+      else if (matchesShortcut(event, 'rename')) { event.preventDefault(); event.stopPropagation(); ctx.onRename(node); }
+      else if (matchesShortcut(event, 'delete')) {
         event.preventDefault();
         event.stopPropagation();
         if (store.state.selection.has(node.id) && store.state.selection.size > 1) {

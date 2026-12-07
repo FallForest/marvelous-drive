@@ -8,6 +8,7 @@ import { h, append, raw, trapFocus, focusMain } from './dom.js';
 import { FOCUSABLE_SELECTOR, registerPopup, tabCycle, unregisterPopup } from './focus.js';
 import { icon } from './format.js';
 import { DURATION, markAnimating, prefersReducedMotion } from './motion.js';
+import { createMorph, menuFrame, mountGlass, reducedMotion, unmountGlass } from '../ui/liquid-glass.js';
 
 /* ── overlay stack: Escape closes the topmost layer only ──────── */
 const layers = [];
@@ -71,7 +72,7 @@ export function toast(message, options) {
   const opts = options || {};
   const type = opts.type || 'info';
   const host = ensureToastHost();
-  const node = h('div', { class: 'toast is-' + type },
+  const node = h('div', { class: 'toast lg-glass lg-popover lg-squircle is-' + type },
     raw(icon(TOAST_ICON[type] || 'info', 15)),
     h('div', { class: 'toast-text' },
       opts.title ? h('b', { text: opts.title }) : null,
@@ -86,6 +87,7 @@ export function toast(message, options) {
     }),
   );
   host.appendChild(node);
+  mountGlass(node);
   // Promote the layer only while the toast is actually moving (rule 2).
   markAnimating(node);
   // Keep the stack short: older notices fall off the top.
@@ -106,6 +108,7 @@ export function toast(message, options) {
       if (removed) return;
       removed = true;
       node.removeEventListener('animationend', onEnd);
+      unmountGlass(node);
       node.remove();
     };
     const onEnd = (event) => { if (event.target === node) remove(); };
@@ -133,7 +136,7 @@ export function dialog(options) {
   const head = h('header', { class: 'dialog-head' }, h('h2', { attrs: { id: titleId }, text: opts.title || '' }));
   if (opts.description) head.appendChild(h('p', { text: opts.description }));
   const panel = h('div', {
-    class: 'dialog' + (opts.wide ? ' dialog-wide' : ''),
+    class: 'dialog lg-glass lg-popover lg-squircle' + (opts.wide ? ' dialog-wide' : ''),
     attrs: { role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': titleId, tabindex: '-1' },
   }, head, body, footer);
 
@@ -142,6 +145,7 @@ export function dialog(options) {
     on: { mousedown: (event) => { if (event.target === scrim) handle.close(); } },
   }, panel);
   document.body.appendChild(scrim);
+  mountGlass(panel);
 
   const handle = {
     el: panel, scrim, body, footer, closed: false,
@@ -312,6 +316,7 @@ export function drawer(options) {
     on: { mousedown: (event) => { if (event.target === scrim) handle.close(); } },
   }, panel);
   document.body.appendChild(scrim);
+  mountGlass(panel);
   const release = trapFocus(panel);
   const pop = pushLayer(() => handle.close());
   let pendingClose = null;
@@ -354,12 +359,13 @@ export function drawer(options) {
  *    background tab, a panel that was already display:none).
  */
 function dismissOverlay(panel, scrim) {
-  if (prefersReducedMotion()) { scrim.remove(); return; }
+  if (prefersReducedMotion()) { unmountGlass(panel); scrim.remove(); return; }
   let removed = false;
   const remove = () => {
     if (removed) return;
     removed = true;
     panel.removeEventListener('animationend', onEnd);
+    unmountGlass(panel);
     scrim.remove();
   };
   const onEnd = (event) => { if (event.target === panel) remove(); };
@@ -382,12 +388,19 @@ function dismissOverlay(panel, scrim) {
  * appended to <body>, so without registering it the dialog's trap could not see
  * it and Tab walked straight out of both (see lib/focus.js).
  */
+let activeMenu = null;
+
 export function openMenu(options) {
   const opts = options || {};
   const anchor = opts.anchor;
+  if (activeMenu) {
+    const sameAnchor = Boolean(anchor && activeMenu.anchor === anchor);
+    activeMenu.close({ restore: sameAnchor });
+    if (sameAnchor) return { close() {}, el: null };
+  }
   const role = opts.role || 'menu';
   const menu = h('div', {
-    class: 'menu',
+    class: 'menu lg-glass lg-popover lg-squircle',
     attrs: {
       role,
       'aria-label': opts.label || null,
@@ -455,10 +468,12 @@ export function openMenu(options) {
     else if (event.key === 'End') next = items.length - 1;
     items[next].focus({ preventScroll: true });
   };
+  let morph = null;
   let closed = false;
   const close = (closeOptions) => {
     if (closed) return;
     closed = true;
+    if (activeMenu && activeMenu.close === close) activeMenu = null;
     // Where the caret is at the moment of closing decides where it goes back to.
     // A chosen item, Escape or Tab all remove the element the caret is standing
     // on, so the anchor takes it back; an outside click leaves the caret to the
@@ -466,9 +481,6 @@ export function openMenu(options) {
     const active = document.activeElement;
     const allowed = !closeOptions || closeOptions.restore !== false;
     const restore = allowed && Boolean(anchor) && (!active || active === document.body || menu.contains(active));
-    menu.remove();
-    // Unregister before the removal is observable to anyone else: the trap's
-    // cycle must not still contain the items that are about to be detached.
     unregisterPopup(menu);
     document.removeEventListener('mousedown', onOutside, true);
     document.removeEventListener('keydown', onKeyDown, true);
@@ -477,16 +489,28 @@ export function openMenu(options) {
     releaseLayer();
     if (anchor) anchor.setAttribute('aria-expanded', 'false');
     if (restore) focusAnchor(anchor);
+    if (morph && typeof morph.close === 'function') {
+      const m = morph;
+      morph = null;
+      m.close(() => {
+        unmountGlass(menu);
+        menu.remove();
+      });
+      return;
+    }
+    unmountGlass(menu);
+    menu.remove();
   };
 
+  const contentEl = h('div', { class: 'menu-content' });
   for (const item of opts.items || []) {
     if (!item) continue;
-    if (item.separator) { menu.appendChild(h('div', { class: 'menu-sep', attrs: { role: 'separator' } })); continue; }
-    if (item.heading) { menu.appendChild(h('div', { class: 'menu-label', text: item.heading })); continue; }
+    if (item.separator) { contentEl.appendChild(h('div', { class: 'menu-sep', attrs: { role: 'separator' } })); continue; }
+    if (item.heading) { contentEl.appendChild(h('div', { class: 'menu-label', text: item.heading })); continue; }
     // A checked row is a choice, not a command: it gets the tick and the
     // aria state, so a select built on this menu is a radio group of menu items
     // rather than a pile of buttons whose current value is invisible.
-    menu.appendChild(h('button', {
+    contentEl.appendChild(h('button', {
       class: 'menu-item'
         + (item.danger ? ' is-danger' : '')
         + (item.checked ? ' is-checked' : ''),
@@ -504,12 +528,24 @@ export function openMenu(options) {
     h('span', { text: item.label }),
     item.kbd ? h('kbd', { text: item.kbd }) : null));
   }
+  menu.appendChild(contentEl);
 
   document.body.appendChild(menu);
+  mountGlass(menu);
   const align = opts.align || 'end';
   if (align === 'start') menu.classList.add('is-start');
   place(align);
-  markAnimating(menu);
+  if (!reducedMotion && anchor && typeof anchor.getBoundingClientRect === 'function') {
+    const aRect = anchor.getBoundingClientRect();
+    if (aRect && aRect.width > 0 && aRect.height > 0) {
+      morph = createMorph(menu, { content: contentEl, trigger: anchor });
+      if (morph && typeof morph.open === 'function') {
+        menu.classList.add('is-morphing');
+        morph.open(menuFrame(anchor));
+      }
+    }
+  }
+  if (!morph) markAnimating(menu);
   if (anchor) anchor.setAttribute('aria-expanded', 'true');
 
   /**
@@ -560,6 +596,7 @@ export function openMenu(options) {
   window.addEventListener('scroll', onScroll, true);
   const releaseLayer = pushLayer(close);
   registerPopup(menu);
+  activeMenu = { anchor, close };
   // preventScroll on every focus inside a popup: focusing an item must not move
   // the page out from under the control the popup is attached to.
   requestAnimationFrame(() => { const first = menu.querySelector('.menu-item'); if (first) first.focus({ preventScroll: true }); });

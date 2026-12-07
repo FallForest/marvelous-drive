@@ -8,15 +8,13 @@
  * instead of letting the action group push the name out of view.
  */
 
-.shares-page{padding:0 0 24px}
+.shares-page{padding:0 0 32px}
 
-/* The one-time explanation above the list. Reading order, not decoration: the
-   owner has to know who gets access before they read the rows. */
 .shares-note{
-  margin:0 16px 12px;padding:9px 11px;
+  margin:0 16px 12px;padding:10px 14px;
   font-size:var(--fs-xs);line-height:1.55;color:var(--text-secondary);
-  background:var(--surface-2);border:1px solid var(--border-soft);border-left:2px solid var(--accent-line);
-  border-radius:var(--radius-sm);
+  background:var(--surface);border:.5px solid var(--border-soft);
+  border-radius:var(--radius-md);
 }
 
 /* ── filter bar ───────────────────────────────────────────────── */
@@ -37,21 +35,29 @@
   .shares-filter .shares-filter-actions .btn{flex:0 1 auto;min-height:36px}
 }
 
-.share-rows{display:flex;flex-direction:column;gap:1px;padding:0 8px}
+.share-rows{
+  display:flex;flex-direction:column;gap:0;margin:0 16px;
+  background:var(--surface);border:.5px solid var(--border-soft);
+  border-radius:var(--radius-lg);overflow:hidden;
+}
 .share-rows[aria-busy="true"]{opacity:.72}
 
 /* ── one link ─────────────────────────────────────────────────── */
 .share-row{
   display:grid;
-  grid-template-columns:20px minmax(0,1fr) auto;
+  grid-template-columns:22px minmax(0,1fr) auto;
   align-items:center;
   gap:10px;
-  padding:9px 10px;
-  border:1px solid transparent;
-  border-radius:var(--radius-sm);
-  transition:var(--transition-surface);
+  padding:11px 14px;
+  border:0;
+  position:relative;
+  transition:var(--transition-colors);
 }
-.share-row:hover{background:var(--hover);border-color:var(--border-soft)}
+.share-row + .share-row::after{
+  content:"";position:absolute;top:0;left:46px;right:14px;height:.5px;
+  background:var(--border);pointer-events:none;
+}
+.share-row:hover{background:var(--hover)}
 /* A link that cannot be opened is still listed and still revocable — it is just
    not painted as something the owner may act on. Low contrast is the signal;
    the state word carries the reason. */
@@ -215,9 +221,13 @@
 }
 
 /* ── narrow: the action group moves under the text ─────────────── */
+@media (max-width:880px){
+  .shares-page{padding-bottom:calc(96px + env(safe-area-inset-bottom,0px))}
+}
+
 @media (max-width:520px){
-  .shares-note{margin:0 10px 10px}
-  .share-rows{padding:0 4px}
+  .shares-note{margin:0 12px 10px}
+  .share-rows{margin:0 12px}
   .share-row{
     grid-template-columns:20px minmax(0,1fr);
     grid-template-areas:"icon main" ". actions";

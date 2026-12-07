@@ -107,6 +107,7 @@ export function pickUploadKind(uploader, anchor) {
   if (isRetired(uploader)) return;
   openMenu({
     anchor,
+    align: 'start',
     items: [
       { label: '上传文件', icon: 'file', onSelect: () => { if (!isRetired(uploader)) pickFiles(uploader); } },
       {

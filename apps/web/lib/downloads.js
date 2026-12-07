@@ -28,6 +28,7 @@
  */
 
 import { h, raw } from './dom.js';
+import { mountGlass, unmountGlass } from '../ui/liquid-glass.js';
 import { icon, bytes } from './format.js';
 import { fetchBlob, saveBlob, contentUrl, archiveDownloadUrl, saveDownloadStream, request } from './api.js';
 import { registerPopup } from './focus.js';
@@ -1465,7 +1466,7 @@ export function createDownloadCenter(options) {
       closeBtn,
     );
     panel = h('section', {
-      class: 'downloads',
+      class: 'downloads lg-glass lg-popover lg-squircle',
       attrs: { id: panelId, 'aria-label': '下载任务', hidden: 'hidden' },
     },
       headEl,
@@ -1496,6 +1497,7 @@ export function createDownloadCenter(options) {
     if (!ensurePanel()) return;
     panelOpen = true;
     panel.removeAttribute('hidden');
+    mountGlass(panel);
     // The panel is appended to <body>, like a menu, so a dialog or drawer on top
     // traps Tab without it. Registering while it is open puts its 清空/关闭 and
     // the per-task cancel/retry into that existing cycle; close() releases it
@@ -1508,6 +1510,7 @@ export function createDownloadCenter(options) {
   function close() {
     if (!panel) return;
     panelOpen = false;
+    unmountGlass(panel);
     panel.setAttribute('hidden', 'hidden');
     if (releasePopup) releasePopup();
     releasePopup = null;

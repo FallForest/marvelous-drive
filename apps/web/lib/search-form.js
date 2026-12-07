@@ -1,6 +1,8 @@
-import {h} from './dom.js';
+import {h, raw} from './dom.js';
+import {icon} from './format.js';
 import {routePath, ancestorPath} from './state.js';
 import {renderSelect} from './select.js';
+import {createMorph, menuFrame, mountGlass, reducedMotion, unmountGlass} from '../ui/liquid-glass.js';
 
 const KIND_OPTIONS = [
   ['', '全部类型'],
@@ -76,6 +78,187 @@ function localStartIso(value) {
   return Number.isNaN(date.getTime()) ? '' : date.toISOString();
 }
 
+function formatDateLabel(ymd) {
+  if (!ymd) return '选择日期';
+  const parts = String(ymd).split('-');
+  if (parts.length !== 3) return ymd;
+  return `${Number(parts[0])}年${Number(parts[1])}月${Number(parts[2])}日`;
+}
+
+function renderDatePicker({ name, value, label }) {
+  let current = dateValue(value);
+  const hidden = h('input', { type: 'hidden', name: name || 'updatedAfter', value: current });
+  const valSpan = h('span', { class: 'select-value', text: formatDateLabel(current) });
+  const trigger = h('button', {
+    class: 'select search-select datepicker-trigger' + (current ? '' : ' is-placeholder'),
+    type: 'button',
+    'aria-haspopup': 'dialog',
+    'aria-expanded': 'false',
+    'aria-label': label || '选择日期',
+  }, valSpan, raw(icon('clock', 14)));
+
+  const wrap = h('div', { class: 'datepicker-wrap' }, hidden, trigger);
+  Object.defineProperty(wrap, 'value', {
+    get() { return current; },
+    set(next) {
+      current = dateValue(next);
+      hidden.value = current;
+      valSpan.textContent = formatDateLabel(current);
+      trigger.classList.toggle('is-placeholder', !current);
+    },
+  });
+
+  let popover = null;
+  let morph = null;
+  let isOpen = false;
+  let viewYear = 0;
+  let viewMonth = 0;
+
+  const closePopover = () => {
+    if (!isOpen || !popover) return;
+    isOpen = false;
+    trigger.setAttribute('aria-expanded', 'false');
+    document.removeEventListener('mousedown', onOutside, true);
+    document.removeEventListener('keydown', onKey, true);
+    const el = popover;
+    popover = null;
+    if (morph && typeof morph.close === 'function') {
+      const m = morph;
+      morph = null;
+      m.close(() => {
+        unmountGlass(el);
+        el.remove();
+      });
+      return;
+    }
+    unmountGlass(el);
+    el.remove();
+  };
+
+  const onOutside = (e) => {
+    if (!popover || popover.contains(e.target) || wrap.contains(e.target)) return;
+    closePopover();
+  };
+
+  const onKey = (e) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      closePopover();
+      if (typeof trigger.focus === 'function') trigger.focus({ preventScroll: true });
+    }
+  };
+
+  const paintGrid = (titleEl, gridEl) => {
+    titleEl.textContent = `${viewYear}年${viewMonth + 1}月`;
+    gridEl.textContent = '';
+    for (const d of ['日', '一', '二', '三', '四', '五', '六']) {
+      gridEl.appendChild(h('span', { class: 'datepicker-dow', text: d }));
+    }
+    const firstDow = new Date(viewYear, viewMonth, 1).getDay();
+    const daysInMonth = new Date(viewYear, viewMonth + 1, 0).getDate();
+    const prevDays = new Date(viewYear, viewMonth, 0).getDate();
+    const now = new Date();
+    const todayYmd = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+
+    for (let i = 0; i < firstDow; i += 1) {
+      gridEl.appendChild(h('span', { class: 'datepicker-day is-outside', text: String(prevDays - firstDow + i + 1) }));
+    }
+    for (let day = 1; day <= daysInMonth; day += 1) {
+      const ymd = `${viewYear}-${String(viewMonth + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+      const cls = 'datepicker-day'
+        + (ymd === todayYmd ? ' is-today' : '')
+        + (ymd === current ? ' is-selected' : '');
+      gridEl.appendChild(h('button', {
+        type: 'button',
+        class: cls,
+        text: String(day),
+        on: {
+          click: () => {
+            wrap.value = ymd;
+            closePopover();
+          },
+        },
+      }));
+    }
+  };
+
+  trigger.addEventListener('click', () => {
+    if (isOpen) { closePopover(); return; }
+    if (popover) {
+      if (morph && typeof morph.stop === 'function') morph.stop();
+      morph = null;
+      unmountGlass(popover);
+      popover.remove();
+      popover = null;
+    }
+    isOpen = true;
+    const seed = current ? new Date(`${current}T00:00:00`) : new Date();
+    viewYear = seed.getFullYear();
+    viewMonth = seed.getMonth();
+
+    const titleEl = h('span', { class: 'datepicker-title' });
+    const gridEl = h('div', { class: 'datepicker-grid' });
+    const prevBtn = h('button', {
+      type: 'button', class: 'icon-btn', 'aria-label': '上个月', html: icon('chevron-left', 14),
+      on: { click: () => { viewMonth -= 1; if (viewMonth < 0) { viewMonth = 11; viewYear -= 1; } paintGrid(titleEl, gridEl); } },
+    });
+    const nextBtn = h('button', {
+      type: 'button', class: 'icon-btn', 'aria-label': '下个月', html: icon('chevron-right', 14),
+      on: { click: () => { viewMonth += 1; if (viewMonth > 11) { viewMonth = 0; viewYear += 1; } paintGrid(titleEl, gridEl); } },
+    });
+    const todayBtn = h('button', {
+      type: 'button', class: 'btn btn-sm', text: '今天',
+      on: {
+        click: () => {
+          const n = new Date();
+          wrap.value = `${n.getFullYear()}-${String(n.getMonth() + 1).padStart(2, '0')}-${String(n.getDate()).padStart(2, '0')}`;
+          closePopover();
+        },
+      },
+    });
+    const clearDateBtn = h('button', {
+      type: 'button', class: 'btn btn-sm btn-ghost', text: '清除',
+      on: { click: () => { wrap.value = ''; closePopover(); } },
+    });
+
+    paintGrid(titleEl, gridEl);
+    const bodyEl = h('div', { class: 'datepicker-body' },
+      h('div', { class: 'datepicker-head' }, titleEl, h('div', { class: 'datepicker-nav' }, prevBtn, nextBtn)),
+      gridEl,
+      h('div', { class: 'datepicker-foot' }, clearDateBtn, todayBtn),
+    );
+    popover = h('div', {
+      class: 'datepicker-popover lg-glass lg-popover lg-squircle',
+      attrs: { role: 'dialog', 'aria-label': label || '选择日期' },
+    }, bodyEl);
+    document.body.appendChild(popover);
+    mountGlass(popover);
+
+    const rect = trigger.getBoundingClientRect ? trigger.getBoundingClientRect() : { left: 16, bottom: 80, top: 40, width: 0, height: 0 };
+    const winW = typeof window !== 'undefined' && window.innerWidth ? window.innerWidth : 1024;
+    const winH = typeof window !== 'undefined' && window.innerHeight ? window.innerHeight : 768;
+    const left = Math.max(8, Math.min(rect.left, winW - 280));
+    const top = rect.bottom + 290 > winH ? Math.max(8, rect.top - 290) : rect.bottom + 4;
+    if (popover.style) {
+      popover.style.left = Math.round(left) + 'px';
+      popover.style.top = Math.round(top) + 'px';
+    }
+    if (!reducedMotion && rect.width > 0 && rect.height > 0) {
+      morph = createMorph(popover, { content: bodyEl, trigger });
+      if (morph && typeof morph.open === 'function') {
+        popover.classList.add('is-morphing');
+        morph.open(menuFrame(trigger));
+      }
+    }
+    trigger.setAttribute('aria-expanded', 'true');
+    document.addEventListener('mousedown', onOutside, true);
+    document.addEventListener('keydown', onKey, true);
+  });
+
+  return wrap;
+}
+
 function field(label, control) {
   const isSearch = !!(control && control.type === 'search');
   return h(
@@ -145,12 +328,10 @@ export function renderSearchForm(ctx) {
     options: KIND_OPTIONS.map(([value, label]) => ({value, label})),
   });
 
-  const updatedAfterInput = h('input', {
-    class: 'input',
-    type: 'date',
+  const updatedAfterInput = renderDatePicker({
     name: 'updatedAfter',
-    value: dateValue(route.updatedAfter),
-    style: CONTROL_STYLE,
+    value: route.updatedAfter,
+    label: '更新于之后',
   });
 
   const scopeSelect = renderSelect({
@@ -162,11 +343,11 @@ export function renderSearchForm(ctx) {
     options: SCOPE_OPTIONS.map(([value, label]) => ({value, label})),
   });
 
-  const submitButton = h('button', {class: 'btn', type: 'submit'}, '搜索');
+  const submitButton = h('button', {class: 'btn btn-primary lg-btn-prominent', type: 'submit'}, '搜索');
   const clearButton = h(
     'button',
     {
-      class: 'btn',
+      class: 'btn lg-btn-secondary',
       type: 'button',
       title: '清除筛选并保留关键词',
       'aria-label': '清除筛选并保留关键词',

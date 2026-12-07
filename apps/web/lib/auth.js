@@ -7,6 +7,7 @@
 import { h } from './dom.js';
 import { icon } from './format.js';
 import { api, setToken } from './api.js';
+import { mountAllGlass } from '../ui/liquid-glass.js';
 
 const MIN_PASSWORD = 8;
 
@@ -152,7 +153,7 @@ export function renderAuth(root, options) {
 
   const heading = h('h1', { text: '' });
   const sub = h('p', { class: 'auth-sub', text: '' });
-  const card = h('div', { class: 'auth-card' },
+  const card = h('div', { class: 'auth-card lg-glass' },
     h('div', { class: 'auth-brand' },
       h('span', { class: 'brand-mark', html: icon('harddrive', 14) }),
       h('span', { text: 'Marvelous Drive' }),
@@ -178,6 +179,7 @@ export function renderAuth(root, options) {
   const shell = h('div', { class: 'auth-shell' }, card);
   card.classList.add('motion-sheet');
   root.replaceChildren(shell);
+  mountAllGlass(shell);
   emailInput.focus();
   return { destroy() { root.replaceChildren(); } };
 }

@@ -94,15 +94,19 @@
 .photo-viewer .drawer-head{
   padding-left:max(14px,env(safe-area-inset-left));
   padding-right:max(8px,env(safe-area-inset-right));
-  background:var(--surface);
+  background:rgba(28,28,30,.72);
+  -webkit-backdrop-filter:blur(12px) saturate(1.5);
+  backdrop-filter:blur(12px) saturate(1.5);
+  border-bottom:.5px solid rgba(255,255,255,.14);
 }
 .photo-viewer .drawer-head h2{flex:1 1 auto}
 .photo-viewer .drawer-head .sub{color:var(--text-faint)}
-/* The footer keeps the notch inset: this viewer is a full-screen surface, so
-   the bottom safe area is the difference between "details" and the home bar. */
 .photo-viewer .drawer-foot{
   padding:8px max(14px,env(safe-area-inset-right)) max(8px,env(safe-area-inset-bottom)) max(14px,env(safe-area-inset-left));
-  background:var(--surface);
+  background:rgba(28,28,30,.72);
+  -webkit-backdrop-filter:blur(12px) saturate(1.5);
+  backdrop-filter:blur(12px) saturate(1.5);
+  border-top:.5px solid rgba(255,255,255,.14);
 }
 
 /* ── short viewports ─────────────────────────────────────────────

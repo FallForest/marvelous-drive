@@ -1,0 +1,327 @@
+/*
+ * Liquid Glass Material Layer — app bridges & interactive controls.
+ *
+ * Core optical glass, refraction, specular rim, bevel, .lg-popover,
+ * .lg-btn-prominent / .lg-btn-secondary, .lg-stepper, and .lg-scroll-edge-*
+ * live in `/vendor/liquid-glass/liquid-glass.css`.
+ *
+ * This file bridges explicit `[data-theme="dark"|"light"]` overrides (since
+ * the app defaults to dark on `:root`) and styles app-specific controls
+ * (`.lg-droplet`, `.lg-slider-range`, `.lg-switch`, squircle panels).
+ *
+ * Motion-lint contract: no literal durations >1ms, no literal easings, no nested @media.
+ */
+
+/* Keep app font stack on glass surfaces */
+.lg-glass{
+  font-family:var(--font-ui);
+}
+.lg-glass > :not(.lg-glare):not(.lg-droplet):not(.seg-thumb){
+  position:relative;
+  z-index:1;
+}
+
+/* ── Theme bridges for vendored liquid-glass.css ─────────────── */
+/* Default app theme is dark; match vendored dark calibration */
+:root .lg-glass,
+:root[data-theme="dark"] .lg-glass{
+  --lg-sheen:linear-gradient(168deg,
+    rgba(255,255,255,.06) 0%,
+    rgba(255,255,255,.01) 28%,
+    rgba(255,255,255,0) 56%,
+    rgba(255,255,255,.02) 100%);
+  --lg-rim-spec:.48;
+  --lg-lift:linear-gradient(0deg,
+    rgba(255,255,255,calc(.04 + var(--lg-opacity) * .03)),
+    rgba(255,255,255,calc(.04 + var(--lg-opacity) * .03)));
+  --lg-tint:rgba(28,28,30,calc(.18 + var(--lg-opacity) * .40));
+  --lg-edge:rgba(0,0,0,calc(.28 + var(--lg-opacity) * .14));
+  --lg-bevel-top:rgba(255,255,255,.05);
+  --lg-bevel-bot:rgba(0,0,0,.18);
+  --lg-fg:#f2f2f7;
+  --lg-shadow:0 8px 24px rgba(0,0,0,.42),0 1px 3px rgba(0,0,0,.28);
+}
+:root .lg-glass[data-lg="regular-26"],
+:root[data-theme="dark"] .lg-glass[data-lg="regular-26"]{
+  --lg-tint:rgba(28,28,30,calc(.12 + var(--lg-opacity) * .62));
+}
+:root .lg-glass[data-lg="clear"],
+:root[data-theme="dark"] .lg-glass[data-lg="clear"]{
+  --lg-lift:linear-gradient(0deg,
+    rgba(255,255,255,calc(.06 - var(--lg-opacity) * .04)),
+    rgba(255,255,255,calc(.06 - var(--lg-opacity) * .04)));
+  --lg-tint:rgba(0,0,0,calc(.08 + var(--lg-opacity) * .6));
+}
+:root .lg-glass.lg-popover,
+:root[data-theme="dark"] .lg-glass.lg-popover{
+  --lg-tint:rgba(28,28,30,calc(.26 + var(--lg-opacity) * .40));
+}
+:root .lg-glass.lg-scrolled,
+:root[data-theme="dark"] .lg-glass.lg-scrolled{
+  --lg-tint:rgba(28,28,32,.72);
+  --lg-blur:12px;
+}
+:root .lg-scroll-edge-top,
+:root .lg-scroll-edge-bottom,
+:root[data-theme="dark"] .lg-scroll-edge-top,
+:root[data-theme="dark"] .lg-scroll-edge-bottom{
+  --lg-scroll-rgb:0,0,0;
+}
+:root .lg-btn-prominent,
+:root[data-theme="dark"] .lg-btn-prominent{
+  color:#ffffff;
+  background:linear-gradient(180deg,#1a8fff 0%,#0a74ec 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255,255,255,.36),
+    inset 0 -1px 1.5px rgba(0,0,0,.32),
+    0 0 0 .75px rgba(255,255,255,.18),
+    0 3px 12px rgba(10,132,255,.28);
+}
+:root .lg-btn-secondary,
+:root[data-theme="dark"] .lg-btn-secondary,
+:root .lg-stepper,
+:root[data-theme="dark"] .lg-stepper{
+  background:rgba(118,118,128,.24);
+  box-shadow:
+    inset 0 .5px 0 rgba(255,255,255,.14),
+    0 0 0 .5px rgba(255,255,255,.10);
+}
+
+/* Explicit light theme + OS light auto mode */
+:root[data-theme="light"] .lg-glass{
+  --lg-sheen:linear-gradient(168deg,
+    rgba(255,255,255,.14) 0%,
+    rgba(255,255,255,.03) 28%,
+    rgba(255,255,255,0) 56%,
+    rgba(255,255,255,.03) 100%);
+  --lg-rim-spec:.78;
+  --lg-lift:linear-gradient(transparent,transparent);
+  --lg-tint:rgba(255,255,255,calc(.16 + var(--lg-opacity) * .44));
+  --lg-edge:rgba(0,0,0,calc(.10 + var(--lg-opacity) * .08));
+  --lg-bevel-top:rgba(255,255,255,.42);
+  --lg-bevel-bot:rgba(0,0,0,.06);
+  --lg-fg:#1c1c1e;
+  --lg-shadow:0 4px 16px rgba(0,0,0,.08),0 0 1px rgba(0,0,0,.08);
+}
+:root[data-theme="light"] .lg-glass[data-lg="regular-26"]{
+  --lg-tint:rgba(255,255,255,calc(.12 + var(--lg-opacity) * .58));
+  --lg-edge:transparent;
+}
+:root[data-theme="light"] .lg-glass[data-lg="clear"]{
+  --lg-tint:rgba(255,255,255,calc(.04 + var(--lg-opacity) * .68));
+  --lg-edge:transparent;
+}
+:root[data-theme="light"] .lg-glass.lg-popover{
+  --lg-tint:rgba(255,255,255,calc(.24 + var(--lg-opacity) * .42));
+}
+:root[data-theme="light"] .lg-glass.lg-scrolled{
+  --lg-tint:rgba(255,255,255,.62);
+  --lg-blur:12px;
+}
+:root[data-theme="light"] .lg-scroll-edge-top,
+:root[data-theme="light"] .lg-scroll-edge-bottom{
+  --lg-scroll-rgb:242,242,247;
+}
+:root[data-theme="light"] .lg-btn-prominent{
+  color:#ffffff;
+  background:linear-gradient(180deg,#0e7eff 0%,#0066e0 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255,255,255,.42),
+    inset 0 -1px 1.5px rgba(0,0,0,.18),
+    0 0 0 .75px rgba(0,74,173,.28),
+    0 3px 10px rgba(0,122,255,.24);
+}
+:root[data-theme="light"] .lg-btn-secondary,
+:root[data-theme="light"] .lg-stepper{
+  background:rgba(118,118,128,.12);
+  box-shadow:
+    inset 0 .5px 0 rgba(255,255,255,.55),
+    0 0 0 .5px rgba(0,0,0,.06);
+}
+
+@media (prefers-color-scheme:light){
+  :root:not([data-theme="dark"]) .lg-glass{
+    --lg-sheen:linear-gradient(168deg,
+      rgba(255,255,255,.14) 0%,
+      rgba(255,255,255,.03) 28%,
+      rgba(255,255,255,0) 56%,
+      rgba(255,255,255,.03) 100%);
+    --lg-rim-spec:.78;
+    --lg-lift:linear-gradient(transparent,transparent);
+    --lg-tint:rgba(255,255,255,calc(.16 + var(--lg-opacity) * .44));
+    --lg-edge:rgba(0,0,0,calc(.10 + var(--lg-opacity) * .08));
+    --lg-bevel-top:rgba(255,255,255,.42);
+    --lg-bevel-bot:rgba(0,0,0,.06);
+    --lg-fg:#1c1c1e;
+    --lg-shadow:0 4px 16px rgba(0,0,0,.08),0 0 1px rgba(0,0,0,.08);
+  }
+  :root:not([data-theme="dark"]) .lg-glass[data-lg="regular-26"]{
+    --lg-tint:rgba(255,255,255,calc(.12 + var(--lg-opacity) * .58));
+    --lg-edge:transparent;
+  }
+  :root:not([data-theme="dark"]) .lg-glass[data-lg="clear"]{
+    --lg-tint:rgba(255,255,255,calc(.04 + var(--lg-opacity) * .68));
+    --lg-edge:transparent;
+  }
+  :root:not([data-theme="dark"]) .lg-glass.lg-popover{
+    --lg-tint:rgba(255,255,255,calc(.24 + var(--lg-opacity) * .42));
+  }
+  :root:not([data-theme="dark"]) .lg-glass.lg-scrolled{
+    --lg-tint:rgba(255,255,255,.62);
+    --lg-blur:12px;
+  }
+  :root:not([data-theme="dark"]) .lg-scroll-edge-top,
+  :root:not([data-theme="dark"]) .lg-scroll-edge-bottom{
+    --lg-scroll-rgb:242,242,247;
+  }
+  :root:not([data-theme="dark"]) .lg-btn-prominent{
+    color:#ffffff;
+    background:linear-gradient(180deg,#0e7eff 0%,#0066e0 100%);
+    box-shadow:
+      inset 0 1px 0 rgba(255,255,255,.42),
+      inset 0 -1px 1.5px rgba(0,0,0,.18),
+      0 0 0 .75px rgba(0,74,173,.28),
+      0 3px 10px rgba(0,122,255,.24);
+  }
+  :root:not([data-theme="dark"]) .lg-btn-secondary,
+  :root:not([data-theme="dark"]) .lg-stepper{
+    background:rgba(118,118,128,.12);
+    box-shadow:
+      inset 0 .5px 0 rgba(255,255,255,.55),
+      0 0 0 .5px rgba(0,0,0,.06);
+  }
+}
+
+/* Hover state for prominent button */
+.lg-btn-prominent:hover{
+  filter:brightness(1.06);
+}
+
+/* Translucent selection droplet (never glass-on-glass) */
+.lg-droplet{
+  position:absolute;
+  top:4px;
+  left:4px;
+  height:calc(100% - 8px);
+  border-radius:var(--radius-pill);
+  background:var(--lg-droplet);
+  pointer-events:none;
+  z-index:0;
+}
+
+/* ── iOS 27 Slider ───────────────────────────────────────────── */
+.lg-slider-range{
+  -webkit-appearance:none;
+  appearance:none;
+  width:100%;
+  height:28px;
+  background:transparent;
+  cursor:pointer;
+  margin:0;
+  position:relative;
+  z-index:1;
+}
+.lg-slider-range::-webkit-slider-runnable-track{
+  height:6px;
+  border-radius:var(--radius-pill);
+  background:linear-gradient(to right,var(--accent) 0%,var(--accent) calc(19px + var(--lg-slider-ratio,.6) * (100% - 38px)),var(--surface-3) calc(19px + var(--lg-slider-ratio,.6) * (100% - 38px)),var(--surface-3) 100%);
+}
+.lg-slider-range::-webkit-slider-thumb{
+  -webkit-appearance:none;
+  appearance:none;
+  width:38px;
+  height:24px;
+  margin-top:-9px;
+  border-radius:var(--radius-pill);
+  background:#ffffff;
+  border:.5px solid rgba(0,0,0,.14);
+  box-shadow:0 2px 8px rgba(0,0,0,.22);
+  transition:transform var(--duration-fast) var(--ease-spring-snappy),background-color var(--duration-fast) var(--ease-standard);
+}
+.lg-slider-range:active::-webkit-slider-thumb{
+  transform:scale(1.24);
+  background:rgba(255,255,255,.58);
+  -webkit-backdrop-filter:blur(6px) saturate(1.7);
+  backdrop-filter:blur(6px) saturate(1.7);
+  box-shadow:0 4px 14px rgba(0,0,0,.24),inset 0 0 0 .8px rgba(255,255,255,.88);
+}
+.lg-slider-range:focus-visible{outline:none}
+.lg-slider-range:focus-visible::-webkit-slider-thumb{
+  box-shadow:0 0 0 3px var(--accent-soft),0 2px 8px rgba(0,0,0,.22);
+}
+.lg-slider-range:focus-visible::-moz-range-thumb{
+  box-shadow:0 0 0 3px var(--accent-soft),0 2px 8px rgba(0,0,0,.22);
+}
+.lg-slider-range::-moz-range-track{
+  height:6px;
+  border-radius:var(--radius-pill);
+  background:linear-gradient(to right,var(--accent) 0%,var(--accent) calc(19px + var(--lg-slider-ratio,.6) * (100% - 38px)),var(--surface-3) calc(19px + var(--lg-slider-ratio,.6) * (100% - 38px)),var(--surface-3) 100%);
+}
+.lg-slider-range::-moz-range-thumb{
+  width:38px;
+  height:24px;
+  border-radius:var(--radius-pill);
+  background:#ffffff;
+  border:.5px solid rgba(0,0,0,.14);
+  box-shadow:0 2px 8px rgba(0,0,0,.22);
+}
+.lg-slider-range:active::-moz-range-thumb{
+  transform:scale(1.24);
+  background:rgba(255,255,255,.58);
+  backdrop-filter:blur(6px) saturate(1.7);
+  box-shadow:0 4px 14px rgba(0,0,0,.24),inset 0 0 0 .8px rgba(255,255,255,.88);
+}
+
+/* ── iOS 26/27 Toggle Switch ─────────────────────────────────── */
+.lg-switch{
+  position:relative;
+  width:64px;height:28px;padding:2px;flex:none;
+  border-radius:var(--radius-pill);border:0;
+  background:rgba(120,120,128,.28);
+  transition:background-color var(--duration-base) var(--ease-standard);
+  cursor:pointer;
+}
+.lg-switch[aria-checked="true"]{
+  background:var(--success);
+}
+.lg-switch-knob{
+  position:absolute;top:2px;left:2px;
+  width:38px;height:24px;border-radius:var(--radius-pill);
+  background:#ffffff;
+  box-shadow:0 2px 6px rgba(0,0,0,.20),0 .5px 1px rgba(0,0,0,.10);
+  pointer-events:none;
+  overflow:hidden;
+  transition:background-color var(--duration-fast) var(--ease-standard),box-shadow var(--duration-fast) var(--ease-standard);
+}
+.lg-switch-lens{
+  position:absolute;
+  width:64px;height:28px;
+  border-radius:var(--radius-pill);
+  background:rgba(120,120,128,.28);
+  opacity:0;
+  pointer-events:none;
+  transition:opacity var(--duration-fast) var(--ease-standard);
+}
+.lg-switch[aria-checked="true"] .lg-switch-lens{
+  background:var(--success);
+}
+.lg-switch.is-pressing .lg-switch-lens,
+.lg-switch.is-pulsing .lg-switch-lens{
+  opacity:.85;
+}
+.lg-switch.is-pressing .lg-switch-knob{
+  background:rgba(255,255,255,.52);
+  -webkit-backdrop-filter:blur(6px) saturate(1.7);
+  backdrop-filter:blur(6px) saturate(1.7);
+  box-shadow:0 4px 14px rgba(0,0,0,.22),inset 0 0 0 .8px rgba(255,255,255,.85);
+}
+
+/* Squircle continuous curvature (strictly for panels/cards/popovers/glyphs, NEVER 9999px capsules) */
+@supports (corner-shape:squircle){
+  .lg-squircle,.dialog,.auth-card,.public-card,.list-body,.gcard,.downloads,.queue,.menu,.share-rows,.settings-card,.settings-keycap,.settings-preview-strip,.ios-glyph{
+    corner-shape:squircle;
+  }
+  .lg-squircle::before,.lg-squircle::after,.dialog::before,.dialog::after,.menu::before,.menu::after,.downloads::before,.downloads::after,.queue::before,.queue::after{
+    corner-shape:inherit;
+  }
+}

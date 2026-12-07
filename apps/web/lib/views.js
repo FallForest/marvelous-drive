@@ -80,25 +80,6 @@ function skeletonView() {
   return wrap;
 }
 
-/** The hints under the list. Keyboard shortcuts are documented where they are used. */
-function hints() {
-  const item = (kbd, label) => h('span', {}, h('span', { class: 'kbd', text: kbd }), label);
-  return h('div', { class: 'hint-card' },
-    // The click model is stated here because it is the one rule a new user has
-    // to learn: a click acts, the checkbox selects.
-    item('单击', '打开'),
-    item('空格', '选择'),
-    item('Enter', '打开'),
-    item('F2', '重命名'),
-    item('Del', '删除'),
-    item('/', '搜索'),
-    item('Ctrl', '+ 点击 多选'),
-    item('Shift', '+ 点击 连选'),
-    item('Ctrl+Shift+D', '打包下载'),
-    item('Ctrl+Shift+M', '批量移动'),
-  );
-}
-
 /** "“x” · 3 个结果 · 2 个在内容中命中" */
 function describeResults(query, results) {
   const inContent = results.filter((row) => row.matched === 'content').length;
@@ -150,20 +131,12 @@ function searchMoreBar(ctx) {
     },
   });
   button.disabled = loading;
-  // The class is the token for a future .search-more rule; the inline layout is
-  // what keeps the strip from collapsing into two stacked lines today.
   return h('div', {
     class: 'search-more',
     attrs: { role: 'status' },
-    style: {
-      display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap',
-      padding: '10px 12px', marginTop: '8px',
-      border: '1px solid var(--border-soft)', borderRadius: 'var(--radius-sm)',
-      background: 'var(--surface-2)', fontSize: 'var(--fs-sm)',
-    },
   },
     h('span', { class: 'muted', text: '当前显示前 ' + shown + ' 项，还有更多匹配。' }),
-    h('span', { style: { marginLeft: 'auto' } }, button),
+    h('span', { class: 'search-more-action' }, button),
   );
 }
 
@@ -180,7 +153,6 @@ function nodeMoreBar(ctx, count) {
   button.disabled = Boolean(more.loading);
   return h('div', {
     class: 'node-more', attrs: { role: 'status' },
-    style: { display: 'flex', alignItems: 'center', gap: '12px', padding: '12px', flexWrap: 'wrap' },
   }, h('span', { class: 'muted', text: '已加载 ' + count + ' 项，还有更多。全选仅选择已加载的项目。' }), button);
 }
 
@@ -317,9 +289,6 @@ function listView(ctx) {
     trash && (nodes.length || filtered) ? trashSharesLink(ctx) : null,
     renderFileList(listContext(ctx, nodes)),
     nodeMoreBar(ctx, nodes.length),
-    // A matched-empty list does not need the keyboard hints; the no-match state
-    // above already says what happened and how to undo it.
-    filtered && !nodes.length ? null : hints(),
   );
   runtime.paintSelection();
   return wrap;

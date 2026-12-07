@@ -9,6 +9,7 @@
 import { h, raw } from './dom.js';
 import { icon, bytes, initials } from './format.js';
 import { renderMenu } from './select.js';
+import { getShortcutBinding, formatShortcut } from './shortcuts.js';
 
 const NAV = [
   { key: 'drive', label: '我的云盘', icon: 'harddrive', path: () => '/' },
@@ -61,6 +62,31 @@ export function renderSidebar(ctx) {
   // Before the tree is built: treeRow() reads state.expanded for every branch,
   // so the trail has to be open by the time the roots are walked.
   expandRouteTrail(state, route, ctx.ancestors);
+  const clearBtn = h('button', {
+    class: 'search-clear',
+    attrs: {
+      type: 'button',
+      'aria-label': '清除搜索',
+      hidden: route.name === 'search' && route.query ? null : 'hidden',
+    },
+    on: {
+      pointerdown: (event) => { event.preventDefault(); },
+      mousedown: (event) => { event.preventDefault(); },
+      click: () => {
+        searchInput.value = '';
+        syncClear();
+        ctx.onSearchClear();
+        if (typeof searchInput.focus === 'function') searchInput.focus({ preventScroll: true });
+      },
+    },
+  }, h('span', { class: 'search-clear-dot', 'aria-hidden': 'true', html: icon('x', 11) }));
+
+  const syncClear = () => {
+    const hasVal = Boolean(searchInput.value && searchInput.value.length > 0);
+    if (hasVal) clearBtn.removeAttribute('hidden');
+    else clearBtn.setAttribute('hidden', 'hidden');
+  };
+
   const searchInput = h('input', {
     class: 'input',
     attrs: {
@@ -69,10 +95,10 @@ export function renderSidebar(ctx) {
       autocomplete: 'off', spellcheck: 'false',
     },
     on: {
-      input: ctx.onSearchInput,
+      input: (event) => { syncClear(); ctx.onSearchInput(event); },
       keydown: (event) => {
         if (event.key === 'Enter') { event.preventDefault(); ctx.onSearchCommit(searchInput.value); }
-        if (event.key === 'Escape') { searchInput.value = ''; ctx.onSearchClear(); searchInput.blur(); }
+        if (event.key === 'Escape') { searchInput.value = ''; syncClear(); ctx.onSearchClear(); searchInput.blur(); }
       },
     },
   });
@@ -81,7 +107,7 @@ export function renderSidebar(ctx) {
     h('div', { class: 'side-label' }, h('span', { text: '导航' })),
     NAV.map((item) => h('button', {
       class: 'side-row',
-      attrs: { type: 'button', 'aria-current': route.name === item.key ? 'page' : null },
+      attrs: { type: 'button', 'data-nav': item.key, 'aria-current': route.name === item.key ? 'page' : null },
       on: {
         click: () => ctx.navigate(item.path()),
         ...(item.key === 'drive' ? {
@@ -166,14 +192,25 @@ export function renderSidebar(ctx) {
     raw(icon('chevron-up', 13)),
   );
 
-  return h('aside', { class: 'sidebar', attrs: { 'aria-label': '侧边栏' } },
+  return h('aside', { class: 'sidebar lg-glass lg-squircle', attrs: { 'aria-label': '侧边栏' } },
     h('div', { class: 'brand' },
       h('span', { class: 'brand-mark', html: icon('harddrive', 14) }),
       h('span', { class: 'brand-text' }, h('b', { text: 'Marvelous Drive' }), h('small', { text: '个人云盘' })),
     ),
     h('div', { class: 'side-scroll' },
       h('div', { class: 'side-search' },
-        h('div', { class: 'search-field' }, raw(icon('search', 14)), searchInput, h('kbd', { text: '/' })),
+        h('div', { class: 'search-field' },
+          raw(icon('search', 14)),
+          searchInput,
+          clearBtn,
+          h('kbd', {
+            attrs: {
+              'data-shortcut-badge': 'search',
+              hidden: getShortcutBinding('search') ? null : 'hidden',
+            },
+            text: formatShortcut(getShortcutBinding('search')),
+          }),
+        ),
       ),
       nav,
       treeHost,
@@ -399,8 +436,8 @@ export function renderBreadcrumb(ctx) {
     // Trash / starred / search are views, not folders: nothing can land there.
     crumbs.push({ label: ROUTE_TITLE[route.name] || '未命名', path: null });
   } else {
-    crumbs.push({ label: '我的云盘', path: '/', folderId: null });
     const path = ctx.ancestors || [];
+    crumbs.push({ label: '我的云盘', path: path.length ? '/' : null, folderId: null });
     for (let i = 0; i < path.length; i += 1) {
       const node = path[i];
       crumbs.push({
@@ -435,7 +472,7 @@ export function renderBreadcrumb(ctx) {
       }));
     } else {
       bar.appendChild(h('span', {
-        class: 'crumb', attrs: { 'aria-current': 'page', title: crumb.label }, text: crumb.label,
+        class: 'crumb', attrs: { 'aria-current': 'page', title: crumb.label.length > 12 ? crumb.label : null }, text: crumb.label,
         on: dropHandlers || undefined,
       }));
     }
@@ -510,18 +547,16 @@ export function renderToolbar(ctx) {
   const nodes = [];
 
   if (isShares) {
-    // Link management is not a file directory: there is nothing to upload, no
-    // folder to create and no sort/view to pick. The toolbar says what the page
-    // is, so the shell keeps its height and the user keeps the same chrome.
     nodes.push(h('span', { class: 'dialog-note', text: '这里列出你创建的所有链接。撤销后访问者会立即失去访问，原文件不会被删除。' }));
   } else if (!isTrash) {
     const uploadBtn = h('button', {
-      class: 'btn btn-primary', attrs: { type: 'button', 'aria-haspopup': 'menu', 'aria-expanded': 'false' },
+      class: 'btn btn-primary lg-glass lg-btn-prominent lg-pressable',
+      attrs: { type: 'button', 'data-lg': 'prominent', 'aria-haspopup': 'menu', 'aria-expanded': 'false' },
       on: { click: (event) => ctx.onUploadClick(event.currentTarget) },
     }, raw(icon('upload', 14)), '上传', raw(icon('chevron-down', 12)));
     nodes.push(uploadBtn);
     nodes.push(h('button', {
-      class: 'btn', attrs: { type: 'button' },
+      class: 'btn lg-glass lg-pressable', attrs: { type: 'button' },
       on: { click: () => ctx.onNewFolder(route.name === 'drive' ? (route.folderId || null) : null) },
     }, raw(icon('folder-plus', 14)), '新建文件夹'));
   } else {
@@ -550,7 +585,7 @@ export function renderToolbar(ctx) {
       onChange: (value) => ctx.onSort(value),
     }));
     nodes.push(h('button', {
-      class: 'icon-btn', attrs: {
+      class: 'icon-btn lg-glass lg-pressable', attrs: {
         type: 'button',
         'aria-label': state.sortDir === 'asc' ? '当前升序，点击切换为降序' : '当前降序，点击切换为升序',
         title: state.sortDir === 'asc' ? '升序' : '降序',

@@ -11,6 +11,7 @@ import { api, fetchBlob, getToken } from './api.js';
 import { rememberThumb, THUMBNAIL_MIMES } from './thumb-cache.js';
 import { createThumbnailLoader } from './thumbnail-loader.js';
 import { isTrashFilterActive, trashFilterEmptyText } from './trash-filter.js';
+import { getShortcutBinding, formatShortcut } from './shortcuts.js';
 
 const COLUMNS = [
   { key: 'name', label: '名称', cls: 'col-name' },
@@ -264,7 +265,11 @@ function renderRow(ctx, node, selected) {
   const isFolder = node.kind === 'folder';
   const kind = isFolder ? 'folder' : fileKind(node.mime, node.name);
   const nameEl = h('span', { class: 'name', attrs: { title: node.name }, text: node.name });
-  const kindEl = h('span', { class: 'kind' + (isFolder ? ' is-folder' : ''), html: icon(kindIcon(kind, node.name), 16) });
+  const kindEl = h('span', {
+    class: 'kind' + (isFolder ? ' is-folder' : ''),
+    dataset: { fileKind: kind },
+    html: icon(kindIcon(kind, node.name), 16),
+  });
   // Only the three formats the server thumbnails get an image; the rest keep the icon.
   // Three routes can supply a list thumbnail, and HEIC used to reach none of
   // them: /thumbnail refuses it (415), so a folder of phone photos rendered as
@@ -681,16 +686,13 @@ function emptyFolder(ctx) {
   const isTrash = route.name === 'trash';
   const isStarred = route.name === 'starred';
   if (isTrash && isTrashFilterActive(route)) {
-    return h('div', { class: 'empty' },
+    return h('div', { class: 'empty empty-card' },
       raw(icon('search', 30)),
       h('b', { text: '没有匹配的回收站项目' }),
       h('p', { text: trashFilterEmptyText(route) }),
       h('button', {
         class: 'btn',
         attrs: { type: 'button', title: '清除回收站筛选' },
-        // Named for what it does to the list, not just "清除筛选": the form
-        // above already has a button with that label, and two identical names
-        // a few pixels apart are ambiguous to a screen reader.
         text: '清除筛选并显示全部',
         on: {
           click: () => {
@@ -700,14 +702,14 @@ function emptyFolder(ctx) {
       }),
     );
   }
-  return h('div', { class: 'empty' },
+  return h('div', { class: 'empty empty-card' },
     raw(icon(isTrash ? 'trash' : isStarred ? 'star' : 'folder', 30)),
     h('b', { text: isTrash ? '回收站是空的' : isStarred ? '还没有星标文件' : '这个文件夹还是空的' }),
     h('p', {
       text: isTrash
         ? trashRetentionNote(ctx.state.stats)
         : isStarred
-          ? '在文件行左侧点击星标，常用文件会出现在这里。'
+          ? '在文件行右侧点击星标，常用文件会出现在这里。'
           : '把文件拖到这里，或使用上方的上传按钮。',
     }),
   );
@@ -732,7 +734,7 @@ function openRowMenu(ctx, node, anchor) {
     if (isFolder) items.push({ label: '下载为 ZIP', icon: 'download', onSelect: () => ctx.onDownloadArchive(node) });
     items.push({ label: '分享', icon: 'share', onSelect: () => ctx.onShare(node) });
     items.push({ separator: true });
-    items.push({ label: '重命名', icon: 'pencil', kbd: 'F2', onSelect: () => ctx.onRename(node) });
+    items.push({ label: '重命名', icon: 'pencil', kbd: getShortcutBinding('rename') ? formatShortcut(getShortcutBinding('rename')) : undefined, onSelect: () => ctx.onRename(node) });
     items.push({ label: '移动到…', icon: 'move', onSelect: () => ctx.onMove(node) });
     // The label states the consequence: this entry creates a public download
     // link when none exists, it does not merely copy something.
@@ -740,7 +742,7 @@ function openRowMenu(ctx, node, anchor) {
       ? { label: '创建并复制链接', icon: 'link', onSelect: () => ctx.onCopyLink(node) }
       : { label: '复制文件夹名', icon: 'copy', onSelect: () => ctx.onCopyLink(node) });
     items.push({ separator: true });
-    items.push({ label: '删除', icon: 'trash', danger: true, kbd: 'Del', onSelect: () => ctx.onDelete(node) });
+    items.push({ label: '删除', icon: 'trash', danger: true, kbd: getShortcutBinding('delete') ? formatShortcut(getShortcutBinding('delete')) : undefined, onSelect: () => ctx.onDelete(node) });
   }
   return openMenu({ anchor, items });
 }

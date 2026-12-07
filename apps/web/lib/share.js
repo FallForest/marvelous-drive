@@ -16,6 +16,7 @@
  */
 
 import { h, raw, mount } from './dom.js';
+import { mountAllGlass } from '../ui/liquid-glass.js';
 import { icon, fileKind, bytes, expiryLabel, kindIcon, formatDate, extension } from './format.js';
 import { dialog, drawer, toast, copyText, withBusy, confirmDialog } from './ui.js';
 import { renderSelect } from './select.js';
@@ -563,9 +564,10 @@ export function renderShared(root, token, ctx) {
   const wrap = h('div', { class: 'public-wrap' });
   // The public page is a page root: it enters once through the shared class, so
   // a reduced-motion user gets a cross-fade instead of travel.
-  const card = h('div', { class: 'public-card motion-sheet', attrs: { 'aria-live': 'polite' } });
+  const card = h('div', { class: 'public-card lg-glass motion-sheet', attrs: { 'aria-live': 'polite' } });
   wrap.appendChild(card);
   root.replaceChildren(wrap);
+  mountAllGlass(wrap);
   document.title = '分享链接 · Marvelous Drive';
 
   /** The header's stable slot: the download entry mounts here, once, in place. */

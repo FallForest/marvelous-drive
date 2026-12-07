@@ -1,14 +1,14 @@
 /*
- * Base layer — reset, page frame, app shell geometry, login screen.
- * Layout only; component appearance lives in components.css and app.css.
+ * Base layer — reset, page frame, split-view shell geometry, auth screens.
+ * Layout only; component appearance lives in components.css and navigation.css.
  */
 *,*::before,*::after{box-sizing:border-box}
 
-/* The UA sheet's [hidden]{display:none} loses to any component rule that sets
-   `display`, which is every .btn and .icon-btn in this app: a control hidden
-   with the attribute kept rendering (and kept being counted by tests). This one
-   line makes the attribute mean what it says, everywhere. */
 [hidden]{display:none!important}
+html{
+  -webkit-text-size-adjust:100%;
+  text-size-adjust:100%;
+}
 html,body{margin:0;height:100%}
 body{
   background:var(--bg);
@@ -18,135 +18,146 @@ body{
   -moz-osx-font-smoothing:grayscale;
   text-rendering:optimizeLegibility;
   font-synthesis:none;
-  /* No min-width: forcing a 360px canvas made a 320px viewport scroll the page
-     sideways and cut the end of every row off. Narrow viewports are handled by
-     reflow (see the 360px block in app.css), not by pretending they are wider. */
+  overscroll-behavior-y:none;
   overflow:hidden;
 }
 #app{height:100%}
+html.is-windows .side-label{font-weight:500}
 h1,h2,h3,h4,h5,p,figure{margin:0}
 h1,h2,h3,h4,h5{font-weight:600;letter-spacing:-.01em;font-size:inherit}
 button,input,select,textarea{font:inherit;color:inherit}
-button{background:none;border:0;padding:0;cursor:pointer;text-align:left}
+button{
+  background:none;border:0;padding:0;cursor:pointer;text-align:left;
+  -webkit-tap-highlight-color:transparent;
+  -webkit-touch-callout:none;
+  touch-action:manipulation;
+}
 button:disabled{cursor:not-allowed}
-a{color:var(--accent);text-decoration:none}
+a{color:var(--accent);text-decoration:none;-webkit-tap-highlight-color:transparent}
 a:hover{text-decoration:underline;text-underline-offset:2px}
 ul,ol{margin:0;padding:0;list-style:none}
 img,svg{display:block}
+img{-webkit-user-drag:none}
 svg{width:16px;height:16px;flex:0 0 auto}
 table{border-collapse:collapse}
 ::selection{background:var(--accent-soft);color:var(--text)}
 
-/* ── focus: one visible ring everywhere, never on mouse press ─── */
-:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px;border-radius:var(--radius-xs)}
-:focus:not(:focus-visible){outline:none}
+/* ── focus: scoped to interactive controls, never on inputs/containers ─ */
+:focus{outline:none}
+:is(button,a,input:not([type="text"]):not([type="search"]):not([type="password"]):not([type="email"]),select,textarea,[role="button"],[role="switch"],[role="slider"],[role="tab"],[role="treeitem"]):focus-visible{
+  outline:2px solid color-mix(in srgb,var(--accent) 55%,transparent);
+  outline-offset:1px;
+}
+[tabindex="-1"]:focus,[data-route-heading]:focus,.view:focus,.drawer:focus,.dialog:focus{outline:none}
 
-/* ── scrollbars ───────────────────────────────────────────────── */
-*{scrollbar-width:thin;scrollbar-color:#2c313a transparent}
-*::-webkit-scrollbar{width:10px;height:10px}
+/* ── scrollbars ──────────────────────────────────────────────── */
+*{scrollbar-width:thin;scrollbar-color:rgba(142,142,147,.32) transparent}
+*::-webkit-scrollbar{width:8px;height:8px}
 *::-webkit-scrollbar-track{background:transparent}
-*::-webkit-scrollbar-thumb{background:#2c313a;border-radius:6px;border:3px solid transparent;background-clip:content-box}
-*::-webkit-scrollbar-thumb:hover{background:#3a414d;background-clip:content-box}
+*::-webkit-scrollbar-thumb{background:rgba(142,142,147,.32);border-radius:6px;border:2px solid transparent;background-clip:content-box}
+*::-webkit-scrollbar-thumb:hover{background:rgba(142,142,147,.50);background-clip:content-box}
 
-/* ── the shell is an interface, not a document ──────────────────
- *
- * Everything is unselectable by default and content opts back in. The inverse
- * (listing every piece of chrome) is what breaks: a click on a label that has
- * no focusable target leaves the browser a collapsed caret to draw, and it
- * blinks between two words of a heading. Drag-selecting across the sidebar
- * painted a text highlight over the rows for the same reason.
- *
- * `user-select:none` stops the highlight; `caret-color:transparent` stops the
- * caret, because the caret survives user-select in Chrome.
- *
- * Both properties inherit, so the rule goes on the viewport and nowhere else.
- * An `#app *` selector would work too and would be a trap: an id beats any
- * class, so every opt-in below would need `!important` or an id of its own to
- * win. Declared once here, a plain `.frow .name` on the opt-in side is enough.
- */
+/* ── the shell is an interface, not a document ───────────────── */
 html,body{-webkit-user-select:none;user-select:none;caret-color:transparent}
 
-/* Text a user actually copies: file names, previews, counts, error lines. */
 .frow .name,.gcard .gname,.preview-body,.preview-body *,.preview-md,.preview-text,
 .preview-meta dd,.section-head h1,.empty p,.empty b,.statusbar span,
 .dialog-body p,.drawer-body p,.lock-banner,.activity-row,.version-meta,
 .member-copy,.match-note,.field-hint,.dialog-note,.auth-sub,.public-file b{
   -webkit-user-select:text;user-select:text;
 }
-/* Fields take typing, so they get a real caret back. */
 input,textarea,select,[contenteditable="true"]{
   -webkit-user-select:text;user-select:text;caret-color:auto;
 }
 
-/* ── app frame ────────────────────────────────────────────────── */
+/* ── Split View app frame ────────────────────────────────────── */
 .app-shell{
   height:100dvh;
   display:grid;
   grid-template-columns:var(--sidebar-w) minmax(0,1fr);
-  background:var(--bg);
+  background:var(--lg-mesh-bg),var(--bg);
   overflow:hidden;
 }
 .sidebar{
   display:flex;
   flex-direction:column;
   min-height:0;
-  background:var(--surface);
-  border-right:1px solid var(--border);
+  margin:10px 0 10px 10px;
+  border-radius:var(--radius-lg);
+  --lg-radius:var(--radius-lg);
 }
 .main{
+  position:relative;
   display:flex;
   flex-direction:column;
   min-width:0;
   min-height:0;
-  background:var(--bg);
+  overflow:hidden;
+  background:transparent;
 }
+/* iOS 27 3-layer progressive blur scroll edges */
+.main .lg-scroll-edge-top{
+  position:absolute;
+  top:0;left:0;right:0;
+  height:calc(var(--chrome-top-clearance) + 10px);
+  opacity:0;
+  pointer-events:none;
+  z-index:calc(var(--z-sticky) - 1);
+}
+.main .lg-scroll-edge-bottom{
+  display:none;
+  position:absolute;
+  left:0;right:0;bottom:0;
+  height:calc(96px + env(safe-area-inset-bottom,0px));
+  pointer-events:none;
+  z-index:calc(var(--z-sticky) - 1);
+}
+
 .topbar{
+  position:absolute;
+  top:0;left:0;right:0;
   height:var(--topbar-h);
-  flex:0 0 auto;
   display:flex;
   align-items:center;
   gap:10px;
-  padding:0 16px;
-  background:var(--surface);
-  border-bottom:1px solid var(--border);
+  padding:8px 16px 4px;
+  background:transparent;
+  border-bottom:0;
+  pointer-events:none;
+  z-index:var(--z-sticky);
 }
+.topbar > *{pointer-events:auto}
 .view{
-  flex:1 1 auto;
-  min-height:0;
-  overflow:auto;
+  position:absolute;
+  inset:0;
+  overflow-y:auto;
+  overflow-x:hidden;
   overscroll-behavior:contain;
-  /* the swapped surface: View Transitions snapshots this column only, so the
-     sidebar and topbar never cross-fade (see motion.js withViewTransition) */
-  position:relative;
+  padding-top:var(--chrome-top-clearance);
+  padding-bottom:38px;
+  scrollbar-width:none;
 }
-/*
- * The page root's entrance lives on a class the motion layer owns, never on the
- * element's own style: a rule the swap cannot mute replays the entrance after
- * the cross-fade and reads as a flash.
- */
+.view::-webkit-scrollbar{display:none}
 .view[data-vt-scope='main'].motion-enter{animation:motion-enter var(--duration-base) var(--ease-decelerate) backwards}
+
 .statusbar{
-  height:var(--statusbar-h);
-  flex:0 0 auto;
+  position:absolute;
+  left:0;right:0;bottom:0;
+  height:34px;
   display:flex;
   align-items:center;
   gap:14px;
-  padding:0 16px;
+  padding:4px 18px 0;
   font-size:var(--fs-xs);
   color:var(--text-faint);
-  background:var(--surface);
-  border-top:1px solid var(--border-soft);
+  background:linear-gradient(0deg,var(--bg) 45%,transparent 100%);
+  border-top:0;
+  font-variant-numeric:tabular-nums;
+  pointer-events:none;
+  z-index:calc(var(--z-sticky) - 2);
 }
 
-/* ── auth screens ─────────────────────────────────────────────── */
-/* Centred, but scrollable when the card is taller than the viewport.
-   `place-items:center` on a grid centres by overflow in both directions, so at
-   390x280 the top of the card sat above the scroll origin and neither the
-   sign-in button nor the "register instead" toggle could be reached. Flex with
-   an auto margin on the card centres while there is free space and collapses to
-   0 when there is none, which is the behaviour a short viewport needs;
-   align-items:flex-start is what the collapsed margin resolves to, so the card
-   starts at the top of the scroller instead of overflowing it. */
+/* ── auth screens ────────────────────────────────────────────── */
 .auth-shell{
   height:100dvh;
   display:flex;
@@ -155,38 +166,26 @@ input,textarea,select,[contenteditable="true"]{
   overflow-y:auto;
   overscroll-behavior:contain;
   padding:24px;
-  background:
-    radial-gradient(900px 480px at 50% -10%,rgba(226,104,76,.07),transparent 70%),
-    var(--bg);
+  background:var(--lg-mesh-bg),var(--bg);
 }
 .auth-card{
-  /* margin:auto is the centring: it absorbs the free space when the viewport is
-     tall and resolves to 0 when it is not, which leaves the card reachable at
-     the top of the scroller. min-width:0 keeps the flex line from refusing to
-     shrink the card below its content width on a narrow phone. */
-  width:min(100%,382px);
+  width:min(100%,400px);
   min-width:0;
   margin:auto;
-  padding:26px 26px 22px;
-  background:var(--surface);
-  border:1px solid var(--border);
-  border-radius:var(--radius-lg);
-  box-shadow:var(--shadow-modal);
+  padding:28px 26px 24px;
+  border-radius:var(--radius-xl);
+  --lg-radius:var(--radius-xl);
 }
-.auth-brand{display:flex;align-items:center;gap:9px;font-size:14px;font-weight:600;letter-spacing:-.01em}
-.auth-card h1{margin:20px 0 4px;font-size:var(--fs-xl);letter-spacing:-.02em}
-.auth-card .auth-sub{margin:0 0 18px;font-size:var(--fs-sm);color:var(--text-muted);line-height:1.6}
-.auth-foot{margin-top:18px;padding-top:14px;border-top:1px solid var(--border-soft);font-size:var(--fs-sm);color:var(--text-muted);display:flex;align-items:center;justify-content:space-between;gap:10px}
+.auth-brand{display:flex;align-items:center;gap:10px;font-size:15px;font-weight:600;letter-spacing:-.01em}
+.auth-card h1{margin:20px 0 4px;font-size:var(--fs-title-lg);font-weight:700;letter-spacing:-.02em}
+.auth-card .auth-sub{margin:0 0 20px;font-size:var(--fs-sm);color:var(--text-muted);line-height:1.6}
+.auth-card form.stack{gap:14px}
+.auth-foot{margin-top:20px;padding-top:14px;border-top:.5px solid var(--border);font-size:var(--fs-sm);color:var(--text-muted);display:flex;align-items:center;justify-content:space-between;gap:10px}
 
-/* ── hidden wins over layout display values ───────────────────── */
-[hidden]{display:none!important}
-
-/* ── skip link: first tab stop, invisible until focused ───────── */
-/* Travels with transform, not `top`: a fixed element that transitions a layout
-   property repaints the whole layer it sits on, once per frame. */
+/* ── skip link ───────────────────────────────────────────────── */
 .skip-link{
   position:fixed;left:8px;top:8px;z-index:calc(var(--z-toast) + 1);
-  padding:7px 12px;border-radius:var(--radius-sm);
+  padding:7px 14px;border-radius:var(--radius-pill);
   background:var(--surface-3);border:1px solid var(--border-strong);
   color:var(--text);font-size:var(--fs-sm);text-decoration:none;
   transform:translateY(-160%);
@@ -194,7 +193,7 @@ input,textarea,select,[contenteditable="true"]{
 }
 .skip-link:focus{transform:none;text-decoration:none;outline:2px solid var(--focus-ring);outline-offset:2px}
 
-/* ── utilities ────────────────────────────────────────────────── */
+/* ── utilities ───────────────────────────────────────────────── */
 .visually-hidden{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
 .truncate{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 .mono{font-family:var(--font-mono);font-size:var(--fs-xs)}
@@ -202,39 +201,46 @@ input,textarea,select,[contenteditable="true"]{
 .stack{display:flex;flex-direction:column}
 .row{display:flex;align-items:center}
 .push{margin-left:auto}
-.divider{height:1px;background:var(--border-soft);margin:10px 0;border:0}
+.divider{height:.5px;background:var(--border);margin:10px 0;border:0}
 
-/* ── reduced motion ───────────────────────────────────────────── */
-/* The durations collapse in tokens.css, so no component needs a special case.
-   What is left here is the one thing tokens cannot express: a document-wide
-   `animation:none !important` cancels in-flight entrances mid-frame, and a
-   cancelled animation has no fill — the element snaps back to opacity:0 before
-   settling. So this block only stops looping and smooth scrolling. */
 @media (prefers-reduced-motion:reduce){
   *{scroll-behavior:auto!important}
   .spinner,.skeleton::after,.btn.is-busy::after{animation-duration:2s!important}
 }
+
 @media (max-width:880px){
+  :root{--chrome-top-clearance:114px}
   .app-shell{grid-template-columns:minmax(0,1fr)}
   .sidebar{
-    position:fixed;inset:0 auto 0 0;width:var(--sidebar-w);z-index:var(--z-sidebar);
+    position:fixed;inset:8px auto 8px 0;width:min(var(--sidebar-w),calc(100vw - 48px));z-index:var(--z-panel);
+    margin:0;
+    border-radius:0 var(--radius-lg) var(--radius-lg) 0;
     transform:translateX(-100%);
-    /* the off-canvas drawer is the one surface that must travel, so it gets the
-       spring; --duration-base out, and it is faster to close than to open */
-    transition:transform var(--duration-base) var(--ease-spring-snappy),box-shadow var(--duration-fast) var(--ease-standard);
+    visibility:hidden;
+    transition:transform var(--duration-slow) var(--ease-spring-snappy),visibility 0s var(--ease-linear) var(--duration-slow);
     box-shadow:none;
   }
-  .app-shell.nav-open .sidebar{transform:none;box-shadow:var(--shadow-modal)}
-  /* Scrim behind the open drawer. Painted by the shell's own class so the
-     sidebar can be dismissed by tapping the page, with no extra DOM. */
+  .app-shell.nav-open .sidebar{transform:none;visibility:visible;box-shadow:var(--shadow-modal);transition:transform var(--duration-slow) var(--ease-spring-snappy),visibility 0s var(--ease-linear) 0s}
+  .app-shell.nav-open .mobile-dock{opacity:0;pointer-events:none}
   .app-shell::after{
-    content:"";position:fixed;inset:0;z-index:calc(var(--z-sidebar) - 1);
-    background:rgba(6,7,9,.5);
+    content:"";position:fixed;inset:0;z-index:calc(var(--z-panel) - 1);
+    background:rgba(0,0,0,.48);
+    -webkit-backdrop-filter:blur(4px);
+    backdrop-filter:blur(4px);
     opacity:0;pointer-events:none;
     transition:opacity var(--duration-base) var(--ease-standard);
   }
   .app-shell.nav-open::after{opacity:1;pointer-events:auto}
+  .main .lg-scroll-edge-bottom{display:block}
+  .topbar{padding:max(8px,env(safe-area-inset-top,0px)) 12px 4px}
+  .view{padding-top:var(--chrome-top-clearance);padding-bottom:calc(100px + env(safe-area-inset-bottom,0px))}
+  .statusbar{display:none}
 }
+
+@media (max-width:680px){
+  :root{--chrome-top-clearance:154px}
+}
+
 @media (prefers-reduced-motion:reduce){
   .sidebar,.app-shell::after{transition-duration:1ms!important}
 }

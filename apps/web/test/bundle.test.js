@@ -15,6 +15,7 @@ const read = (name) => readFileSync(join(webRoot, name), 'utf8');
 const moduleFiles = () => [
   'app.js',
   ...readdirSync(join(webRoot, 'lib')).filter((name) => name.endsWith('.js')).map((name) => 'lib/' + name),
+  ...readdirSync(join(webRoot, 'ui')).filter((name) => name.endsWith('.js')).map((name) => 'ui/' + name),
 ];
 
 describe('bundle hygiene', () => {

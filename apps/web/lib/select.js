@@ -183,7 +183,7 @@ export function renderMenu(options) {
   const text = h('span', { attrs: { id: valueId }, text: labelFor(value) });
   const hintId = opts.label ? localId('hint') : null;
   const control = h('button', {
-    class: 'btn btn-menu' + (opts.className ? ' ' + opts.className : ''),
+    class: 'btn btn-menu lg-glass lg-pressable' + (opts.className ? ' ' + opts.className : ''),
     attrs: {
       type: 'button',
       'aria-haspopup': 'menu',

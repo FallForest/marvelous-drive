@@ -21,6 +21,7 @@
  */
 
 import { h, raw, mount } from './dom.js';
+import { mountGlass, bindPressable } from '../ui/liquid-glass.js';
 import { icon, bytes } from './format.js';
 import { aggregateTasks, summaryLabel, taskRowStatus, formatEta, hashStageProgress } from './upload-stats.js';
 import { formatSpeed } from './upload.js';
@@ -102,7 +103,7 @@ export function createQueuePanel(options) {
   });
 
   const panel = h('section', {
-    class: 'queue',
+    class: 'queue lg-glass lg-popover lg-squircle',
     attrs: { id: panelId, 'aria-label': '上传队列', hidden: 'hidden' },
   },
     h('header', { class: 'queue-head' },
@@ -122,7 +123,7 @@ export function createQueuePanel(options) {
   /* The folded entrance: always in the DOM, only painted while folded. */
   const launcherLabel = h('span', { class: 'qlaunch-text', text: '上传' });
   const launcher = h('button', {
-    class: 'queue-launcher',
+    class: 'queue-launcher lg-glass lg-pressable',
     attrs: {
       type: 'button', hidden: 'hidden', 'aria-label': '展开上传队列',
       'aria-expanded': 'false', 'aria-controls': panelId,
@@ -133,6 +134,9 @@ export function createQueuePanel(options) {
   document.body.appendChild(launcher);
   document.body.appendChild(panel);
   document.body.appendChild(announcer);
+  mountGlass(panel);
+  mountGlass(launcher);
+  bindPressable(launcher);
 
   function open() {
     if (visible) return;

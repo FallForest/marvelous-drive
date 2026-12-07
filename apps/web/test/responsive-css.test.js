@@ -93,6 +93,8 @@ describe('UI17: narrow viewports reflow instead of being forced to 360px', () =>
   it('leaves the drawer sidebar and its scrim alone', () => {
     const drawer = block(css(base), '@media (max-width:880px)')
     assert.match(drawer, /\.sidebar\{/)
+    assert.match(drawer, /z-index:var\(--z-panel\)/)
+    assert.match(drawer, /z-index:calc\(var\(--z-panel\) - 1\)/)
     assert.match(drawer, /transform:translateX\(-100%\)/)
     assert.match(css(base), /\.app-shell\.nav-open\s+\.sidebar\{transform:none/)
     assert.match(css(base), /\.app-shell\.nav-open::after\{opacity:1;pointer-events:auto\}/)

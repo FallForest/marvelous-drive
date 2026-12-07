@@ -23,9 +23,9 @@ import { store, session } from './session.js';
 import { runtime } from './runtime.js';
 import { visibleNodes } from './views.js';
 import { moveRoots, planMoves } from './drag-move.js';
-import { openShortcutSettings } from './shortcuts.js';
 import { downloadCenter, PRIVATE_BLOB_LIMIT } from './downloads.js';
-import { openTransferSettings, transferSettingsFor } from './transfer-settings.js';
+import { openTransferSettings } from './transfer-settings.js';
+import { openSettingsDialog } from '../ui/settings.js';
 
 /** Resolve a node id against the live tree and the current search page. */
 export function lookupNode(id) {
@@ -1300,24 +1300,32 @@ export function openTransferSettingsDialog() {
   });
 }
 
+export function openSettings() {
+  openSettingsDialog({
+    user: store.state.user || null,
+    onSaveTransfer: (settings, openedUserId) => runtime.saveTransferSettings(settings, openedUserId),
+    onOpenTeam: () => openTeam(),
+    onOpenActivity: () => openActivityLog(),
+    onOpenDuplicates: () => openDuplicates(),
+    onOpenUpdates: () => openUpdates(),
+    onSignOut: () => {
+      clearToken();
+      store.state.user = null;
+      toast('已退出登录。', { type: 'info' });
+      runtime.mountAuth();
+    },
+  });
+}
+
 export function openUserMenu(anchor) {
   const user = store.state.user || {};
   openMenu({
     anchor,
+    align: 'start',
     items: [
       { heading: user.email || '个人云盘' },
+      { label: '设置…', icon: 'settings', onSelect: () => openSettings() },
       { label: '刷新', icon: 'refresh', onSelect: () => runtime.refreshData() },
-      { label: '团队成员', icon: 'user', onSelect: () => openTeam() },
-      { label: '操作记录', icon: 'clock', onSelect: () => openActivityLog() },
-      { label: '重复文件', icon: 'copy', onSelect: () => openDuplicates() },
-      { label: '键盘快捷键', icon: 'key', onSelect: () => openShortcutSettings() },
-      // Per-account, this browser only: applying a new pair reaches transfers
-      // that are already running, which is why it lives on the account menu
-      // rather than on a per-upload control.
-      { label: '传输设置', icon: 'harddrive', onSelect: () => openTransferSettingsDialog() },
-      // The panel reports "this deployment publishes no manifest" itself, which
-      // is a truthful answer; hiding the entry would leave that state invisible.
-      { label: '软件更新', icon: 'cloud', onSelect: () => openUpdates() },
       { separator: true },
       {
         label: '退出登录', icon: 'log-out', danger: true,

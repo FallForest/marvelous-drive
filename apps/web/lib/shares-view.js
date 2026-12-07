@@ -383,7 +383,7 @@ function renderSharesFilter(ctx, initial) {
     options: STATE_OPTIONS.map(([value, label]) => ({ value, label })),
   });
 
-  const submit = h('button', { class: 'btn', attrs: { type: 'submit' } }, '筛选');
+  const submit = h('button', { class: 'btn btn-primary lg-btn-prominent', attrs: { type: 'submit' } }, '筛选');
 
   const form = h('form', {
     class: 'search-form shares-filter',
@@ -408,7 +408,7 @@ function renderSharesFilter(ctx, initial) {
       // Clearing is a real action only when it would change the route.
       active
         ? h('button', {
-          class: 'btn',
+          class: 'btn lg-btn-secondary',
           attrs: { type: 'button', title: '清除分享链接筛选', 'aria-label': '清除分享链接筛选' },
           on: { click: () => applyFilter(ctx, {}, 'q') },
         }, '清除筛选')

@@ -1,24 +1,28 @@
 /*
  * Style entry point — cascade order matters, later layers override earlier.
  *
- *   tokens  design tokens (colour, type, metrics, layering, motion)
- *   motion  keyframes + utilities + the motion contract; values only from tokens
- *   base    reset, page frame, shell geometry, auth screens
- *   components  buttons, fields, dialogs, drawers, menus, toasts
- *   app     drive surfaces: sidebar, list, preview, uploads, share page
- *   downloads  the download center: topbar entry + its panel
- *   shares  the owner's link management page (/shares)
- *   share-downloads  the public /s/<token> page's entry and download anchors
- *
- * Each layer may only reference the ones above it. A component that needs a
- * new duration, curve or colour adds a token in tokens.css first — that is what
- * keeps "retune the whole app 20% snappier" a one-edit change.
+ *   tokens          design tokens (colour, type, metrics, layering, motion, Liquid Glass)
+ *   motion          keyframes + utilities + the motion contract; values only from tokens
+ *   liquid-glass    iOS 26/27 Liquid Glass material, specular rim, glare, droplet, switch
+ *   base            reset, page frame, split-view shell geometry, auth screens
+ *   components      capsule buttons, fields, dialogs, drawers, menus, HUD toasts
+ *   navigation      floating sidebar, topbar pills, mobile Tab Bar dock, appearance sheet
+ *   app             drive surfaces: toolbar, inset-grouped list, grid, preview, queue
+ *   overlays        share dialog/public page, office/code previews, activity, versions, team
+ *   updates         release panel
+ *   downloads       the download center: topbar entry + its floating glass panel
+ *   shares          the owner's link management page (/shares)
+ *   share-downloads the public /s/<token> page's entry and download anchors
  */
 @import './tokens.css';
 @import './motion.css';
+@import './liquid-glass.css';
 @import './base.css';
 @import './components.css';
+@import './navigation.css';
+@import './settings.css';
 @import './app.css';
+@import './overlays.css';
 @import './updates.css';
 @import './downloads.css';
 @import './shares.css';

@@ -20,7 +20,7 @@ import { api, request, putRaw, onUnauthorized, getToken } from './lib/api.js';
 import { toast, closeTopLayer, closeAllLayers } from './lib/ui.js';
 import { clearPreviewImageCache } from './lib/preview.js';
 import { renderAuth } from './lib/auth.js';
-import { renderSidebar, renderBreadcrumb, renderToolbar } from './lib/sidebar.js';
+import { renderSidebar, renderToolbar } from './lib/sidebar.js';
 import { renderShared } from './lib/share.js';
 import { createSharesView } from './lib/shares-view.js';
 import { createQueuePanel } from './lib/queue.js';
@@ -37,11 +37,20 @@ import { buildContext, restoreSearchFocus } from './lib/context.js';
 import { loadDirectoryPrefs } from './lib/directory-prefs.js';
 import {
   openPreviewFor, lookupNode, startRename, startDelete, startPurge, deleteSelection, restoreSelection, moveSelection,
-  downloadSelection, downloadSelectionArchive, downloadFolderArchive, openTransferSettingsDialog,
+  downloadSelection, downloadSelectionArchive, downloadFolderArchive, openTransferSettingsDialog, openSettings,
 } from './lib/actions.js';
 import { downloadEntry, downloadCenter, configureDownloadSettings } from './lib/downloads.js';
 import { captureFocusAddress, focusRouteContent, restoreFocusAddress } from './lib/focus.js';
-import { shortcutsEnabled } from './lib/shortcuts.js';
+import {
+  shortcutsEnabled,
+  getShortcutBinding,
+  formatShortcut,
+  onShortcutsChange,
+} from './lib/shortcuts.js';
+import { initAppearance } from './ui/appearance.js';
+import { renderTopbar, renderSelectionBar, createMobileDock, bindScrollChrome } from './ui/chrome.js';
+import { installKeyboardShortcuts } from './ui/keyboard.js';
+import { mountAllGlass } from './ui/liquid-glass.js';
 import { attachDropZone } from './lib/dnd.js';
 import { pickFiles, pickUploadKind, uploadFiles, uploadFolderPlan, restoreUploads, currentParentId } from './lib/uploads.js';
 import {
@@ -520,7 +529,14 @@ function renderShell() {
     // snapshots this column only, so the sidebar never cross-fades with it.
     const viewEl = h('main', { class: 'view', attrs: { id: 'view', tabindex: '-1', 'data-vt-scope': 'main' } });
     const statusbar = h('div', { class: 'statusbar', attrs: { role: 'status', 'aria-live': 'polite' } });
-    const main = h('div', { class: 'main' }, topbar, toolbar, viewEl, statusbar);
+    const mobileDock = createMobileDock({
+      onNavigate: (path) => navigate(path),
+      onSearch: () => navigate('/search'),
+    });
+    const scrollTopEdge = h('div', { class: 'lg-scroll-edge-top', attrs: { 'aria-hidden': 'true' } });
+    const scrollBottomEdge = h('div', { class: 'lg-scroll-edge-bottom', attrs: { 'aria-hidden': 'true' } });
+    const main = h('div', { class: 'main' }, scrollTopEdge, scrollBottomEdge, topbar, toolbar, viewEl, statusbar, mobileDock.el);
+    bindScrollChrome(viewEl, main, mobileDock);
     const skip = h('a', {
       class: 'skip-link',
       attrs: { href: '#view' },
@@ -529,13 +545,9 @@ function renderShell() {
     });
     const shell = h('div', {
       class: 'app-shell', attrs: { id: 'shell' },
-      // The off-canvas drawer is dismissed by the scrim the stylesheet paints
-      // (base.css ::after). A pseudo-element is not a click target, so the tap
-      // arrives on the shell itself — which is exactly how we tell "tapped the
-      // scrim" from "tapped a row".
       on: { click: (event) => { if (event.target === shell && shell.classList.contains('nav-open')) setNavOpen(false); } },
     }, skip, sidebarHost, main);
-    session.shellEls = { shell, sidebarHost, topbar, toolbar, viewEl, statusbar };
+    session.shellEls = { shell, sidebarHost, topbar, toolbar, viewEl, statusbar, mobileDock };
     root.replaceChildren(shell);
     attachDropZone(shell);
   }
@@ -558,25 +570,18 @@ function renderShell() {
     route.name === 'search' ? null : session.selectionSlot);
   mount(session.shellEls.viewEl, route.name === 'shares' ? sharesViewContent(route) : viewContent(ctx));
   mount(session.shellEls.statusbar, route.name === 'shares' ? sharesStatusContent() : statusContent());
-  // The view is only in the document at this point. A paint that ran while it was
-  // being built found the selection slot detached and skipped the bar, which is
-  // how a refresh after a partly failed delete lost the visible retry affordance
-  // even though the selection itself survived. Re-assert it on a whole shell.
+  if (session.shellEls.mobileDock) session.shellEls.mobileDock.update(route);
   if (store.state.selection.size) paintSelection();
   document.title = route.name === 'shares' ? '我分享的 · Marvelous Drive' : titleFor(route);
   restoreSearchFocus();
-  // restoreSearchFocus() wins when the user was typing: the caret belongs in the
-  // field they were using, not on the heading of the page it landed on.
   if (session.pendingRouteFocus) {
     session.pendingRouteFocus = false;
     focusRouteContent(session.shellEls.viewEl);
   } else if (focusBefore) {
-    // No navigation asked for the heading, so put the caret back where it was.
-    // A row that still exists gets its control back; the route-focus case above
-    // deliberately wins because there the user moved to a different page.
     restoreFocusAddress(session.shellEls.viewEl, focusBefore);
   }
   playViewEntrance(route);
+  mountAllGlass(session.shellEls.shell);
 }
 
 /**
@@ -723,30 +728,15 @@ function sharesStatusContent() {
 }
 
 function topbarContent(ctx) {
-  return [
-    h('button', {
-      class: 'icon-btn nav-toggle',
-      attrs: { type: 'button', 'aria-label': '切换侧边栏', 'aria-expanded': 'false', 'aria-controls': 'shell' },
-      html: icon('menu', 16),
-      on: { click: () => {
-        const shell = document.getElementById('shell');
-        if (shell) setNavOpen(!shell.classList.contains('nav-open'));
-      } },
-    }),
-    renderBreadcrumb(ctx),
-    h('div', { class: 'top-actions' },
-      // The download entry sits in the global chrome: a download keeps running
-      // while the user moves between folders, so its one control must not be
-      // owned by a route. app.js only mounts the button; the list lives in
-      // lib/downloads.js so every entry point shares one queue.
-      downloadEntry(),
-      h('button', {
-        class: 'icon-btn', attrs: { type: 'button', 'aria-label': '刷新', title: '刷新 (R)' },
-        html: icon('refresh', 15),
-        on: { click: () => { refreshData(); } },
-      }),
-    ),
-  ];
+  return renderTopbar(ctx, {
+    onToggleNav: () => {
+      const shell = document.getElementById('shell');
+      if (shell) setNavOpen(!shell.classList.contains('nav-open'));
+    },
+    onRefresh: () => { refreshData(); },
+    onOpenSettings: () => openSettings(),
+    downloadEntryEl: downloadEntry(),
+  });
 }
 
 /* ═══ selection ════════════════════════════════════════════════ */
@@ -778,88 +768,28 @@ function paintSelection() {
     }
   }
   if (session.selectionSlot && session.selectionSlot.isConnected) {
-    if (selected.size) mount(session.selectionSlot, selectionBar());
-    else session.selectionSlot.replaceChildren();
+    if (selected.size) {
+      mount(session.selectionSlot, selectionBar());
+      mountAllGlass(session.selectionSlot);
+    } else {
+      session.selectionSlot.replaceChildren();
+    }
   }
   if (session.shellEls) mount(session.shellEls.statusbar, statusContent());
 }
 
 function selectionBar() {
   const nodes = Array.from(store.state.selection).map(lookupNode).filter(Boolean);
-  const count = store.state.selection.size;
-  const inTrash = store.state.route.name === 'trash';
-  // The headline lives in a variable because a restore batch writes its progress
-  // into it ("还原中 1/2") instead of remounting the bar. Only the trash can
-  // rewrite it while a batch runs, so only there is it a live region: elsewhere
-  // it would announce the selection count on every repaint.
-  const status = h('b', {
-    text: '已选择 ' + count + ' 项',
-    attrs: inTrash ? { 'aria-live': 'polite' } : {},
+  return renderSelectionBar({
+    nodes,
+    count: store.state.selection.size,
+    inTrash: store.state.route.name === 'trash',
+    onRestore: restoreSelection,
+    onDownload: downloadSelection,
+    onMove: moveSelection,
+    onDelete: deleteSelection,
+    onClear: clearSelection,
   });
-  // The trash is the one route where the bar's verbs are restore/purge: the
-  // drive verbs (download, move, delete) would either 404 or re-trash a row
-  // that is already there. Same classes and height as the drive bar so the
-  // toolbar never resizes when the selection changes route.
-  let restoreBtn = null;
-  if (inTrash) {
-    restoreBtn = h('button', {
-      class: 'btn btn-sm', attrs: { type: 'button', 'aria-label': '还原所选项目' },
-      on: {
-        click: async () => {
-          // A batch is serial and can take a while: the press looks accepted,
-          // and the headline carries the count so the bar is not simply frozen.
-          // The original label is captured first — the progress writes over it.
-          const label = status.textContent;
-          restoreBtn.disabled = true;
-          restoreBtn.setAttribute('aria-busy', 'true');
-          try {
-            await restoreSelection(nodes, (done, total) => {
-              status.textContent = '还原中 ' + done + '/' + total;
-            });
-          } finally {
-            // The refresh at the end of a batch rebuilds this bar, so both nodes
-            // may already be detached: write only to a bar still on screen.
-            if (status.isConnected) status.textContent = label;
-            if (restoreBtn.isConnected) {
-              restoreBtn.disabled = false;
-              restoreBtn.removeAttribute('aria-busy');
-            }
-          }
-        },
-      },
-    }, raw(icon('rotate-ccw', 13)), h('span', { class: 'sel-action-label', text: '还原' }));
-  }
-  const actions = inTrash
-    ? [
-      restoreBtn,
-      h('button', {
-        class: 'btn btn-sm sel-delete', attrs: { type: 'button', 'aria-label': '永久删除所选项目' },
-        on: { click: () => deleteSelection(nodes) },
-      }, raw(icon('trash', 13)), h('span', { class: 'sel-action-label', text: '永久删除' })),
-    ]
-    : [
-      h('button', {
-        class: 'btn btn-sm', attrs: { type: 'button', 'aria-label': '下载所选项目' },
-        on: { click: () => downloadSelection(nodes) },
-      }, raw(icon('download', 13)), h('span', { class: 'sel-action-label', text: '下载' })),
-      h('button', {
-        class: 'btn btn-sm', attrs: { type: 'button', 'aria-label': '将所选项目移动到…', title: 'Ctrl+Shift+M' },
-        on: { click: () => moveSelection(nodes) },
-      }, raw(icon('move', 13)), h('span', { class: 'sel-action-label', text: '移动到…' })),
-      h('button', {
-        class: 'btn btn-sm sel-delete', attrs: { type: 'button', 'aria-label': '删除所选项目' },
-        on: { click: () => deleteSelection(nodes) },
-      }, raw(icon('trash', 13)), h('span', { class: 'sel-action-label', text: '删除' })),
-    ];
-  return h('div', { class: 'sel-bar', attrs: { role: 'region', 'aria-label': '批量操作' } },
-    status,
-    ...actions,
-    h('span', { class: 'push' }),
-    h('button', {
-      class: 'icon-btn', attrs: { type: 'button', 'aria-label': '取消选择' }, html: icon('x', 14),
-      on: { click: () => clearSelection() },
-    }),
-  );
 }
 
 /**
@@ -886,106 +816,71 @@ function clearSelection() {
 }
 
 /* ═══ global keyboard ══════════════════════════════════════════ */
-/* Which input modality produced the navigation. Set here, read by paintRoute();
-   pointerdown fires before the click that navigates, so the flag is never stale. */
-document.addEventListener('pointerdown', () => { session.keyboardNav = false; }, true);
-document.addEventListener('keydown', (event) => {
-  if (event.key === 'Tab' || event.key === 'Enter' || event.key === ' ' || event.key.startsWith('Arrow')
-    || event.key === 'Home' || event.key === 'End') {
-    session.keyboardNav = true;
-  }
-}, true);
-
-document.addEventListener('keydown', (event) => {
-  if (event.defaultPrevented) return;
-  const target = event.target;
-  const typing = !!(target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA'
-    || target.tagName === 'SELECT' || target.isContentEditable));
-
-  if (event.key === 'Escape') {
-    if (closeTopLayer()) { event.preventDefault(); return; }
-    // The small-screen drawer is a layer too, and it is the outermost one the
-    // user can see — Escape has to close it before it starts clearing selection.
-    if (session.shellEls && session.shellEls.shell.classList.contains('nav-open')) {
-      setNavOpen(false);
-      const toggle = session.shellEls.shell.querySelector('.nav-toggle');
-      if (toggle) toggle.focus();
-      event.preventDefault();
-      return;
-    }
-    if (store.state.selection && store.state.selection.size) {
-      clearSelection();
-      event.preventDefault();
-    }
-    return;
-  }
-  if (!store.state.user) return;
-  if (typing) return;
-  // Native controls and overlays own their keys. In particular, Enter on a
-  // dialog's Move/Cancel button must not open the selected file behind it.
-  if (target && target.closest('button, a[href], [role="dialog"], [role="menu"], .drawer')) return;
-
-  // Ctrl/Cmd+K is the modified equivalent of "/" and stays available when the
-  // single-character shortcuts are switched off (WCAG 2.1.4: a character key
-  // shortcut needs an off switch or a non-character alternative — this is the
-  // alternative, and lib/shortcuts.js owns the switch).
-  if ((event.key === 'k' || event.key === 'K') && (event.ctrlKey || event.metaKey) && !event.shiftKey) {
+installKeyboardShortcuts({
+  setKeyboardNav: (v) => { session.keyboardNav = Boolean(v); },
+  closeTopLayer,
+  closeNavIfOpen: () => {
+    if (!session.shellEls || !session.shellEls.shell.classList.contains('nav-open')) return false;
+    setNavOpen(false);
+    const toggle = session.shellEls.shell.querySelector('.nav-toggle');
+    if (toggle) toggle.focus();
+    return true;
+  },
+  clearSelectionIfAny: () => {
+    if (!store.state.selection || !store.state.selection.size) return false;
+    clearSelection();
+    return true;
+  },
+  isSignedIn: () => Boolean(store.state.user),
+  focusSearch: () => {
     const input = document.querySelector('.side-search input');
-    if (input) { event.preventDefault(); input.focus(); input.select(); }
-    return;
-  }
-
-  if (event.key === '/') {
-    if (!shortcutsEnabled()) return;
-    const input = document.querySelector('.side-search input');
-    if (input) { event.preventDefault(); input.focus(); input.select(); }
-    return;
-  }
-
-  const selected = Array.from(store.state.selection).map(lookupNode).filter(Boolean);
-  if (event.key === 'Enter' && selected.length === 1 && !event.metaKey && !event.ctrlKey) {
-    event.preventDefault();
-    if (selected[0].kind === 'folder') navigate('/folder/' + encodeURIComponent(selected[0].id));
-    else openPreviewFor(selected[0]);
-    return;
-  }
-  if ((event.key === 'd' || event.key === 'D') && (event.ctrlKey || event.metaKey) && event.shiftKey) {
-    event.preventDefault();
+    if (!input) return false;
+    input.focus();
+    input.select();
+    return true;
+  },
+  selectedNodes: () => Array.from(store.state.selection).map(lookupNode).filter(Boolean),
+  openNode: (node) => {
+    if (node.kind === 'folder') navigate('/folder/' + encodeURIComponent(node.id));
+    else openPreviewFor(node);
+  },
+  downloadArchive: () => {
     if (store.state.selection.size) downloadSelectionArchive();
     else if (store.state.route.name === 'drive' && store.state.route.folderId) {
       const folder = lookupNode(store.state.route.folderId);
       if (folder) downloadFolderArchive(folder);
     }
-    return;
-  }
-  // Ctrl+Shift+M is the batch move; it is listed in the hint card and the bar.
-  if ((event.key === 'm' || event.key === 'M') && (event.ctrlKey || event.metaKey) && event.shiftKey) {
-    event.preventDefault();
+  },
+  moveSelected: (selected) => {
     if (store.state.route.name !== 'trash' && selected.length) moveSelection(selected);
-    return;
-  }
-  if (event.key === 'Delete' && selected.length) {
-    event.preventDefault();
+  },
+  deleteSelected: (selected) => {
     if (store.state.route.name === 'trash') {
-      // One row keeps the single-item confirmation (its title names the file);
-      // several rows go through the batch, which counts them and keeps the
-      // failures selected. Purging only selected[0] silently ignored the rest.
       if (selected.length === 1) startPurge(selected[0]);
       else deleteSelection(selected);
+    } else if (selected.length === 1) {
+      startDelete(selected[0]);
+    } else {
+      deleteSelection(selected);
     }
-    else if (selected.length === 1) startDelete(selected[0]);
-    else deleteSelection(selected);
-    return;
-  }
-  if (event.key === 'F2' && selected.length === 1) {
-    event.preventDefault();
-    startRename(selected[0]);
-    return;
-  }
-  if ((event.key === 'r' || event.key === 'R') && !event.metaKey && !event.ctrlKey && !event.altKey) {
-    if (!shortcutsEnabled()) return;
-    event.preventDefault();
-    refreshData();
+  },
+  renameNode: (node) => startRename(node),
+  refresh: () => refreshData(),
+  openSettings: () => openSettings(),
+});
+
+onShortcutsChange(() => {
+  if (typeof document === 'undefined') return;
+  for (const el of document.querySelectorAll('[data-shortcut-badge]')) {
+    const id = el.getAttribute('data-shortcut-badge');
+    const binding = getShortcutBinding(id);
+    if (!binding) {
+      el.textContent = '';
+      el.hidden = true;
+    } else {
+      el.textContent = formatShortcut(binding);
+      el.hidden = false;
+    }
   }
 });
 
@@ -1027,6 +922,7 @@ wire({
 // singleton, and this is what lets its header carry the 传输设置 shortcut at all.
 // The share page's own center is built separately and never gets this verb.
 configureDownloadSettings(openTransferSettingsDialog);
+initAppearance();
 
 try {
   const savedView = localStorage.getItem('mdrive-view');

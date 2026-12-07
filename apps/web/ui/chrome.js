@@ -1,0 +1,220 @@
+/*
+ * chrome.js — Topbar floating glass pills, selection bar, iOS 26/27 mobile
+ * floating Tab Bar dock + Search circle, and scroll-edge chrome effects.
+ *
+ * Extracted from app.js so the shell orchestrator only owns routing & state.
+ */
+
+import { h, raw } from '../lib/dom.js';
+import { icon } from '../lib/format.js';
+import { renderBreadcrumb } from '../lib/sidebar.js';
+import { getShortcutBinding, formatShortcut } from '../lib/shortcuts.js';
+import { createSpring, reducedMotion } from './liquid-glass.js';
+
+const MOBILE_TABS = [
+  { key: 'drive', label: '云盘', icon: 'harddrive', path: '/' },
+  { key: 'starred', label: '星标', icon: 'star', path: '/starred' },
+  { key: 'shares', label: '分享', icon: 'share', path: '/shares' },
+  { key: 'trash', label: '回收站', icon: 'trash', path: '/trash' },
+];
+
+/** Floating glass topbar contents: sidebar toggle, breadcrumb capsule, and action capsule. */
+export function renderTopbar(ctx, { onToggleNav, onRefresh, onOpenSettings, downloadEntryEl }) {
+  return [
+    h('button', {
+      class: 'icon-btn nav-toggle lg-glass lg-pressable',
+      attrs: { type: 'button', 'aria-label': '切换侧边栏', 'aria-expanded': 'false', 'aria-controls': 'shell' },
+      html: icon('sidebar', 16),
+      on: { click: onToggleNav },
+    }),
+    h('div', { class: 'crumbs-pill lg-glass' }, renderBreadcrumb(ctx)),
+    h('div', { class: 'top-actions lg-glass' },
+      h('button', {
+        class: 'icon-btn',
+        attrs: { type: 'button', 'aria-label': '设置', title: '设置' },
+        html: icon('settings', 15),
+        on: { click: onOpenSettings },
+      }),
+      downloadEntryEl,
+      h('button', {
+        class: 'icon-btn',
+        attrs: { type: 'button', 'aria-label': '刷新', title: '刷新 (R)' },
+        html: icon('refresh', 15),
+        on: { click: onRefresh },
+      }),
+    ),
+  ];
+}
+
+/** Floating glass selection bar mounted in .selection-slot. */
+export function renderSelectionBar({ nodes, count, inTrash, onRestore, onDownload, onMove, onDelete, onClear }) {
+  const status = h('b', {
+    text: '已选择 ' + count + ' 项',
+    attrs: inTrash ? { 'aria-live': 'polite' } : {},
+  });
+
+  let restoreBtn = null;
+  if (inTrash) {
+    restoreBtn = h('button', {
+      class: 'btn btn-sm', attrs: { type: 'button', 'aria-label': '还原所选项目' },
+      on: {
+        click: async () => {
+          const label = status.textContent;
+          restoreBtn.disabled = true;
+          restoreBtn.setAttribute('aria-busy', 'true');
+          try {
+            await onRestore(nodes, (done, total) => {
+              status.textContent = '还原中 ' + done + '/' + total;
+            });
+          } finally {
+            if (status.isConnected) status.textContent = label;
+            if (restoreBtn.isConnected) {
+              restoreBtn.disabled = false;
+              restoreBtn.removeAttribute('aria-busy');
+            }
+          }
+        },
+      },
+    }, raw(icon('rotate-ccw', 13)), h('span', { class: 'sel-action-label', text: '还原' }));
+  }
+
+  const actions = inTrash
+    ? [
+      restoreBtn,
+      h('button', {
+        class: 'btn btn-sm sel-delete', attrs: { type: 'button', 'aria-label': '永久删除所选项目' },
+        on: { click: () => onDelete(nodes) },
+      }, raw(icon('trash', 13)), h('span', { class: 'sel-action-label', text: '永久删除' })),
+    ]
+    : [
+      h('button', {
+        class: 'btn btn-sm', attrs: { type: 'button', 'aria-label': '下载所选项目', title: getShortcutBinding('downloadArchive') ? formatShortcut(getShortcutBinding('downloadArchive')) : null },
+        on: { click: () => onDownload(nodes) },
+      }, raw(icon('download', 13)), h('span', { class: 'sel-action-label', text: '下载' })),
+      h('button', {
+        class: 'btn btn-sm', attrs: { type: 'button', 'aria-label': '将所选项目移动到…', title: getShortcutBinding('moveSelected') ? formatShortcut(getShortcutBinding('moveSelected')) : null },
+        on: { click: () => onMove(nodes) },
+      }, raw(icon('move', 13)), h('span', { class: 'sel-action-label', text: '移动到…' })),
+      h('button', {
+        class: 'btn btn-sm sel-delete', attrs: { type: 'button', 'aria-label': '删除所选项目' },
+        on: { click: () => onDelete(nodes) },
+      }, raw(icon('trash', 13)), h('span', { class: 'sel-action-label', text: '删除' })),
+    ];
+
+  return h('div', { class: 'sel-bar lg-glass', attrs: { role: 'region', 'aria-label': '批量操作' } },
+    status,
+    ...actions,
+    h('span', { class: 'push' }),
+    h('button', {
+      class: 'icon-btn', attrs: { type: 'button', 'aria-label': '取消选择' }, html: icon('x', 14),
+      on: { click: onClear },
+    }),
+  );
+}
+
+/**
+ * Mobile iOS 26/27 floating bottom Tab Bar + independent Search circle.
+ * Includes a spring-animated translucent selection droplet.
+ */
+export function createMobileDock({ onNavigate, onSearch }) {
+  const droplet = h('span', { class: 'lg-droplet', attrs: { 'aria-hidden': 'true' } });
+  const tabEls = MOBILE_TABS.map((tab) => h('button', {
+    class: 'mobile-tab',
+    attrs: { type: 'button', 'data-tab': tab.key },
+    on: { click: () => onNavigate(tab.path) },
+  }, raw(icon(tab.icon, 20)), h('span', { text: tab.label })));
+
+  const tabbar = h('nav', {
+    class: 'mobile-tabbar lg-glass',
+    attrs: { 'aria-label': '底部标签页' },
+  }, droplet, ...tabEls);
+
+  const searchBtn = h('button', {
+    class: 'mobile-search-btn lg-glass lg-pressable',
+    attrs: { type: 'button', 'aria-label': '搜索文件' },
+    html: icon('search', 20),
+    on: { click: onSearch },
+  });
+
+  const dock = h('div', { class: 'mobile-dock' }, tabbar, searchBtn);
+
+  const leftSpring = createSpring({ value: 4 }, { duration: 0.42, bounce: 0.25 });
+  const widthSpring = createSpring({ value: 64 }, { duration: 0.42, bounce: 0.2 });
+
+  const syncDropletStyle = () => {
+    droplet.style.transform = 'translateX(' + (leftSpring.x - 4).toFixed(2) + 'px)';
+    droplet.style.width = Math.max(40, widthSpring.x).toFixed(2) + 'px';
+  };
+  leftSpring.on(syncDropletStyle);
+  widthSpring.on(syncDropletStyle);
+
+  function positionDroplet(index, immediate) {
+    const target = tabEls[index];
+    if (!target || !tabbar.isConnected) return;
+    const x = target.offsetLeft || 4;
+    const w = target.offsetWidth || 64;
+    if (!w) return;
+    if (immediate || reducedMotion) {
+      leftSpring.to(x, { duration: 0.01, bounce: 0 });
+      widthSpring.to(w, { duration: 0.01, bounce: 0 });
+    } else {
+      leftSpring.to(x);
+      widthSpring.to(w);
+    }
+  }
+
+  let currentIdx = 0;
+
+  return {
+    el: dock,
+    update(route) {
+      const routeName = route && route.name ? route.name : 'drive';
+      const isSearch = routeName === 'search';
+      searchBtn.setAttribute('aria-current', isSearch ? 'page' : 'false');
+      const idx = MOBILE_TABS.findIndex((t) => t.key === routeName);
+      const activeIdx = idx >= 0 ? idx : 0;
+      tabEls.forEach((btn, i) => {
+        btn.setAttribute('aria-current', !isSearch && i === activeIdx ? 'page' : 'false');
+      });
+      droplet.hidden = isSearch;
+      if (!isSearch) {
+        const firstPaint = currentIdx === activeIdx && !droplet.style.width;
+        currentIdx = activeIdx;
+        if (typeof requestAnimationFrame === 'function') {
+          requestAnimationFrame(() => positionDroplet(activeIdx, firstPaint));
+        } else {
+          positionDroplet(activeIdx, true);
+        }
+      }
+    },
+    setCondensed(condensed) {
+      dock.classList.toggle('is-condensed', Boolean(condensed));
+    },
+  };
+}
+
+/**
+ * Attaches iOS 27 scroll-edge luminance/scrim transitions and mobile dock
+ * condensation to the main view scroller.
+ */
+export function bindScrollChrome(viewEl, mainEl, dock) {
+  if (!viewEl || !mainEl) return;
+  let lastY = 0;
+  const topEdge = mainEl.querySelector('.lg-scroll-edge-top');
+  viewEl.addEventListener('scroll', () => {
+    const y = viewEl.scrollTop || 0;
+    const scrolled = y > 4;
+    mainEl.classList.toggle('is-scrolled', scrolled);
+    if (topEdge && topEdge.style) {
+      topEdge.style.opacity = String(Math.min(1, y / 24).toFixed(3));
+    }
+    for (const pill of mainEl.querySelectorAll('.topbar .lg-glass')) {
+      pill.classList.toggle('lg-scrolled', scrolled);
+    }
+    if (dock) {
+      if (y > 48 && y > lastY + 8) dock.setCondensed(true);
+      else if (y < lastY - 8 || y <= 16) dock.setCondensed(false);
+    }
+    lastY = y;
+  }, { passive: true });
+}
