@@ -26,7 +26,9 @@ export function visibleNodes() {
   if (state.serverSorted && route.name !== 'search') return route.name === 'trash' ? state.trash : state.nodes;
   if (route.name === 'trash') return sortNodes(state.trash, state.sortKey, state.sortDir);
   if (route.name === 'starred') return sortNodes(state.nodes.filter((node) => node.starred), state.sortKey, state.sortDir);
-  if (route.name === 'search') return state.searchResults || [];
+  // Search returns ranked pages. The list/grid sort those hits locally, and
+  // Shift ranges and the gallery must walk that same order, not the API order.
+  if (route.name === 'search') return sortNodes(state.searchResults || [], state.sortKey, state.sortDir);
   const children = session.index.children.get(route.folderId || 'root') || [];
   return sortNodes(children, state.sortKey, state.sortDir);
 }

@@ -44,7 +44,7 @@
 
 /* The stage is exactly the leftover height between header, picture and the
  * zoom row; it must never be allowed to grow with its content. */
-.photo-viewer .preview-stage{min-height:0;background:var(--bg)}
+.photo-viewer .preview-stage{position:relative;min-height:0;background:var(--bg)}
 
 /* ── the picture box ─────────────────────────────────────────────
  * One track per axis, each `minmax(0,1fr)`: the track is the frame's real box
@@ -88,25 +88,204 @@
   filter:blur(28px) saturate(1.05);
 }
 
-/* ── chrome: one quiet title row, one compact action row ───────── */
-/* Height is left to app.css: 44px on a desktop, the taller two-line head on a
- * phone (56px). Only the horizontal padding and the flat surface are set here. */
+/* ── chrome: iOS 27 floating Liquid Glass islands ──────────────── */
 .photo-viewer .drawer-head{
-  padding-left:max(14px,env(safe-area-inset-left));
-  padding-right:max(8px,env(safe-area-inset-right));
-  background:rgba(28,28,30,.72);
-  -webkit-backdrop-filter:blur(12px) saturate(1.5);
-  backdrop-filter:blur(12px) saturate(1.5);
-  border-bottom:.5px solid rgba(255,255,255,.14);
+  height:auto;
+  min-height:56px;
+  padding:max(10px,env(safe-area-inset-top)) max(14px,env(safe-area-inset-right)) 6px max(14px,env(safe-area-inset-left));
+  gap:10px;
+  background:transparent;
+  -webkit-backdrop-filter:none;
+  backdrop-filter:none;
+  border-bottom:0;
+  transition:opacity var(--duration-fast) var(--ease-standard),transform var(--duration-base) var(--ease-spring-snappy);
 }
-.photo-viewer .drawer-head h2{flex:1 1 auto}
-.photo-viewer .drawer-head .sub{color:var(--text-faint)}
+.photo-viewer .photo-title-pill{
+  flex:0 1 auto;
+  margin-right:auto;
+  max-width:min(58vw,460px);
+  height:40px;
+  padding:0 14px;
+  align-items:center;
+  border-radius:var(--radius-pill);
+  --lg-radius:var(--radius-pill);
+  color:var(--text);
+}
+.photo-viewer .drawer-head .sub{color:var(--text-muted)}
+.photo-viewer .preview-head-group{
+  display:inline-flex;
+  align-items:center;
+  gap:2px;
+  flex:0 0 auto;
+  height:40px;
+  padding:0 4px;
+  border-radius:var(--radius-pill);
+  --lg-radius:var(--radius-pill);
+}
+.photo-viewer .preview-head-group .icon-btn{
+  width:32px;
+  height:32px;
+  color:var(--text);
+}
+.photo-viewer .preview-head-group .icon-btn:hover:not([aria-disabled="true"]){
+  background:var(--lg-droplet);
+}
+.photo-viewer .preview-close-btn{
+  width:40px;
+  height:40px;
+  min-width:40px;
+  min-height:40px;
+  flex:0 0 40px;
+  border-radius:var(--radius-pill);
+  --lg-radius:var(--radius-pill);
+  color:var(--text);
+}
+
 .photo-viewer .drawer-foot{
-  padding:8px max(14px,env(safe-area-inset-right)) max(8px,env(safe-area-inset-bottom)) max(14px,env(safe-area-inset-left));
-  background:rgba(28,28,30,.72);
-  -webkit-backdrop-filter:blur(12px) saturate(1.5);
-  backdrop-filter:blur(12px) saturate(1.5);
-  border-top:.5px solid rgba(255,255,255,.14);
+  padding:6px max(14px,env(safe-area-inset-right)) max(10px,env(safe-area-inset-bottom)) max(14px,env(safe-area-inset-left));
+  gap:10px;
+  background:transparent;
+  -webkit-backdrop-filter:none;
+  backdrop-filter:none;
+  border-top:0;
+  transition:opacity var(--duration-fast) var(--ease-standard),transform var(--duration-base) var(--ease-spring-snappy);
+}
+.photo-viewer .preview-foot-group,
+.photo-viewer .preview-foot-info{
+  display:inline-flex;
+  align-items:center;
+  gap:2px;
+  height:40px;
+  padding:0 4px;
+  border-radius:var(--radius-pill);
+  --lg-radius:var(--radius-pill);
+}
+.photo-viewer .preview-foot-group .btn,
+.photo-viewer .preview-foot-info .btn{
+  height:32px;
+  padding:0 12px;
+  border-radius:var(--radius-pill);
+  background:transparent;
+  border-color:transparent;
+  color:var(--text);
+}
+.photo-viewer .preview-foot-group .btn:hover,
+.photo-viewer .preview-foot-info .btn:hover{
+  background:var(--lg-droplet);
+  border-color:transparent;
+}
+.photo-viewer .preview-foot-info .preview-file-meta{
+  padding-left:10px;
+  padding-right:4px;
+}
+
+.photo-viewer.is-chrome-hidden .drawer-head,
+.photo-viewer.is-chrome-hidden .drawer-foot,
+.photo-viewer.is-chrome-hidden .preview-zoom,
+.photo-viewer.is-chrome-hidden .preview-stage-step{
+  opacity:0;
+  pointer-events:none;
+}
+
+@media (max-width:880px){
+  .photo-viewer .drawer-head{
+    padding:max(8px,env(safe-area-inset-top)) max(10px,env(safe-area-inset-right)) 6px max(10px,env(safe-area-inset-left));
+    gap:6px;
+  }
+  .photo-viewer .photo-title-pill{
+    min-height:44px;
+    height:auto;
+    padding:4px 12px;
+    max-width:calc(100vw - 196px);
+  }
+  .photo-viewer .preview-head-group{
+    height:44px;
+    padding:0;
+  }
+  .photo-viewer .drawer-head .icon-btn{
+    width:44px;
+    height:44px;
+    min-width:44px;
+    min-height:44px;
+  }
+  .photo-viewer .drawer-foot{
+    padding:6px max(10px,env(safe-area-inset-right)) max(10px,env(safe-area-inset-bottom)) max(10px,env(safe-area-inset-left));
+    gap:6px;
+  }
+  .photo-viewer .preview-foot-group,
+  .photo-viewer .preview-foot-info{
+    min-height:44px;
+    height:auto;
+  }
+  .photo-viewer .preview-foot-group .btn,
+  .photo-viewer .preview-foot-info .btn{
+    min-height:36px;
+    padding:0 10px;
+  }
+}
+
+/* ── floating Liquid Glass zoom capsule & on-canvas gallery arrows ── */
+.photo-viewer .preview-zoom{
+  position:absolute;
+  left:50%;
+  bottom:14px;
+  transform:translateX(-50%);
+  z-index:3;
+  width:max-content;
+  max-width:calc(100% - 16px);
+  flex-wrap:nowrap;
+  gap:4px;
+  padding:5px 8px;
+  border:0;
+  border-radius:var(--radius-pill);
+  --lg-radius:var(--radius-pill);
+}
+.photo-viewer .preview-zoom .btn{
+  border-radius:var(--radius-pill);
+  background:transparent;
+  border-color:transparent;
+  color:var(--text);
+}
+.photo-viewer .preview-zoom .btn:hover:not(.is-disabled){
+  background:var(--lg-droplet);
+}
+.photo-viewer .preview-zoom .zoom-value{
+  color:var(--text-secondary);
+  padding-right:4px;
+}
+
+.preview-stage-step{
+  position:absolute;
+  top:50%;
+  transform:translateY(-50%);
+  z-index:3;
+  width:44px;
+  height:44px;
+  padding:0;
+  display:grid;
+  place-items:center;
+  border-radius:var(--radius-pill);
+  --lg-radius:var(--radius-pill);
+  color:var(--text);
+  opacity:.72;
+  transition:opacity var(--duration-fast) var(--ease-standard),transform var(--duration-fast) var(--ease-spring-snappy);
+}
+.preview-stage-step.is-prev{left:16px}
+.preview-stage-step.is-next{right:16px}
+.preview-stage-step:hover,
+.preview-stage-step:focus-visible{opacity:1}
+.preview-stage-step[hidden],
+.preview-stage.is-zoomed .preview-stage-step{display:none}
+
+@media (max-width:720px){
+  .preview-stage-step{display:none}
+}
+@media (pointer:coarse){
+  .preview-stage-step{display:none}
+}
+
+@media (max-width:880px){
+  .photo-viewer .preview-stage:has(.preview-gesture-hint:not([hidden])) .preview-zoom{bottom:40px}
 }
 
 /* ── short viewports ─────────────────────────────────────────────
@@ -118,11 +297,14 @@
  */
 @media (max-height:560px){
   .photo-viewer .preview-gesture-hint{display:none}
-  .photo-viewer .preview-zoom{padding:4px 10px;flex-wrap:nowrap}
+  .photo-viewer .preview-zoom{bottom:8px;padding:4px 8px;flex-wrap:nowrap}
+  .photo-viewer .drawer-head{
+    min-height:48px;
+    padding:4px max(10px,env(safe-area-inset-right)) 4px max(10px,env(safe-area-inset-left));
+  }
   .photo-viewer .drawer-foot{
     flex-wrap:nowrap;
-    padding-top:6px;
-    padding-bottom:max(6px,env(safe-area-inset-bottom));
+    padding:4px max(10px,env(safe-area-inset-right)) max(4px,env(safe-area-inset-bottom)) max(10px,env(safe-area-inset-left));
     overflow-x:auto;
     scrollbar-width:none;
   }

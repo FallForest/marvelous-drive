@@ -14,7 +14,7 @@ import { queueIndex as indexNode } from '../ops/index-jobs.js'
 import { dropVersions } from '../versions.js'
 import {
   childrenCount, createNode, getNode, nodeJson, normalizeName, pathTo, requireNode,
-  restoreNode, subtreeIds, trashNode, uniqueName, updateNode, upsertFile,
+  restoreNode, subtreeIds, trashDuplicateNode, trashNode, uniqueName, updateNode, upsertFile,
 } from '../nodes.js'
 
 /**
@@ -616,17 +616,28 @@ export function registerNodeRoutes(router) {
     sendJson(ctx.res, 200, { node: nodeJson(row) })
   })
 
-  router.delete('/api/v1/nodes/:id', async (ctx) => {
-    const user = userFromRequest(ctx.req, ctx.url)
-    const ids = trashNode(user.id, ctx.params.id)
-    const trashed = getNode(user.id, ctx.params.id)
+  function finishTrash(ctx, userId, ids) {
+    const trashed = getNode(userId, ctx.params.id)
     for (const nodeId of ids) removeFromIndex(nodeId)
-    recordAudit(user.id, 'trash', {
+    recordAudit(userId, 'trash', {
       nodeId: ctx.params.id,
       detail: trashed ? trashed.name + (ids.length > 1 ? '（含 ' + (ids.length - 1) + ' 个子项）' : '') : null,
       ip: ctx.ip,
     })
     sendJson(ctx.res, 200, { ok: true, trashed: ids.length })
+  }
+
+  router.delete('/api/v1/nodes/:id', async (ctx) => {
+    const user = userFromRequest(ctx.req, ctx.url)
+    finishTrash(ctx, user.id, trashNode(user.id, ctx.params.id))
+  })
+
+  // A separate action lets an older server fail closed instead of treating an
+  // unknown duplicate precondition on DELETE as an unconditional deletion.
+  router.post('/api/v1/nodes/:id/trash-duplicate', async (ctx) => {
+    const user = userFromRequest(ctx.req, ctx.url)
+    const input = await ctx.json()
+    finishTrash(ctx, user.id, trashDuplicateNode(user.id, ctx.params.id, input || {}))
   })
 
   router.post('/api/v1/nodes/:id/restore', async (ctx) => {

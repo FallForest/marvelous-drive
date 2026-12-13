@@ -13,8 +13,10 @@
  * unfiltered page.
  */
 
-import { h } from './dom.js';
+import { h, raw } from './dom.js';
+import { icon } from './format.js';
 import { renderSelect } from './select.js';
+import { createSearchClearControl } from './search-clear.js';
 import { isTrashDeletedWithin, routePath } from './state.js';
 
 /** Keep in step with the server's TRASH_QUERY_MAX; the field enforces it too. */
@@ -202,6 +204,14 @@ export function renderTrashFilter(ctx) {
     attrs: { 'aria-label': '搜索回收站中的名称' },
     style: CONTROL_STYLE,
   });
+  const clearControl = createSearchClearControl(input, {ariaLabel: '清空搜索内容'});
+  input.addEventListener('input', clearControl.sync);
+
+  const searchWrap = h('div', { class: 'search-field' },
+    raw(icon('search', 14)),
+    input,
+    clearControl.button,
+  );
 
   // The app's own dropdown in place of <select>: same `name`, same `.value`,
   // same `change` event, so the filter path below and the shell's "refocus the
@@ -234,7 +244,7 @@ export function renderTrashFilter(ctx) {
   },
     h('label', { class: 'field', style: FIELD_STYLE + ';flex:1 1 180px' },
       h('span', { class: 'field-label' }, '搜索名称'),
-      input,
+      searchWrap,
     ),
     h('label', { class: 'field', style: FIELD_STYLE + ';flex:0 1 130px' },
       h('span', { class: 'field-label' }, '类型'),

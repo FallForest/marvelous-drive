@@ -143,7 +143,7 @@ export function createQueuePanel(options) {
     visible = true;
     panel.removeAttribute('hidden');
     launcher.setAttribute('hidden', 'hidden');
-    launcher.setAttribute('aria-expanded', 'false');
+    launcher.setAttribute('aria-expanded', 'true');
     collapseBtn.setAttribute('aria-expanded', 'true');
   }
 
@@ -151,12 +151,16 @@ export function createQueuePanel(options) {
     if (!visible) return;
     visible = false;
     panel.setAttribute('hidden', 'hidden');
+    launcher.setAttribute('aria-expanded', 'false');
+    collapseBtn.setAttribute('aria-expanded', 'false');
   }
 
   /** User-facing expand: clears the fold so future tasks keep the panel open. */
   function show() {
+    const fromLauncher = collapsed && document.activeElement === launcher;
     collapsed = false;
     open();
+    if (fromLauncher) collapseBtn.focus?.({ preventScroll: true });
   }
 
   /** User-facing fold: hide the panel, keep the launcher. */
@@ -164,9 +168,7 @@ export function createQueuePanel(options) {
     collapsed = true;
     close();
     launcher.removeAttribute('hidden');
-    launcher.setAttribute('aria-expanded', 'true');
-    collapseBtn.setAttribute('aria-expanded', 'false');
-    collapseBtn.focus?.({ preventScroll: true });
+    launcher.focus?.({ preventScroll: true });
   }
 
   function hide() {
@@ -232,7 +234,6 @@ export function createQueuePanel(options) {
     if (collapsed) {
       close();
       launcher.removeAttribute('hidden');
-      launcher.setAttribute('aria-expanded', 'true');
     } else {
       open();
     }
@@ -384,12 +385,19 @@ export function createQueuePanel(options) {
     const canRetry = live && (state === 'error' || state === 'canceled');
     const canResume = live && state === 'paused';
     const canPause = live && (state === 'uploading' || state === 'hashing' || state === 'finalizing' || state === 'queued');
-    const canCancel = live && state !== 'done' && state !== 'error' && state !== 'canceled' && state !== 'paused';
+    const canCancel = canPause || canResume;
+    const focused = document.activeElement;
     show(entry.retryBtn, canRetry);
     show(entry.resumeBtn, canResume);
     show(entry.pauseBtn, canPause);
     show(entry.cancelBtn, canCancel);
     entry.actions.hidden = !(canRetry || canResume || canPause || canCancel);
+    // When one control replaces another, keep the keyboard on this row.
+    // Background progress must never pull focus from elsewhere on the page.
+    if (visible && focused && entry.actions.contains(focused) && focused.hasAttribute('hidden')) {
+      const next = canResume ? entry.resumeBtn : canPause ? entry.pauseBtn : canRetry ? entry.retryBtn : collapseBtn;
+      next.focus?.({ preventScroll: true });
+    }
     announce(entry, status);
   }
 
@@ -470,15 +478,16 @@ export function createQueuePanel(options) {
       class: 'qbar',
       attrs: { role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': '0', 'aria-label': '可继续上传：' + (session.name || '') },
     }, bar);
+    let checking = false;
     const resumeBtn = h('button', {
       class: 'icon-btn', attrs: { type: 'button', 'aria-label': '继续 ' + (session.name || ''), title: '继续' },
       html: playIcon(11),
-      on: { click: () => { if (typeof item.onResume === 'function') item.onResume(); } },
+      on: { click: () => { void resume(); } },
     });
     const discardBtn = h('button', {
       class: 'icon-btn', attrs: { type: 'button', 'aria-label': '放弃 ' + (session.name || ''), title: '放弃' },
       html: icon('x', 11),
-      on: { click: () => { if (typeof item.onDiscard === 'function') item.onDiscard(); } },
+      on: { click: () => { if (!checking && typeof item.onDiscard === 'function') item.onDiscard(); } },
     });
     const actions = h('span', { class: 'qactions' }, resumeBtn, discardBtn);
     const row = h('div', { class: 'qitem is-resumable', dataset: { id: key } }, main, actions, progress);
@@ -488,7 +497,30 @@ export function createQueuePanel(options) {
     progress.setAttribute('aria-valuenow', String(pct));
     state.textContent = '可继续';
     const label = item.label && String(item.label).replace(/^可继续\s*·?\s*/, '');
-    detail.textContent = label || (pct ? '已传 ' + pct + '%' : '选择文件后可继续');
+    const resumeDetail = label || (pct ? '已传 ' + pct + '%' : '选择文件后可继续');
+    detail.textContent = resumeDetail;
+
+    async function resume() {
+      if (checking || typeof item.onResume !== 'function') return;
+      checking = true;
+      row.setAttribute('aria-busy', 'true');
+      resumeBtn.setAttribute('aria-disabled', 'true');
+      discardBtn.setAttribute('aria-disabled', 'true');
+      detail.textContent = '正在核对本地文件…';
+      let failure = false;
+      try {
+        await item.onResume();
+      } catch {
+        failure = true;
+      } finally {
+        checking = false;
+        row.removeAttribute('aria-busy');
+        resumeBtn.removeAttribute('aria-disabled');
+        discardBtn.removeAttribute('aria-disabled');
+        detail.textContent = failure ? '无法继续，请重试' : resumeDetail;
+      }
+    }
+
     // Not history: a history row is something that ended. This one is pending,
     // so it must keep the panel open and be counted in the header.
     const entry = {

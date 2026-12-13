@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { reusableShareUrl, shareUrlOf } from '../lib/actions.js'
+import { findReusableShare } from '../lib/actions.js'
+import { shareAbsoluteUrl } from '../lib/share-edit.js'
 import { conflictingNames, existingFileNames, existingFilesIn } from '../lib/uploads.js'
 import { trashRetentionClause, trashRetentionNote } from '../lib/files.js'
 
@@ -22,53 +23,61 @@ globalThis.window = { location: { origin: 'http://localhost' } }
 
 const share = (extra) => ({ token: 'tok', url: '/s/tok', permission: 'downloader', hasPassword: false, ...extra })
 
-describe('reusableShareUrl (UI03)', () => {
-  it('reuses a live downloader link instead of creating another', () => {
-    assert.equal(reusableShareUrl([share()], Date.now()), 'http://localhost/s/tok')
+describe('findReusableShare (UI03)', () => {
+  it('keeps the ID and restrictions of a live downloader link with its URL', () => {
+    const link = share({ id: 'existing-link', expiresAt: '2030-01-01T00:00:00.000Z', maxDownloads: 3, downloads: 2 })
+    assert.deepEqual(findReusableShare([link], Date.parse('2026-01-01T00:00:00.000Z')), {
+      share: link, url: 'http://localhost/s/tok',
+    })
   })
 
   it('ignores links that are not downloader links', () => {
-    assert.equal(reusableShareUrl([share({ permission: 'viewer' })], Date.now()), '')
+    assert.equal(findReusableShare([share({ permission: 'viewer' })]), null)
   })
 
   it('ignores a password-protected link, which the copier could not open', () => {
-    assert.equal(reusableShareUrl([share({ hasPassword: true })], Date.now()), '')
+    assert.equal(findReusableShare([share({ hasPassword: true })]), null)
   })
 
   it('ignores an expired link', () => {
     const expired = share({ expiresAt: '2020-01-01T00:00:00.000Z' })
-    assert.equal(reusableShareUrl([expired], Date.parse('2026-01-01T00:00:00.000Z')), '')
+    assert.equal(findReusableShare([expired], Date.parse('2026-01-01T00:00:00.000Z')), null)
     const future = share({ expiresAt: '2030-01-01T00:00:00.000Z' })
-    assert.equal(reusableShareUrl([future], Date.parse('2026-01-01T00:00:00.000Z')), 'http://localhost/s/tok')
+    assert.equal(findReusableShare([future], Date.parse('2026-01-01T00:00:00.000Z')).url, 'http://localhost/s/tok')
   })
 
   it('ignores a link that has spent its download budget', () => {
-    assert.equal(reusableShareUrl([share({ maxDownloads: 3, downloads: 3 })], Date.now()), '')
-    assert.equal(reusableShareUrl([share({ maxDownloads: 3, downloads: 2 })], Date.now()), 'http://localhost/s/tok')
+    assert.equal(findReusableShare([share({ maxDownloads: 3, downloads: 3 })]), null)
+    assert.equal(findReusableShare([share({ maxDownloads: 3, downloads: 2 })]).url, 'http://localhost/s/tok')
   })
 
   it('picks the first usable link out of a mixed list', () => {
     const list = [share({ token: 'old', hasPassword: true }), share({ token: 'good', url: '/s/good' })]
-    assert.equal(reusableShareUrl(list, Date.now()), 'http://localhost/s/good')
+    assert.equal(findReusableShare(list).url, 'http://localhost/s/good')
   })
 
-  it('answers empty for no candidates at all', () => {
-    assert.equal(reusableShareUrl([], Date.now()), '')
-    assert.equal(reusableShareUrl(null, Date.now()), '')
+  it('rejects a link without a destination or whose source is trashed', () => {
+    assert.equal(findReusableShare([share({ url: null, token: null })]), null)
+    assert.equal(findReusableShare([share({ node: { deletedAt: '2026-01-01T00:00:00.000Z' } })]), null)
+  })
+
+  it('answers null for no candidates at all', () => {
+    assert.equal(findReusableShare([]), null)
+    assert.equal(findReusableShare(null), null)
   })
 })
 
-describe('shareUrlOf (UI03)', () => {
+describe('shareAbsoluteUrl (UI03)', () => {
   it('keeps an absolute url untouched', () => {
-    assert.equal(shareUrlOf({ url: 'https://drive.example/s/x' }), 'https://drive.example/s/x')
+    assert.equal(shareAbsoluteUrl({ url: 'https://drive.example/s/x' }), 'https://drive.example/s/x')
   })
 
   it('rebuilds the origin for a relative url', () => {
-    assert.equal(shareUrlOf({ url: '/s/x' }), 'http://localhost/s/x')
+    assert.equal(shareAbsoluteUrl({ url: '/s/x' }), 'http://localhost/s/x')
   })
 
   it('falls back to the token when the server sends no url', () => {
-    assert.equal(shareUrlOf({ token: 'abc' }), 'http://localhost/s/abc')
+    assert.equal(shareAbsoluteUrl({ token: 'abc' }), 'http://localhost/s/abc')
   })
 })
 

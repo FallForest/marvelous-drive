@@ -16,11 +16,12 @@
  * Files are classified by BOTH signals because neither is reliable alone: a
  * `.heic` from an iPhone is stored as octet-stream but is still an image, while
  * a `report.pdf` uploaded as `application/pdf` is a PDF regardless of its name.
- * `folder` is a node kind, not a file type; `other` is the complement of every
- * file entry here, computed below rather than written out twice.
+ * `file` and `folder` are node kinds; `other` is the complement of the specific
+ * file types here, computed below rather than written out twice.
  */
 const SEARCH_KINDS = Object.freeze({
   folder: { nodeKind: 'folder' },
+  file: { nodeKind: 'file' },
   image: {
     mimes: ['image/'],
     extensions: ['png', 'jpg', 'jpeg', 'jpe', 'jfif', 'gif', 'webp', 'avif', 'bmp', 'ico', 'svg', 'svgz', 'heic', 'heif', 'tif', 'tiff', 'jxl', 'psd'],
@@ -143,7 +144,7 @@ function kindCondition(kind) {
     return { sql: "(n.kind = 'file' AND " + described.sql + ')', params: described.params }
   }
   const classified = SEARCH_KIND_NAMES
-    .filter((name) => name !== 'folder' && name !== 'other')
+    .filter((name) => !SEARCH_KINDS[name].nodeKind && name !== 'other')
     .map((name) => describeKind(SEARCH_KINDS[name]))
   return {
     sql: "(n.kind = 'file' AND NOT (" + classified.map((entry) => entry.sql).join(' OR ') + '))',

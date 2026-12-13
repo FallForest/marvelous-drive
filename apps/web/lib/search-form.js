@@ -2,6 +2,7 @@ import {h, raw} from './dom.js';
 import {icon} from './format.js';
 import {routePath, ancestorPath} from './state.js';
 import {renderSelect} from './select.js';
+import {createSearchClearControl} from './search-clear.js';
 import {createMorph, menuFrame, mountGlass, reducedMotion, unmountGlass} from '../ui/liquid-glass.js';
 
 const KIND_OPTIONS = [
@@ -269,7 +270,7 @@ function renderDatePicker({ name, value, label }) {
 }
 
 function field(label, control) {
-  const isSearch = !!(control && control.type === 'search');
+  const isSearch = !!(control && (control.type === 'search' || control.classList?.contains('search-field')));
   return h(
     'label',
     {class: 'field', style: isSearch ? `${FIELD_STYLE};flex-basis:100%` : FIELD_STYLE},
@@ -309,6 +310,14 @@ export function renderSearchForm(ctx) {
     autocomplete: 'off',
     style: CONTROL_STYLE,
   });
+  const clearQueryControl = createSearchClearControl(queryInput, {ariaLabel: '清空关键词'});
+  queryInput.addEventListener('input', clearQueryControl.sync);
+
+  const queryField = h('div', { class: 'search-field' },
+    raw(icon('search', 14)),
+    queryInput,
+    clearQueryControl.button,
+  );
 
   // The app's own dropdown, not a <select>: the OS paints that popup, and this
   // form sits on the darkest surface in the app. `name` and `.value` keep the
@@ -367,7 +376,7 @@ export function renderSearchForm(ctx) {
   const form = h(
     'form',
     {class: 'search-form', role: 'search', style: FORM_STYLE},
-    field('关键词', queryInput),
+    field('关键词', queryField),
     field('文件夹', folderSelect),
     field('文件类型', kindSelect),
     field('更新于之后', updatedAfterInput),

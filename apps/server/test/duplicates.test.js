@@ -187,3 +187,58 @@ describe('GET /api/v1/storage/duplicates', () => {
     assert.deepEqual(response.json, { groups: [], totalWastedBytes: 0, groupCount: 0 })
   })
 })
+
+describe('POST /api/v1/nodes/:id/trash-duplicate', () => {
+  const drop = (target, keeper, expectedHash) => api('POST', '/api/v1/nodes/' + target.id + '/trash-duplicate',
+    auth({ body: { keeperId: keeper.id, expectedHash } }))
+  const change = (node, body) => api('PUT', '/api/v1/files/' + node.id + '/content',
+    auth({ body, raw: true, headers: { 'content-type': 'text/plain' } }))
+  const node = async (id) => (await api('GET', '/api/v1/nodes/' + id, auth())).json.node
+
+  it('skips a changed candidate, but trashes an unchanged duplicate and can restore it', async () => {
+    const text = 'duplicate cleanup candidate fixture'
+    const keeper = await upload('cleanup-keeper.txt', text)
+    const revised = await upload('cleanup-edited.txt', text)
+    const spare = await upload('cleanup-spare.txt', text)
+    const expectedHash = keeper.blobHash
+    assert.equal((await change(revised, 'now a different and unique working copy')).status, 200)
+
+    const stale = await drop(revised, keeper, expectedHash)
+    assert.equal(stale.status, 409, stale.text)
+    assert.equal(stale.json.error.code, 'DUPLICATE_CHANGED')
+    assert.equal((await node(revised.id)).deletedAt, null)
+    assert.equal((await node(keeper.id)).deletedAt, null)
+    assert.equal((await api('GET', '/api/v1/files/' + revised.id + '/content', auth())).text,
+      'now a different and unique working copy')
+
+    const cleaned = await drop(spare, keeper, expectedHash)
+    assert.equal(cleaned.status, 200, cleaned.text)
+    assert.deepEqual(cleaned.json, { ok: true, trashed: 1 })
+    assert.ok((await node(spare.id)).deletedAt)
+    const restored = await api('POST', '/api/v1/nodes/' + spare.id + '/restore', auth())
+    assert.equal(restored.status, 200, restored.text)
+    assert.equal((await node(spare.id)).deletedAt, null)
+    assert.equal((await api('GET', '/api/v1/files/' + spare.id + '/content', auth())).text, text)
+  })
+
+  it('leaves the remaining original live if the confirmed keeper changes or is trashed', async () => {
+    const text = 'duplicate cleanup keeper fixture'
+    const keeper = await upload('protected-keeper.txt', text)
+    const spare = await upload('protected-spare.txt', text)
+    assert.equal((await change(keeper, 'keeper no longer matches')).status, 200)
+    assert.equal((await drop(spare, keeper, keeper.blobHash)).json.error.code, 'DUPLICATE_CHANGED')
+    assert.equal((await node(spare.id)).deletedAt, null)
+
+    assert.equal((await change(keeper, text)).status, 200)
+    assert.equal((await api('DELETE', '/api/v1/nodes/' + keeper.id, auth())).status, 200)
+    assert.equal((await drop(spare, keeper, keeper.blobHash)).json.error.code, 'DUPLICATE_CHANGED')
+    assert.equal((await node(spare.id)).deletedAt, null)
+  })
+
+  it('does not accept a file as its own distinct keeper', async () => {
+    const one = await upload('self-keeper.txt', 'self-keeper fixture')
+    const response = await drop(one, one, one.blobHash)
+    assert.equal(response.status, 400, response.text)
+    assert.equal((await node(one.id)).deletedAt, null)
+  })
+})

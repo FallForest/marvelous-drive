@@ -375,6 +375,12 @@ describe('liquid-glass stylesheet architecture', () => {
     assert.ok(nav.includes('rgba(255,255,255,.14)'))
     assert.ok(nav.includes('rgba(0,0,0,.08)'))
   })
+  it('stretches grid rows uniformly and keeps folder card media slot consistent with or without cover', () => {
+    const appCss = readFileSync(new URL('../styles/app.css', import.meta.url), 'utf8')
+    assert.ok(appCss.includes('align-items:stretch'))
+    assert.equal(/\.grid-folders\s*\{/.test(appCss), false)
+    assert.equal(/\.gcard\.is-folder\.has-cover\s*\{/.test(appCss), false)
+  })
   it('renders SearchField clear button in sidebar', () => {
     withFakeEnv(() => {
       const aside = renderSidebar({
@@ -410,5 +416,38 @@ describe('liquid-glass stylesheet architecture', () => {
       wrap.value = ''
       assert.equal(wrap.value, '')
     })
+  })
+  it('adapts preview viewer chrome to Light mode and wires floating glass controls', () => {
+    const photoCss = readFileSync(new URL('../styles/photo-viewer.css', import.meta.url), 'utf8')
+    assert.ok(photoCss.includes('background:transparent'))
+    const appCss = readFileSync(new URL('../styles/app.css', import.meta.url), 'utf8')
+    assert.ok(appCss.includes(':root[data-theme="light"] .reader-viewer .drawer-head'))
+    assert.ok(appCss.includes('.reader-viewer .preview-frame{') && appCss.includes('border-radius:0'))
+    const previewJs = readFileSync(new URL('../lib/preview.js', import.meta.url), 'utf8')
+    assert.ok(previewJs.includes("'preview-zoom lg-glass'"))
+    assert.ok(previewJs.includes("'新标签页打开'"))
+    assert.ok(previewJs.includes("'复制文本'"))
+  })
+  it('splits selection bar, uses floating glass islands in photo viewer, and removes 4-sided field borders', () => {
+    const chromeJs = readFileSync(new URL('../ui/chrome.js', import.meta.url), 'utf8')
+    assert.ok(chromeJs.includes('sel-pill sel-status lg-glass'))
+    assert.ok(chromeJs.includes('sel-pill sel-actions lg-glass'))
+    assert.ok(chromeJs.includes('sel-pill sel-danger lg-glass'))
+    assert.ok(chromeJs.includes('sel-close lg-glass lg-pressable'))
+
+    const photoCss = readFileSync(new URL('../styles/photo-viewer.css', import.meta.url), 'utf8')
+    assert.ok(photoCss.includes('.photo-viewer .photo-title-pill'))
+    assert.ok(photoCss.includes('.photo-viewer .preview-head-group'))
+    assert.ok(photoCss.includes('.photo-viewer .preview-close-btn'))
+    assert.ok(photoCss.includes('.photo-viewer.is-chrome-hidden'))
+
+    const componentsCss = readFileSync(new URL('../styles/components.css', import.meta.url), 'utf8')
+    assert.ok(componentsCss.includes('.select.search-select,.select.trash-select,.select.shares-select'))
+    assert.ok(componentsCss.includes('border-radius:var(--radius-pill)'))
+
+    for (const file of ['../lib/shares-view.js', '../lib/trash-filter.js', '../lib/search-form.js']) {
+      const src = readFileSync(new URL(file, import.meta.url), 'utf8')
+      assert.ok(src.includes("'search-field'"), file + ' should render .search-field')
+    }
   })
 })

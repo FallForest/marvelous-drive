@@ -124,6 +124,24 @@ describe('customizable shortcut bindings', () => {
     assert.equal(hasCustomShortcutBindings(), false)
   })
 
+  it('asks before restoring a default that is now assigned to another action', () => {
+    setShortcutBinding('refresh', 'F2', { force: true })
+    const before = storage.get('mdrive-shortcut-bindings')
+    const conflict = resetShortcutBinding('rename')
+    assert.equal(conflict.ok, false)
+    assert.equal(conflict.conflictId, 'refresh')
+    assert.equal(conflict.binding, 'F2')
+    assert.equal(getShortcutBinding('rename'), '')
+    assert.equal(getShortcutBinding('refresh'), 'F2')
+    assert.equal(storage.get('mdrive-shortcut-bindings'), before)
+
+    assert.equal(setShortcutBinding('rename', conflict.binding, { force: true }).ok, true)
+    assert.equal(getShortcutBinding('rename'), 'F2')
+    assert.equal(getShortcutBinding('refresh'), '')
+    assert.equal(matchesShortcut({ key: 'F2' }, 'rename'), true)
+    assert.equal(matchesShortcut({ key: 'F2' }, 'refresh'), false)
+  })
+
   it('matchesShortcut respects single-key toggle for custom single-char keys while keeping chords active', () => {
     setShortcutBinding('refresh', 'K')
     setShortcutBinding('rename', 'Alt+N')

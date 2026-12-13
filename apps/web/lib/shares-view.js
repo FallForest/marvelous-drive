@@ -33,6 +33,7 @@ import { h, raw, mount } from './dom.js';
 import { icon, kindIcon, fileKind, formatDate } from './format.js';
 import { toast, confirmDialog, copyText, withBusy } from './ui.js';
 import { api } from './api.js';
+import { createSearchClearControl } from './search-clear.js';
 import { openShareEditor, shareAbsoluteUrl, shareAvailability, shareSettingsLine } from './share-edit.js';
 import { sharesPagePath } from './route-data.js';
 import { renderSelect } from './select.js';
@@ -370,6 +371,14 @@ function renderSharesFilter(ctx, initial) {
     attrs: { 'aria-label': '按文件名或文件夹名筛选分享链接' },
     style: CONTROL_STYLE,
   });
+  const clearControl = createSearchClearControl(input, {ariaLabel: '清空搜索内容'});
+  input.addEventListener('input', clearControl.sync);
+
+  const searchWrap = h('div', { class: 'search-field' },
+    raw(icon('search', 14)),
+    input,
+    clearControl.button,
+  );
 
   // The design system's dropdown, with the native form contract kept: `name`,
   // `.value` and `change` are what the submit path and the shell's refocus
@@ -392,7 +401,7 @@ function renderSharesFilter(ctx, initial) {
   },
     h('label', { class: 'field', style: FIELD_STYLE + ';flex:1 1 200px' },
       h('span', { class: 'field-label' }, '搜索名称'),
-      input,
+      searchWrap,
     ),
     h('label', { class: 'field', style: FIELD_STYLE + ';flex:0 1 150px' },
       h('span', { class: 'field-label' }, '状态'),

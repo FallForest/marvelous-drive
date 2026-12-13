@@ -20,20 +20,39 @@ proxy and no CORS setup in development.
 
 ## Test
 
-```sh
-node --test apps/server/test/    # HTTP end-to-end: real SQLite, real sockets
-node --test packages/cli/test/   # CLI: args, config, output, mock server
-node --test apps/web/test/       # web logic: state, upload, motion helpers
-```
+From the repository root, these npm scripts use the same test globs as CI
+(including on Windows, where passing a directory to Node 24+ is unreliable):
 
 ```sh
+npm run test:server              # HTTP end-to-end: real SQLite, real sockets
+npm run test:cli                 # CLI: args, config, output, mock server
+npm run test:web                 # web logic: state, upload, motion helpers
+npm run test:scripts             # backup, browser lifecycle and runner isolation
 npm run motion-lint              # static motion rules over apps/web/styles
-npm run motion-check             # the above + a real-browser feel check
 ```
 
-The feel check drives Chrome over the DevTools protocol, so it needs a running
-server (`npm start`) and Chrome or Edge; CI runs only the static half. See
-[UI-MOTION.md](UI-MOTION.md) for the layer model and the ten rules.
+### Disposable API and browser checks
+
+```sh
+npm run browser-checks -- --only smoke                 # API only, no browser needed
+npm run browser-checks -- --only browser-check,feel-check
+npm run browser-checks                                 # smoke + all browser checks
+```
+
+No running server is needed. The runner uses a fresh loopback port, temporary
+SQLite database and local blobs for each sweep, even if you have set
+`MDRIVE_SERVER`, `DRIVE_DATA_DIR` or S3 credentials. Checks in one sweep share
+that server. The runner closes it and removes its data after success or test
+failure. Browser checks need Chrome or Edge; screenshots are kept in
+`.tmp/shots/`. See [UI-MOTION.md](UI-MOTION.md) for the motion rules.
+The full sweep includes `heic-check`, which downloads the upstream HEIC sample
+if not cached. Use `--only` with the local checks above for offline work.
+
+**Checks mutate data.** Only pass `--server URL` to target an already running,
+disposable instance you control. The runner checks its health and never starts
+a replacement. The isolation guarantee applies to the sweep above, **not** to
+standalone commands like `npm run smoke`, `npm run verify` or `npm run motion-check`,
+which may use a running server from the environment or localhost:4400.
 
 Server tests boot the real process through `apps/server/test/helpers.js` on an
 ephemeral port with a throwaway `DRIVE_DATA_DIR`. Nothing is mocked that could be

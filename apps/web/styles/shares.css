@@ -10,6 +10,14 @@
 
 .shares-page{padding:0 0 32px}
 
+/* On this route the sticky toolbar holds plain explanatory text instead
+   of pills. Keep scrolling names and filters from showing through it. */
+.main.is-scrolled:has(.shares-page) .toolbar-default > .dialog-note:only-child{
+  color:var(--nav-label);background:var(--surface);
+  border-radius:var(--radius-xs);
+  box-shadow:0 0 0 6px var(--surface);
+}
+
 .shares-note{
   margin:0 16px 12px;padding:10px 14px;
   font-size:var(--fs-xs);line-height:1.55;color:var(--text-secondary);
@@ -25,6 +33,9 @@
 .shares-filter{margin:0 0 10px}
 .shares-filter .field{min-width:0}
 .shares-filter .shares-filter-actions .btn{min-height:32px}
+.shares-filter :is(input,button):focus-visible{
+  outline:2px solid var(--nav-tint);outline-offset:2px;
+}
 
 @media (max-width:520px){
   .shares-filter{padding:0 12px;gap:6px}
@@ -32,7 +43,10 @@
      placeholders to truncate mid-word, which reads as a different filter. */
   .shares-filter .field{flex:1 1 100% !important}
   .shares-filter .shares-filter-actions{flex:1 1 100%}
-  .shares-filter .shares-filter-actions .btn{flex:0 1 auto;min-height:36px}
+  .shares-filter .shares-filter-actions .btn{flex:0 1 auto;min-height:var(--touch-target)}
+  .shares-page :is(.input,.select,.section-head .btn,.share-more-bar .btn){min-height:var(--touch-target)}
+  .shares-filter .search-field .input{padding-right:var(--touch-target)}
+  .shares-filter .search-clear{width:var(--touch-target)}
 }
 
 .share-rows{
@@ -77,7 +91,7 @@
 .share-kind{
   flex:0 0 auto;display:inline-flex;align-items:center;gap:3px;
   padding:0 5px;border-radius:var(--radius-xs);
-  font-size:10px;line-height:16px;color:var(--text-faint);
+  font-size:10px;line-height:16px;color:var(--nav-label);
   background:var(--surface-3);border:1px solid var(--border-soft);
 }
 .share-lock{color:var(--text-secondary)}
@@ -92,7 +106,7 @@
   line-height:18px;
 }
 .share-detail{
-  color:var(--text-muted);
+  color:var(--text-secondary);
   font-variant-numeric:tabular-nums;
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;max-width:100%;
 }
@@ -105,14 +119,23 @@
   line-height:16px;font-size:10.5px;font-weight:500;
   border:1px solid transparent;
 }
-.share-state.is-active{color:var(--success);background:var(--success-soft);border-color:rgba(95,174,131,.28)}
-.share-state.is-expired{color:var(--warning);background:var(--warning-soft);border-color:rgba(201,164,74,.28)}
-.share-state.is-exhausted{color:var(--warning);background:var(--warning-soft);border-color:rgba(201,164,74,.28)}
-.share-state.is-trashed{color:var(--text-muted);background:var(--surface-3);border-color:var(--border-soft)}
+/* System green and orange are accent fills, not readable small text on
+   a pale tint. Mix with the current theme ink for both badges and editor. */
+:is(.share-state,.share-edit-state).is-active{
+  color:var(--text);color:color-mix(in srgb,var(--success) 50%,var(--text));
+  background:var(--success-soft);border-color:rgba(95,174,131,.28);
+}
+:is(.share-state,.share-edit-state):is(.is-expired,.is-exhausted){
+  color:var(--text);color:color-mix(in srgb,var(--warning) 50%,var(--text));
+  background:var(--warning-soft);border-color:rgba(201,164,74,.28);
+}
+:is(.share-state,.share-edit-state):is(.is-trashed,.is-unknown){
+  color:var(--nav-label);background:var(--surface-3);border-color:var(--border-soft);
+}
 
 .share-flag{display:inline-flex;align-items:center;gap:3px;color:var(--text-faint)}
 .share-flag svg{width:11px;height:11px}
-.share-created{color:var(--text-faint);font-variant-numeric:tabular-nums}
+.share-created{color:var(--text-secondary);font-variant-numeric:tabular-nums}
 
 /* ── actions ──────────────────────────────────────────────────── */
 /* Wrapping, not shrinking: three 28px controls must never be squeezed into an
@@ -197,11 +220,6 @@
   border-radius:var(--radius-pill);border:1px solid transparent;
   line-height:16px;font-size:10.5px;font-weight:500;flex:0 0 auto;
 }
-.share-edit-state.is-active{color:var(--success);background:var(--success-soft);border-color:rgba(95,174,131,.28)}
-.share-edit-state.is-expired,
-.share-edit-state.is-exhausted{color:var(--warning);background:var(--warning-soft);border-color:rgba(201,164,74,.28)}
-.share-edit-state.is-trashed,
-.share-edit-state.is-unknown{color:var(--text-muted);background:var(--surface-3);border-color:var(--border-soft)}
 
 .share-edit-form{gap:10px}
 .share-edit-extra[hidden],
@@ -218,43 +236,46 @@
 @media (max-width:520px){
   .share-edit-dialog .inline-fields{grid-template-columns:1fr}
   .share-edit-facts{line-height:1.55}
+  .share-edit-dialog :is(.input,.select,.dialog-foot .btn,.dialog-head .icon-btn){
+    min-width:var(--touch-target);min-height:var(--touch-target);
+  }
 }
 
 /* ── narrow: the action group moves under the text ─────────────── */
-@media (max-width:880px){
-  .shares-page{padding-bottom:calc(96px + env(safe-area-inset-bottom,0px))}
-}
-
 @media (max-width:520px){
   .shares-note{margin:0 12px 10px}
   .share-rows{margin:0 12px}
   .share-row{
     grid-template-columns:20px minmax(0,1fr);
-    grid-template-areas:"icon main" ". actions";
+    grid-template-areas:"icon main" "actions actions";
     align-items:start;
     gap:6px 9px;
     padding:10px;
   }
   .share-row-icon{grid-area:icon;margin-top:1px}
   .share-row-main{grid-area:main}
+  /* A long unbroken filename must not paint through the lock badge.
+     Let the badges flow to their own line, without hiding the extension. */
+  .share-row-title{flex-wrap:wrap;gap:4px 6px}
+  .share-row-title .truncate{
+    max-width:100%;white-space:normal;overflow-wrap:anywhere;
+    line-height:1.4;font-size:14px;
+  }
   .share-row-actions{
     grid-area:actions;
-    justify-content:flex-start;
-    /* Touch targets grow where the pointer is a finger: 28 is the desktop
-       rhythm, 32 is the floor for a thumb. */
-    gap:6px;
+    display:grid;grid-template-columns:repeat(4,minmax(0,1fr));
+    max-width:400px;gap:6px;
   }
-  .share-row-actions .btn{height:32px;min-height:32px}
+  .share-row-actions .btn{
+    min-height:var(--touch-target);height:auto;
+    padding:0 4px;gap:4px;font-size:12px;
+  }
+  .share-kind,.share-meta,.share-state,.share-edit-state{font-size:12px;line-height:1.55}
   /* A phone has no room for one long meta row, so the detail falls to its own
      line and the date stays beside the state word. */
   .share-meta{gap:4px 8px}
   .share-detail{white-space:normal;line-height:1.5;flex:1 0 100%;order:3}
   .share-created{order:2}
-}
-
-@media (max-width:390px){
-  .share-row-title .truncate{white-space:normal;overflow:visible;text-overflow:clip;line-height:1.35}
-  .share-row-actions .btn{padding:0 8px}
 }
 
 /* ── no hover: the row's actions are always visible ───────────── */

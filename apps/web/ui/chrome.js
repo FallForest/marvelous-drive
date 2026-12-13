@@ -78,14 +78,10 @@ export function renderSelectionBar({ nodes, count, inTrash, onRestore, onDownloa
     }, raw(icon('rotate-ccw', 13)), h('span', { class: 'sel-action-label', text: '还原' }));
   }
 
-  const actions = inTrash
-    ? [
-      restoreBtn,
-      h('button', {
-        class: 'btn btn-sm sel-delete', attrs: { type: 'button', 'aria-label': '永久删除所选项目' },
-        on: { click: () => onDelete(nodes) },
-      }, raw(icon('trash', 13)), h('span', { class: 'sel-action-label', text: '永久删除' })),
-    ]
+  const statusPill = h('div', { class: 'sel-pill sel-status lg-glass' }, status);
+
+  const primaryActions = inTrash
+    ? [restoreBtn]
     : [
       h('button', {
         class: 'btn btn-sm', attrs: { type: 'button', 'aria-label': '下载所选项目', title: getShortcutBinding('downloadArchive') ? formatShortcut(getShortcutBinding('downloadArchive')) : null },
@@ -95,18 +91,25 @@ export function renderSelectionBar({ nodes, count, inTrash, onRestore, onDownloa
         class: 'btn btn-sm', attrs: { type: 'button', 'aria-label': '将所选项目移动到…', title: getShortcutBinding('moveSelected') ? formatShortcut(getShortcutBinding('moveSelected')) : null },
         on: { click: () => onMove(nodes) },
       }, raw(icon('move', 13)), h('span', { class: 'sel-action-label', text: '移动到…' })),
-      h('button', {
-        class: 'btn btn-sm sel-delete', attrs: { type: 'button', 'aria-label': '删除所选项目' },
-        on: { click: () => onDelete(nodes) },
-      }, raw(icon('trash', 13)), h('span', { class: 'sel-action-label', text: '删除' })),
     ];
 
-  return h('div', { class: 'sel-bar lg-glass', attrs: { role: 'region', 'aria-label': '批量操作' } },
-    status,
-    ...actions,
+  const deleteLabel = inTrash ? '永久删除' : '删除';
+  const deleteAriaLabel = inTrash ? '永久删除所选项目' : '删除所选项目';
+  const deleteBtn = h('button', {
+    class: 'btn btn-sm sel-delete',
+    attrs: { type: 'button', 'aria-label': deleteAriaLabel },
+    on: { click: () => onDelete(nodes) },
+  }, raw(icon('trash', 13)), h('span', { class: 'sel-action-label', text: deleteLabel }));
+
+  return h('div', { class: 'sel-bar', attrs: { role: 'region', 'aria-label': '批量操作' } },
+    statusPill,
+    h('div', { class: 'sel-pill sel-actions lg-glass' }, ...primaryActions),
+    h('div', { class: 'sel-pill sel-danger lg-glass' }, deleteBtn),
     h('span', { class: 'push' }),
     h('button', {
-      class: 'icon-btn', attrs: { type: 'button', 'aria-label': '取消选择' }, html: icon('x', 14),
+      class: 'icon-btn sel-close lg-glass lg-pressable',
+      attrs: { type: 'button', 'aria-label': '取消选择' },
+      html: icon('x', 15),
       on: { click: onClear },
     }),
   );
@@ -138,32 +141,104 @@ export function createMobileDock({ onNavigate, onSearch }) {
 
   const dock = h('div', { class: 'mobile-dock' }, tabbar, searchBtn);
 
-  const leftSpring = createSpring({ value: 4 }, { duration: 0.42, bounce: 0.25 });
-  const widthSpring = createSpring({ value: 64 }, { duration: 0.42, bounce: 0.2 });
+  // Animate both edges, not width. The leading edge stretches ahead of
+  // the trailing edge and an interrupted change preserves their velocities.
+  const left = createSpring();
+  const right = createSpring();
+  let baseWidth = 0;
+  let currentIdx = 0;
+  let framePending = false;
 
-  const syncDropletStyle = () => {
-    droplet.style.transform = 'translateX(' + (leftSpring.x - 4).toFixed(2) + 'px)';
-    droplet.style.width = Math.max(40, widthSpring.x).toFixed(2) + 'px';
-  };
-  leftSpring.on(syncDropletStyle);
-  widthSpring.on(syncDropletStyle);
+  function paintDroplet() {
+    if (!baseWidth) return;
+    const scale = Math.max(0.7, (right.x - left.x) / baseWidth);
+    droplet.style.transform = 'translateX(' + (left.x - 4).toFixed(2) + 'px) scaleX(' + scale.toFixed(4) + ')';
+  }
+  left.on(paintDroplet);
+  right.on(paintDroplet);
 
-  function positionDroplet(index, immediate) {
-    const target = tabEls[index];
-    if (!target || !tabbar.isConnected) return;
-    const x = target.offsetLeft || 4;
-    const w = target.offsetWidth || 64;
-    if (!w) return;
-    if (immediate || reducedMotion) {
-      leftSpring.to(x, { duration: 0.01, bounce: 0 });
-      widthSpring.to(w, { duration: 0.01, bounce: 0 });
-    } else {
-      leftSpring.to(x);
-      widthSpring.to(w);
+  function positionDroplet(index, immediate = false) {
+    if (!tabbar.isConnected || droplet.hidden) return;
+    const tab = tabEls[index];
+    const width = tab.offsetWidth;
+    if (!width) {
+      // display:none on desktop. Never cache a guessed position for mobile.
+      baseWidth = 0;
+      return;
+    }
+    const x = tab.offsetLeft;
+    const snap = !baseWidth || immediate || reducedMotion;
+    if (baseWidth !== width) {
+      baseWidth = width;
+      droplet.style.width = width + 'px';
+    }
+    if (snap) {
+      left.snap(x);
+      right.snap(x + width);
+    } else if (left.target !== x || right.target !== x + width) {
+      const forward = x > left.x;
+      const lead = { duration: 0.38, bounce: 0.24 };
+      const trail = { duration: 0.47, bounce: 0.14 };
+      left.to(x, forward ? trail : lead);
+      right.to(x + width, forward ? lead : trail);
     }
   }
 
-  let currentIdx = 0;
+  // Observe the platter itself: rotating, resizing a split view or crossing
+  // the desktop breakpoint need not cause a route update.
+  if (typeof ResizeObserver === 'function') {
+    const observer = new ResizeObserver(() => {
+      if (!tabbar.isConnected) { observer.disconnect(); return; }
+      positionDroplet(currentIdx, true);
+    });
+    observer.observe(tabbar);
+  }
+
+  // Horizontal scrub previews only. Keep ordinary clicks and keyboard
+  // activation native; capture on the nav only after the drag is deliberate.
+  let drag = null;
+  function hitTab(event) {
+    return tabEls.findIndex((tab) => {
+      const rect = tab.getBoundingClientRect();
+      return event.clientX >= rect.left && event.clientX <= rect.right
+        && event.clientY >= rect.top && event.clientY <= rect.bottom;
+    });
+  }
+  tabbar.addEventListener('pointerdown', (event) => {
+    if (drag || event.isPrimary === false || event.button !== 0 || droplet.hidden) return;
+    if (hitTab(event) < 0 || !tabbar.setPointerCapture) return;
+    drag = { id: event.pointerId, x: event.clientX, active: false };
+  });
+  tabbar.addEventListener('pointermove', (event) => {
+    if (!drag || drag.id !== event.pointerId) return;
+    if (!drag.active) {
+      if (Math.abs(event.clientX - drag.x) < 6) return;
+      tabbar.setPointerCapture(event.pointerId);
+      drag.active = true;
+      tabbar.dataset.scrubbing = 'true';
+    }
+    const index = hitTab(event);
+    positionDroplet(index < 0 ? currentIdx : index);
+  });
+  function endScrub(event) {
+    if (!drag || drag.id !== event.pointerId) return;
+    const active = drag.active;
+    drag = null;
+    if (!active) return;
+    tabbar.removeAttribute('data-scrubbing');
+    const index = event.type === 'pointerup' ? hitTab(event) : -1;
+    positionDroplet(index < 0 ? currentIdx : index);
+    if (index >= 0 && index !== currentIdx) onNavigate(MOBILE_TABS[index].path);
+  }
+  tabbar.addEventListener('pointerup', endScrub);
+  tabbar.addEventListener('pointercancel', endScrub);
+  tabbar.addEventListener('pointerleave', (event) => {
+    if (!drag?.active) endScrub(event);
+  });
+  tabbar.addEventListener('lostpointercapture', (event) => {
+    // Touch transfers implicit capture from the child button onto the nav.
+    if (event.target === tabbar) endScrub(event);
+  });
 
   return {
     el: dock,
@@ -177,15 +252,16 @@ export function createMobileDock({ onNavigate, onSearch }) {
         btn.setAttribute('aria-current', !isSearch && i === activeIdx ? 'page' : 'false');
       });
       droplet.hidden = isSearch;
-      if (!isSearch) {
-        const firstPaint = currentIdx === activeIdx && !droplet.style.width;
-        currentIdx = activeIdx;
-        if (typeof requestAnimationFrame === 'function') {
-          requestAnimationFrame(() => positionDroplet(activeIdx, firstPaint));
-        } else {
-          positionDroplet(activeIdx, true);
-        }
-      }
+      if (isSearch) { baseWidth = 0; return; }
+      currentIdx = activeIdx;
+      if (framePending) return;
+      const sync = () => {
+        framePending = false;
+        if (!drag?.active) positionDroplet(currentIdx);
+      };
+      framePending = true;
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(sync);
+      else sync();
     },
     setCondensed(condensed) {
       dock.classList.toggle('is-condensed', Boolean(condensed));
@@ -199,10 +275,22 @@ export function createMobileDock({ onNavigate, onSearch }) {
  */
 export function bindScrollChrome(viewEl, mainEl, dock) {
   if (!viewEl || !mainEl) return;
+  // Toolbar height varies with the route, sorting label, wrapping and zoom.
+  // ResizeObserver runs after layout and before paint, with no scroll-time reads.
+  const toolbar = mainEl.querySelector('.toolbar');
+  if (toolbar && typeof ResizeObserver === 'function') {
+    const observer = new ResizeObserver(() => {
+      if (!mainEl.isConnected) { observer.disconnect(); return; }
+      mainEl.style.setProperty('--chrome-top-clearance',
+        'calc(var(--topbar-h) + ' + toolbar.offsetHeight + 'px)');
+    });
+    observer.observe(toolbar);
+  }
+
   let lastY = 0;
   const topEdge = mainEl.querySelector('.lg-scroll-edge-top');
   viewEl.addEventListener('scroll', () => {
-    const y = viewEl.scrollTop || 0;
+    const y = Math.max(0, viewEl.scrollTop || 0);
     const scrolled = y > 4;
     mainEl.classList.toggle('is-scrolled', scrolled);
     if (topEdge && topEdge.style) {
@@ -211,10 +299,12 @@ export function bindScrollChrome(viewEl, mainEl, dock) {
     for (const pill of mainEl.querySelectorAll('.topbar .lg-glass')) {
       pill.classList.toggle('lg-scrolled', scrolled);
     }
-    if (dock) {
-      if (y > 48 && y > lastY + 8) dock.setCondensed(true);
-      else if (y < lastY - 8 || y <= 16) dock.setCondensed(false);
+    // Track cumulative travel, not the delta of one frame. Trackpads and
+    // high-refresh touch screens often advance less than 8px per event.
+    if (dock && (y <= 16 || Math.abs(y - lastY) >= 10)) {
+      if (y > 48 && y > lastY) dock.setCondensed(true);
+      else if (y < lastY || y <= 16) dock.setCondensed(false);
+      lastY = y;
     }
-    lastY = y;
   }, { passive: true });
 }

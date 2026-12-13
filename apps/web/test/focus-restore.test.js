@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { describe, it, beforeEach } from 'node:test'
 import { installFakeDom } from './fake-dom.js'
 import { h } from '../lib/dom.js'
-import { captureFocusAddress, restoreFocusAddress } from '../lib/focus.js'
+import { captureFocusAddress, restoreFocusAddress, restoreSelectionActionFocus } from '../lib/focus.js'
 
 /**
  * Focus across a re-render.
@@ -12,6 +12,53 @@ import { captureFocusAddress, restoreFocusAddress } from '../lib/focus.js'
  * inside it. These cases pin the addresses that must survive (and the ones that
  * must not be guessed at).
  */
+
+describe('restoreSelectionActionFocus', () => {
+  const label = '还原所选项目'
+
+  function batchView() {
+    const heading = h('h1', { attrs: { 'data-route-heading': '' }, text: '回收站' })
+    const view = h('main', {}, heading)
+    const button = h('button', { attrs: { 'aria-label': label } })
+    const bar = h('div', {}, button)
+    dom.body.appendChild(view)
+    dom.body.appendChild(bar)
+    return { view, heading, button, bar }
+  }
+
+  it('focuses the available retry action after replacement', () => {
+    const { view, bar, button } = batchView()
+    assert.equal(restoreSelectionActionFocus(bar, view, label), true)
+    assert.equal(dom.document.activeElement, button)
+    assert.deepEqual(button.lastFocusOptions, { preventScroll: true })
+  })
+
+  it('has a stable view fallback when the selection and its bar disappear', () => {
+    const { view, heading, button, bar } = batchView()
+    button.focus()
+    bar.remove()
+    assert.equal(restoreSelectionActionFocus(null, view, label), true)
+    assert.equal(dom.document.activeElement, heading)
+  })
+
+  it('does not override another control focused while the batch was pending', () => {
+    const { view, bar } = batchView()
+    const input = h('input', { attrs: { type: 'search' } })
+    dom.body.appendChild(input)
+    input.focus()
+    assert.equal(restoreSelectionActionFocus(bar, view, label), false)
+    assert.equal(dom.document.activeElement, input)
+  })
+
+  it('moves focus off an exit animation rather than falling back to body', () => {
+    const { view, bar, button } = batchView()
+    const old = h('div', { class: 'is-closing' }, h('button', {}))
+    dom.body.appendChild(old)
+    old.querySelector('button').focus()
+    assert.equal(restoreSelectionActionFocus(bar, view, label), true)
+    assert.equal(dom.document.activeElement, button)
+  })
+})
 
 let dom
 

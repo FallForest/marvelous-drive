@@ -165,6 +165,46 @@ process.exit(await runBrowserCheck({ title: 'Text editor check', network: true }
   await sleep(400)
   check('a lock arriving after close is still released', !await page.run(async (id) => (await (await fetch('/api/v1/nodes/' + id + '/lock', { headers: { authorization: 'Bearer ' + localStorage.getItem('mdrive-token') } })).json()).lock, seeded.text.id))
   await page.run(() => { window.__delayLock = false })
+
+  // Back closes the read-only preview, not the editor. Saving afterward must
+  // still refresh the live list even though the drawer that opened it is gone.
+  await page.run(() => window.mdrive.navigate('/search?q=notes&scope=name'))
+  const row = '.frow[data-id="' + seeded.text.id + '"]'
+  await page.waitFor('document.querySelector(' + JSON.stringify(row) + ')')
+  await page.run((selector) => document.querySelector(selector + ' .name').click(), row)
+  await page.run(() => [...document.querySelectorAll('.preview-drawer button')]
+    .find((button) => button.textContent.includes('编辑文本')).click())
+  await ready()
+  const movedDraft = '# Saved after browser navigation\nLonger notes for the file listing.\n'
+  await fill(movedDraft)
+  await page.run(() => history.back())
+  await page.waitFor("location.pathname === '/' && !document.querySelector('.preview-drawer')")
+  check('Back retains the dirty editor and its keyboard focus', await page.run((text) => {
+    const input = document.querySelector('.text-editor-input')
+    return document.activeElement === input && input?.value === text
+  }, movedDraft))
+  await page.waitFor('document.querySelector(' + JSON.stringify(row) + ')')
+  const before = await page.run((id) => window.mdrive.store.state.nodes.find((node) => node.id === id).version, seeded.text.id)
+  await key('s', 'KeyS', 83, 2)
+  await page.waitFor("document.querySelector('.editor-status').textContent === '已保存'")
+  const storedText = '\uFEFF' + movedDraft.replaceAll('\n', '\r\n')
+  check('saving the surviving editor writes the expected bytes', await content(seeded.text.id) === storedText)
+  const shown = await page.run(({ id, selector }) => ({
+    size: document.querySelector(selector + ' .meta.num').textContent,
+    version: window.mdrive.store.state.nodes.find((node) => node.id === id).version,
+    focused: document.activeElement.matches('.text-editor-input'),
+  }), { id: seeded.text.id, selector: row })
+  check('saving after Back updates the file row and preserves focus', shown.version === before + 1
+    && shown.size === Buffer.byteLength(storedText) + ' B' && shown.focused, JSON.stringify(shown))
+  await closeEditor()
+  // Drawer removal and the deferred focus restoration may land on different
+  // frames. Test their joint outcome instead of sampling in between.
+  const listFocused = await page.waitFor(
+    "!document.querySelector('.text-editor-drawer, .dialog') && document.activeElement.matches('#view, [data-route-heading]')",
+    { timeout: 1500, label: 'closed editor and restored list focus' },
+  ).catch(() => false)
+  check('closing the saved editor focuses the current list, not the removed preview', listFocused)
+
   await page.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true })
   await directOpen(seeded.text)
   await ready()

@@ -17,7 +17,7 @@
 import { h, raw, mount } from './lib/dom.js';
 import { icon, bytes } from './lib/format.js';
 import { api, request, putRaw, onUnauthorized, getToken } from './lib/api.js';
-import { toast, closeTopLayer, closeAllLayers } from './lib/ui.js';
+import { toast, closeTopLayer, closeAllLayers, closeRouteLayers } from './lib/ui.js';
 import { clearPreviewImageCache } from './lib/preview.js';
 import { renderAuth } from './lib/auth.js';
 import { renderSidebar, renderToolbar } from './lib/sidebar.js';
@@ -25,12 +25,12 @@ import { renderShared } from './lib/share.js';
 import { createSharesView } from './lib/shares-view.js';
 import { createQueuePanel } from './lib/queue.js';
 import { createUploader } from './lib/upload-queue.js';
-import { parseLocation, routePath, buildIndex, ancestorPath } from './lib/state.js';
+import { parseLocation, routePath, buildIndex, ancestorPath, selectionInRows } from './lib/state.js';
 import {
   DURATION, MOTION_ATTRS, STAGGER, announceEntrance, markAnimating, onceOnRoute, prefersReducedMotion, withViewTransition,
 } from './lib/motion.js';
 import { store, session } from './lib/session.js';
-import { createRouteData, mergeNavigationNodes, searchPagePath, NODE_PAGE_SIZE } from './lib/route-data.js';
+import { createRouteData, mergeNavigationNodes, SEARCH_PAGE_SIZE, NODE_PAGE_SIZE } from './lib/route-data.js';
 import { runtime, wire } from './lib/runtime.js';
 import { viewContent, statusContent, titleFor } from './lib/views.js';
 import { buildContext, restoreSearchFocus } from './lib/context.js';
@@ -40,7 +40,7 @@ import {
   downloadSelection, downloadSelectionArchive, downloadFolderArchive, openTransferSettingsDialog, openSettings,
 } from './lib/actions.js';
 import { downloadEntry, downloadCenter, configureDownloadSettings } from './lib/downloads.js';
-import { captureFocusAddress, focusRouteContent, restoreFocusAddress } from './lib/focus.js';
+import { captureFocusAddress, focusRouteContent, restoreFocusAddress, restoreSelectionActionFocus } from './lib/focus.js';
 import {
   shortcutsEnabled,
   getShortcutBinding,
@@ -112,6 +112,9 @@ window.addEventListener('popstate', () => handleRoute());
 
 async function handleRoute() {
   const route = parseLocation(window.location);
+  if (routeToken(store.state.route) !== routeToken(route) && closeRouteLayers()) {
+    session.pendingRouteFocus = true;
+  }
   store.state.route = route;
   // A navigation is a dismissal: on a phone the drawer must not stay over the
   // page the user just asked for.
@@ -131,7 +134,7 @@ async function handleRoute() {
   if (!getToken()) { mountAuth(); return; }
   if (!store.state.user) {
     const user = await bootstrapSession();
-    if (!user) return;
+    if (!user || store.state.route !== route) return;
   }
   // Same slot as the directory preferences below: read once per signed-in
   // account, before anything can start a transfer, and applied to the live
@@ -213,8 +216,18 @@ async function loadRoute(route, options) {
   const opts = options || {};
   // A refresh after a batch action is not a navigation: the rows that are still
   // there keep their ticks (a failed delete must stay selected for a retry), and
-  // only ids that no longer exist are dropped. A route change still starts clean.
+  // only ids still visible may survive. A route change starts clean.
   const carried = opts.keepSelection ? new Set(store.state.selection) : null;
+  const cursor = route.name === 'search' ? store.state.searchMore : store.state.nodeMore;
+  const anchor = store.state.anchorId;
+  // A short skeleton collapses a long list before renderShell can restore it.
+  // Carry the old row address and viewport only across a same-route refresh.
+  const view = opts.keepSelection && session.shellEls ? session.shellEls.viewEl : null;
+  const scrollTop = view ? view.scrollTop : 0;
+  const focus = captureFocusAddress(view);
+  // The skeleton and any load error have no actionable rows.
+  store.state.selection = new Set();
+  store.state.anchorId = null;
   const ticket = ++routeLoadSeq;
   const current = () => ticket === routeLoadSeq && store.state.route === route;
   store.state.loading = true;
@@ -229,7 +242,8 @@ async function loadRoute(route, options) {
       sortKey: store.state.sortKey,
       sortDir: store.state.sortDir,
       force: opts.force === true,
-      count: opts.keepSelection && store.state.nodeMore ? store.state.nodeMore.offset + NODE_PAGE_SIZE : NODE_PAGE_SIZE,
+      count: opts.keepSelection && cursor ? cursor.offset + cursor.limit : undefined,
+      isCurrent: current,
     });
     if (!current()) return;
     const payload = result.payload;
@@ -242,17 +256,21 @@ async function loadRoute(route, options) {
     store.state.serverSorted = route.name !== 'search';
     store.state.searchResults = route.name === 'search' ? rows : [];
     store.state.searchQuery = route.name === 'search' ? route.query || '' : '';
-    store.state.searchMore = route.name === 'search' && payload.hasMore
-      ? { hasMore: true, limit: Number(payload.limit) || 50, offset: Number(payload.offset) || 0, loading: false }
+    store.state.searchMore = route.name === 'search'
+      ? { hasMore: Boolean(payload.hasMore), limit: Number(payload.limit) || SEARCH_PAGE_SIZE, offset: Number(payload.offset) || 0, loading: false }
       : null;
     store.state.nodeMore = route.name === 'search' ? null : {
       hasMore: Boolean(payload.hasMore), limit: Number(payload.limit) || NODE_PAGE_SIZE,
       offset: Number(payload.offset) || 0, loading: false,
     };
     store.state.loading = false;
-    store.state.selection = carried ? keepLiveIds(carried, session.index) : new Set();
-    store.state.anchorId = null;
+    store.state.selection = selectionInRows(carried, rows);
+    store.state.anchorId = store.state.selection.has(anchor) ? anchor : null;
     paintRoute(route);
+    if (view && view === session.shellEls?.viewEl) {
+      view.scrollTop = scrollTop;
+      if (focus && document.activeElement === document.body) restoreFocusAddress(view, focus);
+    }
   } catch (error) {
     // A failed request from a route the user already left must not paint an
     // error over the page they are looking at now.
@@ -280,10 +298,10 @@ async function loadMoreSearch() {
   more.loading = true;
   runtime.renderShell();
   try {
-    const payload = await api.get(searchPagePath(route, {
+    const payload = await routeData.page(route, {
       limit: more.limit,
       offset: more.offset + more.limit,
-    }));
+    });
     if (!current()) return;
     const page = payload && Array.isArray(payload.results) ? payload.results : [];
     store.state.searchResults = mergeNavigationNodes(store.state.searchResults, page);
@@ -340,7 +358,7 @@ function paintRoute(route) {
   // on the new page's heading (UI13) — but only when the navigation came from the
   // keyboard: a mouse user who clicks a folder should not be teleported to the
   // heading and lose the scroll position they were aiming at.
-  if (changed) session.pendingRouteFocus = session.keyboardNav === true;
+  if (changed && session.keyboardNav) session.pendingRouteFocus = true;
   if (!changed) { renderShell(); return; }
   withViewTransition(() => renderShell(), { reduced: prefersReducedMotion() });
 }
@@ -419,13 +437,6 @@ function refreshData() {
   return waiter.promise;
 }
 
-/** Selected ids that still exist in the refreshed tree. */
-function keepLiveIds(ids, index) {
-  const live = new Set();
-  for (const id of ids) if (index.byId.has(id)) live.add(id);
-  return live;
-}
-
 /* ═══ auth ═════════════════════════════════════════════════════ */
 function mountAuth() {
   // Modal and drawer layers are appended to <body>, not to the shell, so
@@ -459,6 +470,10 @@ function mountAuth() {
   store.state.stats = null;
   store.state.nodeMore = null;
   store.state.searchMore = null;
+  store.state.searchResults = [];
+  store.state.searchQuery = '';
+  store.state.selection = new Set();
+  store.state.anchorId = null;
   store.state.user = null;
   session.shellEls = null;
   session.selectionSlot = null;
@@ -486,15 +501,11 @@ function mountAuth() {
   downloadCenter().reset();
   if (session.authHandle && session.authHandle.destroy) session.authHandle.destroy();
   session.authHandle = renderAuth(root, {
-    onSuccess: async (user) => {
+    onSuccess: (user) => {
       store.state.user = user || null;
-      if (!store.state.user) await bootstrapSession();
-      const route = parseLocation(window.location);
-      // A private bookmark may be the public page, the owner's links page or the
-      // trash (query included); re-running the route keeps the visitor where the
-      // link points instead of dropping them on the drive root.
-      if (route.name === 'shared' || route.name === 'shares' || route.name === 'trash') { handleRoute(); return; }
-      navigate(routePath({ name: 'drive', folderId: route.folderId || null }), { replace: true });
+      // Resolve the address already in this tab through the normal route
+      // parser. A search bookmark's filters and Starred must survive sign-in.
+      handleRoute();
     },
   });
 }
@@ -574,7 +585,7 @@ function renderShell() {
   if (store.state.selection.size) paintSelection();
   document.title = route.name === 'shares' ? '我分享的 · Marvelous Drive' : titleFor(route);
   restoreSearchFocus();
-  if (session.pendingRouteFocus) {
+  if (session.pendingRouteFocus && !state.loading) {
     session.pendingRouteFocus = false;
     focusRouteContent(session.shellEls.viewEl);
   } else if (focusBefore) {
@@ -691,12 +702,8 @@ if (narrowLayout) {
 function routeToken(route) {
   if (!route) return 'none';
   if (route.name === 'drive') return 'drive:' + (route.folderId || 'root');
-  // A search token must cover the filters too: ?q= alone would let a narrower
-  // search paint as unchanged and skip the transition it deserves.
-  if (route.name === 'search') return 'search:' + routePath(route);
-  // Same rule for the owner's list: /shares?state=trashed is a different page
-  // than bare /shares, and a filter change must not paint as "unchanged".
-  if (route.name === 'shares') return 'shares:' + routePath(route);
+  // Filter changes and different share tokens are real route changes.
+  if (['search', 'shares', 'shared', 'trash'].includes(route.name)) return route.name + ':' + routePath(route);
   return route.name;
 }
 
@@ -784,12 +791,36 @@ function selectionBar() {
     nodes,
     count: store.state.selection.size,
     inTrash: store.state.route.name === 'trash',
-    onRestore: restoreSelection,
+    onRestore: withSelectionActionFocus(restoreSelection),
     onDownload: downloadSelection,
-    onMove: moveSelection,
+    onMove: withSelectionActionFocus(moveSelection),
     onDelete: deleteSelection,
     onClear: clearSelection,
   });
+}
+
+/**
+ * A completed batch remounts the selection bar (possibly with a smaller
+ * selection). Remember the keyboard's action, not the disappearing button.
+ */
+function withSelectionActionFocus(run) {
+  return async (...args) => {
+    const route = store.state.route;
+    const active = document.activeElement;
+    const slot = session.selectionSlot;
+    // Restore disables its button before running and may already have
+    // blurred it. No fallback when another control owns the caret.
+    const source = slot?.contains(active) ? active
+      : session.keyboardNav && active === document.body ? slot?.querySelector('button[aria-busy="true"]') : null;
+    const label = source?.getAttribute('aria-label');
+    try {
+      return await run(...args);
+    } finally {
+      if (label && route === store.state.route) {
+        restoreSelectionActionFocus(session.selectionSlot, session.shellEls?.viewEl, label);
+      }
+    }
+  };
 }
 
 /**

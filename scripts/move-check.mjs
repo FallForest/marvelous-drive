@@ -161,8 +161,9 @@ process.exit(await runBrowserCheck({ title: 'Move interactions check', network: 
   await page.waitFor("!mdrive.store.state.loading && document.querySelectorAll('.frow[data-id]').length === 3")
   await page.run((ids) => {
     for (const id of [ids.conflict, ids.success]) document.querySelector('.frow[data-id="' + id + '"] .pick').click()
-    Array.from(document.querySelectorAll('.sel-bar button')).find((button) => button.textContent.includes('移动到')).click()
+    Array.from(document.querySelectorAll('.sel-bar button')).find((button) => button.textContent.includes('移动到')).focus()
   }, seeded)
+  await key('Enter', 'Enter', 13)
   await page.waitFor("document.querySelector('.dialog:not(.is-closing) .move-list')")
   await page.run(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
   await choose(seeded.destination)
@@ -176,6 +177,13 @@ process.exit(await runBrowserCheck({ title: 'Move interactions check', network: 
   }, seeded)
   check('a name conflict never overwrites either file', contents[0] === 'source content' && contents[1] === 'existing destination content', JSON.stringify(contents))
   check('a failed item stays selected after partial success', await page.run((id) => document.querySelector('.frow[data-id="' + id + '"] .pick').checked, seeded.conflict))
+  const batchFocus = await page.evaluate(`({
+    retry: document.activeElement.matches('.sel-bar [aria-label="将所选项目移动到…"]'),
+    list: document.activeElement.matches('#view, [data-route-heading]'),
+    tag: document.activeElement.tagName,
+  })`)
+  check('keyboard focus stays with the remaining selection or its file list',
+    batchFocus.retry || batchFocus.list, JSON.stringify(batchFocus))
   check('the conflict feedback explains why the file stayed', await page.evaluate("Array.from(document.querySelectorAll('.toast')).some((toast) => /重名/.test(toast.textContent))"))
   await page.shot('move-02-conflict')
   const unexpectedErrors = page.consoleErrors.filter((message) => !/409 \(Conflict\)/.test(message))

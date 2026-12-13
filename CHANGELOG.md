@@ -6,6 +6,24 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.31.0] - 2026-12-13
+
+### Added
+
+- **In-drive file preview upgrades** (`apps/web/lib/preview.js`, `apps/web/styles/photo-viewer.css`, `apps/web/styles/app.css`).
+  Upgraded the photo viewer to iOS 27 floating Liquid Glass header/footer islands with tap-to-hide immersive chrome, a floating `.preview-zoom.lg-glass` capsule, desktop on-canvas prev/next arrows, and keyboard zoom shortcuts (`+`/`-`/`0`). Added an edge-to-edge PDF reader with "新标签页打开" via `/api/v1/pdf-preview-ticket`, text/Markdown "复制文本", a centered `.preview-audio-card`, and cinema video framing.
+- **Safe duplicate trash precondition & file-kind search** (`apps/server/src/nodes.js`, `apps/server/src/routes/nodes.js`, `apps/server/src/ops/search-filters.js`).
+  Added `POST /api/v1/nodes/:id/trash-duplicate` to revalidate duplicate ownership and hash before trashing, and added `kind=file` support to search filters.
+- **Backup verification & Docker context guard** (`scripts/backup.mjs`, `.dockerignore`, `docs/IOS27-FIDELITY.md`).
+  Added `node scripts/backup.mjs verify <archive.tar>`, required an explicit `--data` destination for `restore`, and added a root `.dockerignore` build context allowlist.
+
+### Changed
+
+- **iOS 27 Liquid Glass refinements** (`apps/web/ui/chrome.js`, `apps/web/styles/app.css`, `apps/web/styles/components.css`, `apps/web/lib/shares-view.js`, `apps/web/lib/trash-filter.js`, `apps/web/lib/search-form.js`).
+  Unified grid card sizing and folder cover media slots, split the batch selection bar into independent Liquid Glass capsules, replaced 4-sided field borders with borderless filled iOS 27 `SearchField` and capsule `Select` controls across `/shares`, `/trash`, and `/search`, extracted `search-clear.js`, and ensured light/dark theme parity.
+- **CLI & test suite improvements** (`packages/cli` `0.3.3`, `scripts/run-checks.mjs`, `scripts/shortcut-check.mjs`).
+  Improved CLI HTTP, search, file, and sync robustness, and expanded unit, mobile-chrome, shortcut, and Chrome browser regression coverage.
+
 ## [0.30.1] - 2026-12-07
 
 ### Fixed

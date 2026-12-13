@@ -60,11 +60,14 @@ MDRIVE_PASSWORD=secret mdrive login --server https://drive.example.com --email y
 | `purge NODE... [-y]` | Permanent delete of trashed nodes; blobs are reclaimed. |
 | `star NODE [--off]` | Stars or unstars a node. |
 | `upload FILE... [--to PATH] [--name N] [--chunk-size B] [--simple] [--session ID] [--on-conflict MODE] [--workspace ID]` | Uploads. Files over 1 MiB are hashed first: if the server already stores those bytes the node is created without sending them ("秒传"). Files over 8 MiB use the resumable session protocol. `--on-conflict` is `overwrite` (default), `rename` or `skip`. |
-| `download NODE [DEST] [--resume] [-f]` | Streams to disk (or `-` for stdout); `--resume` continues with a Range request. |
+| `download NODE [DEST] [--resume] [-f]` | Streams to disk (or `-` for stdout); `--resume` continues with a Range request and verifies the completed file before replacing the partial copy. |
 | `cat NODE [--max-bytes N] [-f]` | Prints a text file to stdout. |
-| `search QUERY [--limit N] [--kind folder\|file] [--scope all\|name\|content]` | Searches names and file contents; content hits carry the matching sentence. |
+| `search QUERY [--limit N] [--kind folder\|file] [--scope all\|name\|content]` | Searches names and file contents; content hits carry the matching sentence. The limit applies within the selected kind. |
 | `sync LOCAL_DIR REMOTE_PATH [--dry-run] [--direction up\|down\|both] [--delete] [--rehash]` | Keeps a local folder and a drive folder in step, deciding by content hash. See below. |
 | `stats` | `GET /storage/stats`: files, folders, trash, bytes, quota, shares. |
+
+`search --kind file` uses the server's `kind=file` filter. Use a server with that
+filter when updating the CLI separately from the server.
 
 ### Sync
 
@@ -108,10 +111,12 @@ performed, and `--dry-run` prints exactly the plan that would execute.
 change may travel. `--direction upload` and `--direction download` are legacy
 aliases for `up` and `down` and are restricted identically.
 
-The baseline lives in
-`~/.config/mdrive/sync/<key>.json` (one per server + local folder + remote path)
-and only advances for paths that actually succeeded — a failed upload is retried
-next run, never mistaken for "in sync".
+The baseline lives in `~/.config/mdrive/sync/<key>.json`, keyed by server, local
+folder and the remote folder's ID. Renaming the same remote folder keeps its
+history; a different folder at the same path starts fresh. Older path-keyed
+baselines are left on disk and are not reused: run `--dry-run` after updating.
+The baseline advances only for successful paths. Failed uploads are retried
+on the next run rather than marked as synced.
 
 The first run hashes every local file (70 GiB ≈ 90 s on an SSD) and then caches
 size+mtime per path, so later runs only re-read what changed. `--rehash` ignores

@@ -1,3 +1,4 @@
+import { once } from 'node:events';
 import { writeFile } from 'node:fs/promises';
 import { CliError, EXIT, messageOf } from './errors.js';
 
@@ -190,6 +191,11 @@ export class Output {
 
   raw(text) {
     this.stdout.write(text);
+  }
+
+  /** For binary pipes, preserve bytes and honour backpressure without ending stdout. */
+  async rawChunk(bytes) {
+    if (this.stdout.write(bytes) === false) await once(this.stdout, 'drain');
   }
 
   /** Diagnostics go to stderr so stdout stays pipeable. */

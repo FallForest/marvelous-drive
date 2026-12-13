@@ -248,7 +248,9 @@ export class ApiClient {
 
   /**
    * Streams a response body to disk. Resumes when the destination already
-   * holds a prefix and the server answers 206.
+   * holds a prefix and the server answers 206. For stdout, writeChunk accepts
+   * raw body chunks and may asynchronously wait for the output to drain.
+   * expectedSha256, when supplied for disk downloads, gates publication.
    *
    * @returns {{path: string, bytes: number, status: number, resumed: boolean}}
    */
@@ -256,7 +258,7 @@ export class ApiClient {
     const url = this.buildUrl(path, options.query);
     const headers = this.headers(options.headers);
     let start = 0;
-    if (options.resume === true && options.destination) {
+    if (options.resume === true && options.destination && options.destination !== '-') {
       try {
         start = (await stat(options.destination)).size;
       } catch {
@@ -282,41 +284,58 @@ export class ApiClient {
     const resumed = response.status === 206 && start > 0;
     const total = Number(response.headers.get('content-length') ?? 0) + (resumed ? start : 0);
 
+    if (options.destination === '-' && typeof options.writeChunk === 'function') {
+      let bytes = 0;
+      // Wait for the pipe before pulling more data, and let iterator teardown
+      // cancel the response if the destination is closed or the write fails.
+      for await (const chunk of response.body ?? []) {
+        await options.writeChunk(chunk);
+        bytes += chunk.byteLength;
+      }
+      return { bytes, status: response.status, resumed: false, total, headers: response.headers };
+    }
+
+
     if (!options.destination || options.destination === '-') {
       const buffer = Buffer.from(await response.arrayBuffer());
       return { data: buffer, bytes: buffer.length, status: response.status, resumed, total, headers: response.headers };
     }
 
     const temporary = options.destination + '.' + process.pid + '.part';
-    if (resumed) {
-      // Keep the bytes already on disk: they are the prefix the server skipped.
-      await copyFile(options.destination, temporary);
-    } else {
-      await rm(temporary, { force: true });
-    }
-    const write = createWriteStream(temporary, resumed ? { flags: 'a' } : {});
+    const hash = options.expectedSha256 ? createHash('sha256') : null;
+    let write;
     let received = resumed ? start : 0;
     try {
-      if (response.body) {
-        const source = Readable.fromWeb(response.body);
-        if (typeof options.onProgress === 'function') {
-          source.on('data', chunk => {
-            received += chunk.length;
-            options.onProgress(received, total);
-          });
-        }
-        await pipeline(source, write);
+      if (resumed) {
+        // Hash the copy we will append to, not the original path: the local
+        // prefix might already belong to another file or an older version.
+        await copyFile(options.destination, temporary);
+        if (hash) for await (const chunk of createReadStream(temporary)) hash.update(chunk);
       } else {
-        write.end();
+        await rm(temporary, { force: true });
+      }
+      write = createWriteStream(temporary, resumed ? { flags: 'a' } : {});
+      const source = response.body ? Readable.fromWeb(response.body) : Readable.from([]);
+      source.on('data', chunk => {
+        hash?.update(chunk);
+        received += chunk.length;
+        if (typeof options.onProgress === 'function') options.onProgress(received, total);
+      });
+      await pipeline(source, write);
+      if (hash && hash.digest('hex') !== options.expectedSha256) {
+        const advice = resumed ? ' To retry from the beginning, omit --resume and use --force.' : ' Try again.';
+        throw new CliError('Downloaded bytes do not match the file checksum. The destination was not changed.' + advice,
+          EXIT.ERROR, { code: 'CHECKSUM_MISMATCH' });
       }
       await rename(temporary, options.destination);
     } catch (error) {
-      // A truncated or aborted response must not leave its prefix behind: the
-      // destination is untouched, and the caller only sees the real failure.
-      // Wait for the handle to close before unlinking, or Windows answers EBUSY
-      // and the partial file survives the very cleanup meant to remove it.
-      write.destroy();
-      await new Promise((resolve) => (write.closed ? resolve() : write.once('close', resolve)));
+      // Cancellation or failure must leave the original path intact. Wait for
+      // the handle to close before unlinking or Windows can leave the stage.
+      if (write) {
+        write.destroy();
+        await new Promise((resolve) => (write.closed ? resolve() : write.once('close', resolve)));
+      }
+      if (response.body && !response.body.locked) await response.body.cancel().catch(() => {});
       await rm(temporary, { force: true }).catch(() => {});
       throw error;
     }

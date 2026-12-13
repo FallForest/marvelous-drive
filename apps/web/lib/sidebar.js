@@ -10,6 +10,7 @@ import { h, raw } from './dom.js';
 import { icon, bytes, initials } from './format.js';
 import { renderMenu } from './select.js';
 import { getShortcutBinding, formatShortcut } from './shortcuts.js';
+import { createSearchClearControl } from './search-clear.js';
 
 const NAV = [
   { key: 'drive', label: '我的云盘', icon: 'harddrive', path: () => '/' },
@@ -62,31 +63,6 @@ export function renderSidebar(ctx) {
   // Before the tree is built: treeRow() reads state.expanded for every branch,
   // so the trail has to be open by the time the roots are walked.
   expandRouteTrail(state, route, ctx.ancestors);
-  const clearBtn = h('button', {
-    class: 'search-clear',
-    attrs: {
-      type: 'button',
-      'aria-label': '清除搜索',
-      hidden: route.name === 'search' && route.query ? null : 'hidden',
-    },
-    on: {
-      pointerdown: (event) => { event.preventDefault(); },
-      mousedown: (event) => { event.preventDefault(); },
-      click: () => {
-        searchInput.value = '';
-        syncClear();
-        ctx.onSearchClear();
-        if (typeof searchInput.focus === 'function') searchInput.focus({ preventScroll: true });
-      },
-    },
-  }, h('span', { class: 'search-clear-dot', 'aria-hidden': 'true', html: icon('x', 11) }));
-
-  const syncClear = () => {
-    const hasVal = Boolean(searchInput.value && searchInput.value.length > 0);
-    if (hasVal) clearBtn.removeAttribute('hidden');
-    else clearBtn.setAttribute('hidden', 'hidden');
-  };
-
   const searchInput = h('input', {
     class: 'input',
     attrs: {
@@ -94,13 +70,42 @@ export function renderSidebar(ctx) {
       value: route.name === 'search' ? (route.query || '') : '',
       autocomplete: 'off', spellcheck: 'false',
     },
-    on: {
-      input: (event) => { syncClear(); ctx.onSearchInput(event); },
-      keydown: (event) => {
-        if (event.key === 'Enter') { event.preventDefault(); ctx.onSearchCommit(searchInput.value); }
-        if (event.key === 'Escape') { searchInput.value = ''; syncClear(); ctx.onSearchClear(); searchInput.blur(); }
-      },
+  });
+  const clearControl = createSearchClearControl(searchInput, {
+    ariaLabel: '清除搜索',
+    onClear: () => {
+      ctx.onSearchInput.cancel?.();
+      ctx.onSearchClear();
     },
+  });
+  searchInput.addEventListener('compositionstart', () => {
+    // A debounce queued before composition reads the field later. Cancel it
+    // before it can read candidate text and replace the focused sidebar.
+    ctx.onSearchInput.cancel?.();
+  });
+  searchInput.addEventListener('compositionend', (event) => {
+    clearControl.sync();
+    ctx.onSearchInput(event);
+  });
+  searchInput.addEventListener('input', (event) => {
+    clearControl.sync();
+    if (!event.isComposing) ctx.onSearchInput(event);
+  });
+  searchInput.addEventListener('keydown', (event) => {
+    if (event.isComposing || event.keyCode === 229) {
+      // Let the IME handle candidate selection/cancel, not the global Escape
+      // shortcut or the sidebar's normal submit. Do not prevent its default.
+      event.stopPropagation();
+      return;
+    }
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      ctx.onSearchInput.cancel?.();
+      ctx.onSearchCommit(searchInput.value);
+    } else if (event.key === 'Escape') {
+      clearControl.clear({focus: false});
+      searchInput.blur();
+    }
   });
 
   const nav = h('nav', { class: 'side-section', attrs: { 'aria-label': '主导航' } },
@@ -202,7 +207,7 @@ export function renderSidebar(ctx) {
         h('div', { class: 'search-field' },
           raw(icon('search', 14)),
           searchInput,
-          clearBtn,
+          clearControl.button,
           h('kbd', {
             attrs: {
               'data-shortcut-badge': 'search',
@@ -596,12 +601,14 @@ export function renderToolbar(ctx) {
 
     nodes.push(h('div', { class: 'segmented', attrs: { role: 'group', 'aria-label': '视图' } },
       h('button', {
+        dataset: { viewMode: 'list' },
         attrs: { type: 'button', 'aria-pressed': state.view === 'list' ? 'true' : 'false', 'aria-label': '列表视图', title: '列表视图' },
-        html: icon('list', 14), on: { click: () => ctx.onViewChange('list') },
+        html: icon('list', 14), on: { click: (event) => ctx.onViewChange('list', event.currentTarget) },
       }),
       h('button', {
+        dataset: { viewMode: 'grid' },
         attrs: { type: 'button', 'aria-pressed': state.view === 'grid' ? 'true' : 'false', 'aria-label': '网格视图', title: '网格视图' },
-        html: icon('grid', 14), on: { click: () => ctx.onViewChange('grid') },
+        html: icon('grid', 14), on: { click: (event) => ctx.onViewChange('grid', event.currentTarget) },
       }),
     ));
   }

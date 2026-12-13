@@ -225,6 +225,32 @@ export function openPreview(node, options) {
     class: 'btn', attrs: { type: 'button', hidden: !canEditText(current) },
     on: { click: () => openTextEditor(current, { onSaved: onFileChanged }) },
   }, raw(icon('pencil', 14)), '编辑文本');
+  let pendingPdfTicket = null;
+  let loadedText = null;
+  let loadedTextTruncated = false;
+  let imageMeta = null;
+  const openTabBtn = h('button', {
+    class: 'btn', attrs: { type: 'button', hidden: 'hidden' },
+    on: { click: () => openPdfInNewTab() },
+  }, raw(icon('external-link', 14)), '新标签页打开');
+  const copyTextLabel = h('span', { text: '复制文本' });
+  const copyTextBtn = h('button', {
+    class: 'btn', attrs: { type: 'button', hidden: 'hidden', 'aria-disabled': 'true' },
+    on: { click: () => copyLoadedText() },
+  }, raw(icon('copy', 14)), copyTextLabel);
+  const fileMetaEl = h('span', { class: 'preview-file-meta', attrs: { hidden: 'hidden' } });
+  const stagePrevBtn = h('button', {
+    class: 'preview-stage-step is-prev lg-glass',
+    attrs: { type: 'button', tabindex: '-1', 'aria-label': '切换到上一张', title: '上一张 (←)', hidden: 'hidden' },
+    html: icon('chevron-left', 20),
+    on: { click: () => step(-1) },
+  });
+  const stageNextBtn = h('button', {
+    class: 'preview-stage-step is-next lg-glass',
+    attrs: { type: 'button', tabindex: '-1', 'aria-label': '切换到下一张', title: '下一张 (→)', hidden: 'hidden' },
+    html: icon('chevron-right', 20),
+    on: { click: () => step(1) },
+  });
   const gestureHint = h('p', { class: 'preview-gesture-hint', text: '左右滑动切换照片，也可点按上方箭头' });
 
   /*
@@ -268,7 +294,7 @@ export function openPreview(node, options) {
    */
   let detailUpgrade = null;
   const zoomBar = h('div', {
-    class: 'preview-zoom', attrs: { hidden: 'hidden', role: 'group', 'aria-label': '图片缩放' },
+    class: 'preview-zoom lg-glass', attrs: { hidden: 'hidden', role: 'group', 'aria-label': '图片缩放' },
   }, zoomOutBtn, zoomFitBtn, zoomInBtn, zoomValue);
 
   const zoom = createImageZoom({
@@ -289,6 +315,8 @@ export function openPreview(node, options) {
       zoomInBtn.setAttribute('aria-disabled', atMax ? 'true' : 'false');
       zoomInBtn.classList.toggle('is-disabled', atMax);
       body.classList.toggle('is-zoomed', usable && state.zoomed);
+      stageEl.classList.toggle('is-zoomed', usable && state.zoomed);
+      if (usable && state.zoomed) setChromeHidden(false);
       // The wheel fires dozens of changes a second; one settled sentence per
       // gesture is useful, forty intermediate multipliers are noise. The live
       // region sits outside the zoom bar so folding the bar cannot mute it.
@@ -321,47 +349,86 @@ export function openPreview(node, options) {
     || isTextLike(current.mime, current.name));
   const readerClass = !photoClass && reading ? ' reader-viewer' : '';
 
+  const stageEl = h('div', { class: 'preview-stage' },
+    // Announced on every move: "第 3 张，共 12 张：海边.jpg". A screen reader
+    // cannot see that the picture changed, and the counter in the header is
+    // aria-hidden decoration next to it.
+    h('div', { class: 'visually-hidden preview-announce', attrs: { role: 'status', 'aria-live': 'polite' } }),
+    body,
+    stagePrevBtn,
+    stageNextBtn,
+    zoomBar,
+    zoomAnnounce,
+    gestureHint,
+  );
+
+  const isPhoto = Boolean(photoClass);
+  const headActions = isPhoto
+    ? [h('div', { class: 'preview-head-group lg-glass' }, nav, h('button', downloadBtn()))]
+    : [nav, h('button', downloadBtn())];
+
+  const downloadFootBtn = h('button', {
+    class: 'btn', attrs: { type: 'button' },
+    on: { click: () => { if (opts.onDownload) opts.onDownload(current); } },
+  }, raw(icon('download', 14)), '下载');
+  const shareFootBtn = h('button', {
+    class: 'btn', attrs: { type: 'button' },
+    on: { click: () => { if (opts.onShare) opts.onShare(current); } },
+  }, raw(icon('share', 14)), '分享');
+  const detailsFootBtn = h('button', {
+    class: 'btn btn-ghost', attrs: { type: 'button' },
+    on: { click: () => { if (opts.onDetails) opts.onDetails(current); } },
+  }, raw(icon('info', 14)), '详情');
+
+  const footerItems = isPhoto
+    ? [
+      h('div', { class: 'preview-foot-group lg-glass' }, editBtn, downloadFootBtn, shareFootBtn, historyBtn),
+      h('span', { class: 'push' }),
+      h('div', { class: 'preview-foot-info lg-glass' }, fileMetaEl, detailsFootBtn),
+    ]
+    : [
+      editBtn,
+      openTabBtn,
+      copyTextBtn,
+      downloadFootBtn,
+      shareFootBtn,
+      historyBtn,
+      h('span', { class: 'push' }),
+      fileMetaEl,
+      detailsFootBtn,
+    ];
+
+  let chromeHidden = false;
+  let tapTimer = 0;
+  let tapOrigin = null;
+  const setChromeHidden = (hidden) => {
+    const next = Boolean(hidden) && isPhoto;
+    if (chromeHidden === next) return;
+    chromeHidden = next;
+    if (handle && handle.el) handle.el.classList.toggle('is-chrome-hidden', next);
+  };
+
   const handle = drawer({
     title: current.name,
     sub: hasCounter() ? positionLabel(index, list.length, { more }) : '',
     className: 'preview-drawer' + photoClass + readerClass,
-    headActions: [nav, h('button', downloadBtn())],
+    routeScoped: true,
+    titleClass: isPhoto ? 'photo-title-pill lg-glass' : '',
+    closeClass: isPhoto ? 'preview-close-btn lg-glass lg-pressable' : '',
+    headActions,
     // The stage is a flex column so the body can claim the leftover height: as a
     // plain block, `flex:1` on .preview-body is inert and a short picture sits
     // at the top of the drawer instead of in the middle of it.
-    body: h('div', { class: 'preview-stage' },
-      // Announced on every move: "第 3 张，共 12 张：海边.jpg". A screen reader
-      // cannot see that the picture changed, and the counter in the header is
-      // aria-hidden decoration next to it.
-      h('div', { class: 'visually-hidden preview-announce', attrs: { role: 'status', 'aria-live': 'polite' } }),
-      body,
-      zoomBar,
-      zoomAnnounce,
-      gestureHint,
-    ),
-    footer: [
-      editBtn,
-      h('button', {
-        class: 'btn', attrs: { type: 'button' },
-        on: { click: () => { if (opts.onDownload) opts.onDownload(current); } },
-      }, raw(icon('download', 14)), '下载'),
-      h('button', {
-        class: 'btn', attrs: { type: 'button' },
-        on: { click: () => { if (opts.onShare) opts.onShare(current); } },
-      }, raw(icon('share', 14)), '分享'),
-      historyBtn,
-      h('span', { class: 'push' }),
-      h('button', {
-        class: 'btn btn-ghost', attrs: { type: 'button' },
-        on: { click: () => { if (opts.onDetails) opts.onDetails(current); } },
-      }, raw(icon('info', 14)), '详情'),
-    ],
+    body: stageEl,
+    footer: footerItems,
     onClose: () => {
       disposed = true;
+      if (tapTimer) { clearTimeout(tapTimer); tapTimer = 0; }
       // The tracked requests first: an in-flight normal close stops them
       // before the body they would have painted into is emptied.
       for (const { controller } of inflight) controller.abort();
       inflight.clear();
+      pendingPdfTicket = null;
       // No upgrade survives the drawer: a detail decode that lands late finds
       // this cancelled and closes its bitmap, and the high-detail canvas goes
       // away with the frame below.
@@ -381,14 +448,48 @@ export function openPreview(node, options) {
     },
   });
 
+  if (isPhoto) {
+    body.addEventListener('pointerdown', (event) => {
+      if (event.button && event.button !== 0) return;
+      if (zoom.zoomed || !event.target.closest?.('.picture-frame') || event.target.closest?.('button,a')) {
+        tapOrigin = null;
+        return;
+      }
+      tapOrigin = { x: event.clientX, y: event.clientY };
+    });
+    body.addEventListener('pointerup', (event) => {
+      if (!tapOrigin) return;
+      const dx = event.clientX - tapOrigin.x;
+      const dy = event.clientY - tapOrigin.y;
+      tapOrigin = null;
+      if (dx * dx + dy * dy > 36 || zoom.zoomed) return;
+      if (tapTimer) clearTimeout(tapTimer);
+      tapTimer = setTimeout(() => {
+        tapTimer = 0;
+        if (!disposed && !zoom.zoomed) setChromeHidden(!chromeHidden);
+      }, 230);
+    });
+    body.addEventListener('dblclick', () => {
+      if (tapTimer) { clearTimeout(tapTimer); tapTimer = 0; }
+      tapOrigin = null;
+    });
+  }
+
   // Arrow keys belong to the picture, not to the scroll container. The listener
   // lives on the panel because the focus trap keeps focus inside it.
   handle.el.addEventListener('keydown', (event) => {
-    if (!hasCounter() || !isGalleryImage(current) || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey
+    if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey
       || event.target.closest?.('input,textarea,select,video,audio,[contenteditable="true"]')) return;
+    if (zoomable && isGalleryImage(current)) {
+      if (event.key === '+' || event.key === '=') { event.preventDefault(); setChromeHidden(false); zoom.zoomIn(); return; }
+      if (event.key === '-' || event.key === '_') { event.preventDefault(); setChromeHidden(false); zoom.zoomOut(); return; }
+      if (event.key === '0') { event.preventDefault(); setChromeHidden(false); zoom.reset(); return; }
+    }
+    if (!hasCounter() || !isGalleryImage(current)) return;
     const delta = arrowDelta(event.key) || jumpDelta(event.key, index, list.length);
     if (!delta) return;
     event.preventDefault();
+    setChromeHidden(false);
     step(delta);
   });
   // A zoomed picture owns the horizontal gesture: one finger pans the enlarged
@@ -400,10 +501,84 @@ export function openPreview(node, options) {
   });
 
   function onFileChanged(updated) {
-    if (disposed) return;
-    if (updated) Object.assign(current, updated);
-    paint();
-    if (opts.onChanged) opts.onChanged(updated);
+    // The editor can remain open after this read-only preview was dismissed.
+    // Only the preview's repaint is tied to its lifetime, not list refresh.
+    if (!disposed) {
+      if (updated) Object.assign(current, updated);
+      paint();
+    }
+    return opts.onChanged?.(updated);
+  }
+
+  async function openPdfInNewTab() {
+    if (disposed || current.kind !== 'file') return;
+    // A standalone tab gets its own current authorization and expiry window.
+    // An inline ticket or one used by a previous tab may already be expired.
+    const fileId = current.id;
+    const revision = paintRevision;
+    if (pendingPdfTicket && pendingPdfTicket.revision === revision) return;
+    if (pendingPdfTicket) pendingPdfTicket.controller.abort();
+    const tab = window.open('about:blank', '_blank');
+    if (tab) tab.opener = null;
+    const controller = new AbortController();
+    const tracked = track(controller, -1);
+    const pending = { controller, revision };
+    pendingPdfTicket = pending;
+    const isCurrent = () => !disposed && revision === paintRevision
+      && current.id === fileId && pendingPdfTicket === pending;
+    try {
+      const payload = await request(PDF_PREVIEW_TICKET_URL, {
+        method: 'POST',
+        body: { id: fileId },
+        signal: controller.signal,
+      });
+      const ticket = payload && payload.ticket;
+      if (!ticket) throw new Error('服务器未返回预览地址。');
+      if (!isCurrent()) {
+        if (tab && !tab.closed) tab.close();
+        return;
+      }
+      const url = PDF_PREVIEW_TICKET_URL + '?t=' + encodeURIComponent(ticket);
+      if (tab && !tab.closed) tab.location.replace(url);
+      else window.open(url, '_blank', 'noopener,noreferrer');
+    } catch (error) {
+      if (tab && !tab.closed) tab.close();
+      if (isCurrent()) toast((error && error.message) || '无法在新标签页打开 PDF。', { type: 'error' });
+    } finally {
+      untrack(tracked);
+      if (pendingPdfTicket === pending) pendingPdfTicket = null;
+    }
+  }
+
+  async function copyLoadedText() {
+    if (disposed || loadedText === null) return;
+    const text = loadedText;
+    const truncated = loadedTextTruncated;
+    try {
+      if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+        throw new Error('当前环境不支持剪贴板写入。');
+      }
+      await navigator.clipboard.writeText(text);
+      toast(truncated ? '已复制当前预览文本（前 2 MiB）' : '已复制文件内容', { type: 'success', timeout: 1800 });
+    } catch (error) {
+      toast((error && error.message) || '复制失败。', { type: 'error' });
+    }
+  }
+
+  function formatFileMeta(nodeRef, dims) {
+    if (!nodeRef || nodeRef.kind === 'folder') return '';
+    const parts = [];
+    if (dims && dims.width > 0 && dims.height > 0) parts.push(dims.width + ' × ' + dims.height);
+    const k = fileKind(nodeRef.mime, nodeRef.name);
+    if (k === 'pdf') parts.push('PDF');
+    else if (k === 'code') {
+      const lang = languageOf(nodeRef.name);
+      if (lang) parts.push(lang.toUpperCase());
+    } else if (k === 'markdown') {
+      parts.push('Markdown');
+    }
+    if (Number.isFinite(Number(nodeRef.size)) && Number(nodeRef.size) >= 0) parts.push(bytes(nodeRef.size));
+    return parts.join(' · ');
   }
 
   /** True when the drawer has something to count: more than one picture, or a
@@ -423,6 +598,7 @@ export function openPreview(node, options) {
    */
   function step(delta) {
     if (disposed) return;
+    setChromeHidden(false);
     const next = stepIndex(index, delta, list.length);
     if (next < 0) return;
     if (next === index) {
@@ -436,6 +612,7 @@ export function openPreview(node, options) {
 
   /** Paints the neighbour `delta` steps away, when there is one. */
   function move(delta) {
+    setChromeHidden(false);
     const next = stepIndex(index, delta, list.length);
     if (next < 0 || next === index) { paintChrome(); return; }
     index = next;
@@ -625,24 +802,42 @@ export function openPreview(node, options) {
     if (hasHistory) historyBtn.removeAttribute('hidden');
     else historyBtn.setAttribute('hidden', 'hidden');
     editBtn.hidden = !canEditText(current);
+    const currentKind = current.kind === 'folder' ? 'folder' : fileKind(current.mime, current.name);
+    openTabBtn.hidden = currentKind !== 'pdf';
+    const isText = current.kind === 'file' && isTextLike(current.mime, current.name);
+    updateCopyTextButton(isText);
+    const metaText = formatFileMeta(current, imageMeta);
+    fileMetaEl.textContent = metaText;
+    fileMetaEl.hidden = !metaText;
     const gallery = shown && isGalleryImage(current);
     body.classList.toggle('is-gallery', gallery);
     gestureHint.hidden = !gallery;
+    stagePrevBtn.hidden = !gallery || atStart;
+    stageNextBtn.hidden = !gallery || atRealEnd;
   }
 
   function paintBody() {
+    setChromeHidden(false);
     const revision = ++paintRevision;
+    if (pendingPdfTicket && pendingPdfTicket.revision !== revision) {
+      pendingPdfTicket.controller.abort();
+    }
     const gone = () => disposed || revision !== paintRevision;
     // The outgoing frame's upgrade dies with the frame: its own gone() check
     // then discards and closes any detail decode that still lands.
     detailUpgrade = null;
+    loadedText = null;
+    loadedTextTruncated = false;
+    updateCopyTextButton(current.kind === 'file' && isTextLike(current.mime, current.name));
+    imageMeta = null;
     swipe?.cancel();
     // A new picture starts fitted: 300% of the previous photo is meaningless
     // here, and the controls must disappear while the next one loads.
     zoom.detach();
     zoomable = false;
     zoomBar.setAttribute('hidden', 'hidden');
-    body.classList.remove('centered', 'is-zoomed');
+    stageEl.classList.remove('is-zoomed');
+    body.classList.remove('centered', 'is-zoomed', 'is-video', 'is-audio');
     body.style.padding = '';
     // Derived per node, not once at open: the layout class is fixed at open
     // time, but the body is painted from whatever `current` is now, so a step
@@ -676,6 +871,18 @@ export function openPreview(node, options) {
           // The one upgrade for this frame: it reuses the fitted pixels already
           // in this canvas and holds no network of its own.
           const canvas = frame.querySelector ? frame.querySelector('.picture-canvas') : null;
+          const img = frame.querySelector ? frame.querySelector('.preview-media') : null;
+          if (detail && detail.source && detail.source.naturalWidth > 0 && detail.source.naturalHeight > 0) {
+            imageMeta = { width: detail.source.naturalWidth, height: detail.source.naturalHeight };
+            const metaText = formatFileMeta(current, imageMeta);
+            fileMetaEl.textContent = metaText;
+            fileMetaEl.hidden = !metaText;
+          } else if (img && img.naturalWidth > 0 && img.naturalHeight > 0) {
+            imageMeta = { width: img.naturalWidth, height: img.naturalHeight };
+            const metaText = formatFileMeta(current, imageMeta);
+            fileMetaEl.textContent = metaText;
+            fileMetaEl.hidden = !metaText;
+          }
           const blob = detail && detail.blob ? detail.blob : null;
           const source = detail ? detail.source : null;
           if (canvas && blob && source) {
@@ -693,6 +900,7 @@ export function openPreview(node, options) {
       return;
     }
     if (kind === 'audio' || kind === 'video') {
+      body.classList.add(kind === 'video' ? 'is-video' : 'is-audio');
       loadMedia(current, kind, body, objectUrl, gone, { track, untrack });
       return;
     }
@@ -708,7 +916,16 @@ export function openPreview(node, options) {
       return;
     }
     if (isTextLike(current.mime, current.name)) {
-      loadText(current, body, kind === 'markdown' || isMarkdown(current.mime, current.name), gone, { track, untrack });
+      loadText(current, body, kind === 'markdown' || isMarkdown(current.mime, current.name), gone, {
+        track,
+        untrack,
+        onText: (value, { truncated }) => {
+          if (gone()) return;
+          loadedText = value;
+          loadedTextTruncated = truncated;
+          updateCopyTextButton(true);
+        },
+      });
       return;
     }
     body.classList.add('centered');
@@ -718,6 +935,17 @@ export function openPreview(node, options) {
       return;
     }
     mount(body, notice('此格式暂不支持在线预览。', '下载后使用本地应用打开。', kindIcon(kind, current.name)));
+  }
+
+  function updateCopyTextButton(isText) {
+    const available = loadedText !== null;
+    copyTextBtn.hidden = !isText;
+    copyTextBtn.setAttribute('aria-disabled', available ? 'false' : 'true');
+    copyTextBtn.classList.toggle('is-disabled', !available);
+    copyTextLabel.textContent = loadedTextTruncated ? '复制预览文本' : '复制文本';
+    copyTextBtn.setAttribute('aria-label', loadedTextTruncated
+      ? '复制已载入的预览文本，文件其余部分未载入'
+      : '复制文本');
   }
 
   /**
@@ -1228,10 +1456,11 @@ async function loadPdfStreamed(node, body, disposed, requests) {
     const ticket = payload && payload.ticket;
     if (!ticket) throw new Error('服务器未返回预览地址。');
     if (disposed() || controller.signal.aborted) return;
+    const ticketUrl = PDF_PREVIEW_TICKET_URL + '?t=' + encodeURIComponent(ticket);
     const frame = h('iframe', {
       class: 'preview-frame',
       attrs: {
-        src: PDF_PREVIEW_TICKET_URL + '?t=' + encodeURIComponent(ticket) + PDF_FIT_FRAGMENT,
+        src: ticketUrl + PDF_FIT_FRAGMENT,
         title: 'PDF 预览：' + node.name,
       },
     });
@@ -1262,8 +1491,12 @@ async function loadMedia(node, kind, body, objectUrl, disposed, requests) {
     if (kind === 'video') {
       body.replaceChildren(h('video', { class: 'preview-media', attrs: { controls: 'controls', src: objectUrl(blob), playsinline: 'playsinline' } }));
     } else {
-      body.replaceChildren(h('div', { class: 'stack', style: { gap: '12px', alignItems: 'center', padding: '24px' } },
-        raw(icon('file-audio', 30)),
+      body.replaceChildren(h('div', { class: 'preview-audio-card' },
+        h('div', { class: 'preview-audio-art ios-glyph' }, raw(icon('file-audio', 32))),
+        h('div', { class: 'preview-audio-meta' },
+          h('b', { class: 'preview-audio-title', text: node.name }),
+          h('span', { class: 'preview-audio-sub', text: bytes(node.size) }),
+        ),
         h('audio', { attrs: { controls: 'controls', src: objectUrl(blob) } }),
       ));
     }
@@ -1297,6 +1530,7 @@ async function loadText(node, body, markdown, disposed, requests) {
     // the preview, the request and the truncation note cannot disagree.
     const { text, truncated } = await fetchTextPreview(contentUrl(node.id), { signal: controller.signal });
     if (disposed() || controller.signal.aborted) return;
+    if (typeof requests.onText === 'function') requests.onText(text, { truncated });
     if (markdown) {
       const article = h('article', { class: 'preview-md' });
       article.innerHTML = renderMarkdown(text);
@@ -1338,8 +1572,11 @@ async function loadText(node, body, markdown, disposed, requests) {
  */
 async function openVersionHistory(node, opts) {
   const body = h('div', { class: 'version-list', attrs: { 'aria-live': 'polite' } });
+  const controller = new AbortController();
   const handle = drawer({
     title: '历史版本',
+    routeScoped: true,
+    onClose: () => controller.abort(),
     sub: node.name,
     width: '480px',
     body,
@@ -1348,52 +1585,81 @@ async function openVersionHistory(node, opts) {
       h('button', { class: 'btn', attrs: { type: 'button' }, text: '关闭', on: { click: () => handle.close() } }),
     ],
   });
-  body.replaceChildren(h('div', { class: 'empty', style: { padding: '28px' } },
-    h('span', { class: 'spinner' }), h('p', { text: '正在载入历史…' })));
-
-  let payload;
-  try {
-    payload = await request('/files/' + node.id + '/versions');
-  } catch (error) {
-    body.replaceChildren(h('div', { class: 'empty' },
-      raw(icon('clock', 26)),
-      h('b', { text: '无法载入历史版本' }),
-      h('p', { text: (error && error.message) || '请重试。' }),
-    ));
-    return handle;
-  }
-
-  const versions = (payload && payload.versions) || [];
-  body.replaceChildren();
-  if (!versions.length) {
-    body.replaceChildren(h('div', { class: 'empty' },
-      raw(icon('clock', 26)),
-      h('b', { text: '还没有历史版本' }),
-      h('p', { text: '覆盖同名文件后会在这里留下旧内容。' }),
-    ));
-    return handle;
-  }
-
-  for (const entry of versions) {
-    const row = h('div', { class: 'version-row' },
-      h('span', { class: 'version-tag', text: 'v' + entry.version }),
-      h('span', { class: 'version-meta' },
-        h('b', { text: bytes(entry.size) }),
-        h('small', { text: relativeTime(entry.createdAt) }),
-      ),
-      h('span', { class: 'push' }),
-      h('button', {
-        class: 'btn btn-sm', attrs: { type: 'button' },
-        on: { click: () => downloadVersion(node, entry) },
-      }, raw(icon('download', 12)), '下载'),
-      h('button', {
-        class: 'btn btn-sm', attrs: { type: 'button' },
-        on: { click: () => restoreVersion(node, entry, handle, opts) },
-      }, raw(icon('rotate-ccw', 12)), '恢复'),
-    );
-    body.appendChild(row);
-  }
+  const sub = handle.el.querySelector('.drawer-head .sub');
+  let restoring = false;
+  await loadHistory();
   return handle;
+
+  async function loadHistory() {
+    if (handle.closed) return false;
+    if (sub) sub.textContent = node.name;
+    body.replaceChildren(h('div', { class: 'empty', style: { padding: '28px' } },
+      h('span', { class: 'spinner' }), h('p', { text: '正在载入历史…' })));
+
+    let payload;
+    try {
+      payload = await request('/files/' + node.id + '/versions', { signal: controller.signal });
+    } catch (error) {
+      if (handle.closed) return false;
+      body.replaceChildren(h('div', { class: 'empty' },
+        raw(icon('clock', 26)),
+        h('b', { text: '无法载入历史版本' }),
+        h('p', { text: (error && error.message) || '请重试。' }),
+      ));
+      return false;
+    }
+
+    if (handle.closed) return false;
+    // Match the version to the history the user is looking at, not stale
+    // metadata from the preview or list that opened this drawer.
+    const currentVersion = payload?.currentVersion;
+    const canRestore = Number.isSafeInteger(currentVersion) && currentVersion > 0;
+    if (sub && canRestore) sub.textContent = node.name + ' · 当前 v' + currentVersion;
+    const versions = Array.isArray(payload?.versions) ? payload.versions : [];
+    body.replaceChildren();
+    if (!versions.length) {
+      body.replaceChildren(h('div', { class: 'empty' },
+        raw(icon('clock', 26)),
+        h('b', { text: '还没有历史版本' }),
+        h('p', { text: '覆盖同名文件后会在这里留下旧内容。' }),
+      ));
+      return true;
+    }
+    if (!canRestore) {
+      body.appendChild(h('p', { class: 'dialog-note', text: '无法确认当前版本，暂不能恢复。请重新打开历史版本。' }));
+    }
+
+    for (const entry of versions) {
+      const row = h('div', { class: 'version-row' },
+        h('span', { class: 'version-tag', text: 'v' + entry.version }),
+        h('span', { class: 'version-meta' },
+          h('b', { text: bytes(entry.size) }),
+          h('small', { text: relativeTime(entry.createdAt) }),
+        ),
+        h('span', { class: 'push' }),
+        h('button', {
+          class: 'btn btn-sm', attrs: { type: 'button' },
+          on: { click: () => downloadVersion(node, entry) },
+        }, raw(icon('download', 12)), '下载'),
+        h('button', {
+          class: 'btn btn-sm', attrs: { type: 'button', disabled: !canRestore },
+          on: { click: async () => {
+            if (!canRestore || restoring || handle.closed) return;
+            restoring = true;
+            try {
+              await restoreVersion(node, entry, {
+                handle, expectedVersion: currentVersion, onChanged: opts?.onChanged, reload: loadHistory,
+              });
+            } finally {
+              restoring = false;
+            }
+          } },
+        }, raw(icon('rotate-ccw', 12)), '恢复'),
+      );
+      body.appendChild(row);
+    }
+    return canRestore;
+  }
 }
 
 /** Saves the old bytes; the live file is untouched. */
@@ -1414,21 +1680,36 @@ async function downloadVersion(node, entry) {
 }
 
 /** Restores an old version; the current content becomes a version itself. */
-async function restoreVersion(node, entry, drawerHandle, opts) {
+async function restoreVersion(node, entry, { handle, expectedVersion, onChanged, reload }) {
   const yes = await confirmDialog({
     title: '恢复到 v' + entry.version,
-    description: '当前内容会先保存为历史版本，然后换成 v' + entry.version + '。',
+    description: '当前 v' + expectedVersion + ' 会先保存为历史版本，然后换成 v' + entry.version + '。',
     confirmLabel: '恢复',
+    routeScoped: true,
   });
-  if (!yes) return;
+  if (!yes || handle.closed) return;
   try {
     const restored = await request('/files/' + node.id + '/versions/' + entry.id + '/restore', {
-      method: 'POST', body: { expectedVersion: node.version },
+      method: 'POST', body: { expectedVersion },
     });
     toast('已恢复到 v' + entry.version, { type: 'success' });
-    drawerHandle.close();
-    if (opts && opts.onChanged) opts.onChanged(restored.node);
+    handle.close();
+    try { await onChanged?.(restored.node); }
+    catch { toast('版本已恢复，列表刷新失败，请手动刷新。', { type: 'warning' }); }
   } catch (error) {
+    if (handle.closed) return;
+    if (error?.code === 'VERSION_CONFLICT') {
+      // Only refresh the read. Retrying the write against newer data demands
+      // another deliberate confirmation against the new history snapshot.
+      const refreshed = await reload();
+      if (!handle.closed) {
+        toast(refreshed
+          ? '文件已更新，未执行恢复。历史版本已刷新，请核对后重新确认。'
+          : '文件已更新，未执行恢复。无法刷新历史，请关闭并重新打开历史版本。',
+        { type: 'warning' });
+      }
+      return;
+    }
     toast((error && error.message) || '恢复失败。', { type: 'error' });
   }
 }
@@ -1463,6 +1744,7 @@ export function showDetails(node, options) {
   return dialog({
     title: '文件详情',
     description: node.name,
+    routeScoped: true,
     body,
     footer: (dlg) => [
       h('span', { class: 'push' }),

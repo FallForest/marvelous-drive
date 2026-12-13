@@ -133,14 +133,13 @@ describe('UI19: input borders clear the 3:1 non-text contrast floor', () => {
     }
   })
 
-  it('is the border the checkbox and the fields actually use', () => {
+  it('is the border the checkbox uses while fields use borderless iOS 27 fills', () => {
     const pick = /\.pick\{([\s\S]*?)\}/.exec(css(app))[1]
     assert.match(pick, /border:1\.5px solid var\(--control-border\)/)
-    // the unchecked box sits on --surface, where --border-strong measures 1.65:1
     const field = /\.input,\.textarea\{([\s\S]*?)\}/.exec(css(components))[1]
-    assert.match(field, /border:1px solid var\(--control-border\)/)
+    assert.match(field, /border:0/)
     const select = /\.select\{([\s\S]*?)\}/.exec(css(components))[1]
-    assert.match(select, /border:1px solid var\(--control-border\)/)
+    assert.match(select, /border:0/)
   })
 
   it('keeps the checked fill and the white mark unchanged', () => {

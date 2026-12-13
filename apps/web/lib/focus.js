@@ -210,6 +210,24 @@ export function restoreFocusAddress(root, address) {
   return false;
 }
 
+/** Returns the caret to the same retry action, or to the list once it is gone. */
+export function restoreSelectionActionFocus(slot, view, label) {
+  if (typeof document === 'undefined' || !label) return false;
+  const active = document.activeElement;
+  const closing = active?.closest?.('.is-closing');
+  // A still-mounted exit animation is not a live focus target. Do not touch
+  // a different control the user focused while the operation was pending.
+  if (!closing && !focusWasLost()) return false;
+  const buttons = slot?.querySelectorAll('button[aria-label]') || [];
+  const target = Array.from(buttons).find((button) => !button.disabled && button.getAttribute('aria-label') === label);
+  if (target) {
+    target.focus({ preventScroll: true });
+    if (document.activeElement === target) return true;
+  }
+  if (closing && document.activeElement === active) active.blur();
+  return focusRouteContent(view);
+}
+
 /** True when the active element is <body>, missing, or no longer in the document. */
 function focusWasLost() {
   if (typeof document === 'undefined') return false;

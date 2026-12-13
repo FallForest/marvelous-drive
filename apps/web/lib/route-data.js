@@ -2,6 +2,7 @@ import { isShareState, isTrashDeletedWithin } from './state.js';
 
 /** Directory pages and the small, shared navigation caches. No DOM or session state. */
 export const NODE_PAGE_SIZE = 100;
+export const SEARCH_PAGE_SIZE = 50;
 const CACHE_MS = 30_000;
 
 export function nodePagePath(route, { sortKey = 'name', sortDir = 'asc', offset = 0, limit = NODE_PAGE_SIZE } = {}) {
@@ -23,7 +24,7 @@ export function nodePagePath(route, { sortKey = 'name', sortDir = 'asc', offset 
 }
 
 /** One page of /search, carrying the route's filters plus paging. */
-export function searchPagePath(route, { limit = 50, offset = 0 } = {}) {
+function searchPagePath(route, { limit = SEARCH_PAGE_SIZE, offset = 0 } = {}) {
   const params = new URLSearchParams({ q: route.query || '' });
   if (route.folderId) params.set('folderId', route.folderId);
   if (route.kind) params.set('kind', route.kind);
@@ -83,27 +84,37 @@ export function createRouteData(api, now = Date.now) {
   const clear = () => { generation += 1; folders = null; stats = null; };
 
   async function page(route, options = {}) {
+    if (route.name === 'search') {
+      // Scope alone narrows nothing; opening the empty search form is local.
+      return hasSearchFilters(route) ? api.get(searchPagePath(route, options)) : { results: [] };
+    }
     return api.get(nodePagePath(route, options));
+  }
+
+  // Mutations must refresh the whole explored window, not just the first page.
+  // Keep the final response's cursor so "load more" starts after that window.
+  async function loadRows(route, options) {
+    const ticket = generation;
+    const field = route.name === 'search' ? 'results' : 'nodes';
+    let offset = Number(options.offset) || 0;
+    let payload = await page(route, options);
+    if (!options.count || !payload.hasMore) return payload;
+    const rows = [...(payload[field] || [])];
+    while (payload.hasMore && ticket === generation && (!options.isCurrent || options.isCurrent())) {
+      const next = Number(payload.offset) + Number(payload.limit);
+      if (!(next > offset && next < options.count)) break;
+      offset = next;
+      payload = await page(route, { ...options, offset });
+      rows.push(...(payload[field] || []));
+    }
+    // Rows can cross a page boundary during a concurrent rename or move.
+    return { ...payload, [field]: mergeNavigationNodes([], rows) };
   }
 
   async function load(route, options = {}) {
     if (options.force) clear();
-    const rowRequest = route.name === 'search'
-      // scope alone narrows nothing: without a term, folder or filter there is
-      // no question to ask, so the page stays empty instead of hitting /search.
-      ? (hasSearchFilters(route) ? api.get(searchPagePath(route, { limit: 50 })) : Promise.resolve({ results: [] }))
-      : (async () => {
-        const wanted = Math.max(NODE_PAGE_SIZE, options.count || NODE_PAGE_SIZE);
-        let payload = await page(route, options);
-        const rows = [...(payload.nodes || [])];
-        while (payload.hasMore && Number(payload.offset) + Number(payload.limit) < wanted) {
-          payload = await page(route, { ...options, offset: Number(payload.offset) + Number(payload.limit) });
-          rows.push(...(payload.nodes || []));
-        }
-        return { ...payload, nodes: rows };
-      })();
     const [payload, tree, usage] = await Promise.all([
-      rowRequest,
+      loadRows(route, options),
       loadFolders(),
       loadStats().catch(() => null),
     ]);

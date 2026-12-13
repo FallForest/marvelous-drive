@@ -362,12 +362,14 @@ export async function startMockServer(options = {}) {
       const q = (url.searchParams.get('q') ?? '').toLowerCase();
       const limit = Number(url.searchParams.get('limit') ?? 20);
       const scope = url.searchParams.get('scope') ?? 'all';
+      const kind = url.searchParams.get('kind');
+      const candidates = live().filter(entry => !kind || entry.kind === kind);
       // Name hits first, then content hits — the ranking the real server uses.
-      const byName = scope === 'content' ? [] : live()
+      const byName = scope === 'content' ? [] : candidates
         .filter(entry => entry.name.toLowerCase().includes(q))
         .sort((a, b) => (a.kind === b.kind ? 0 : a.kind === 'file' ? -1 : 1))
         .map(entry => ({ entry, matched: 'name', snippet: null }));
-      const byContent = scope === 'name' ? [] : live()
+      const byContent = scope === 'name' ? [] : candidates
         .filter(entry => entry.kind === 'file')
         .map(entry => {
           const original = (state.content.get(entry.id) ?? Buffer.alloc(0)).toString('utf8');

@@ -158,14 +158,11 @@ export function trapFocus(container) {
   // nothing, while a synthetic key dispatched straight at the panel worked,
   // which is exactly how this hid from the tests.
   //
-  // `previous` is read at RELEASE time, not here: the caller usually opens an
-  // overlay from inside a click handler, so at this point the active element is
-  // still the old one — but by release time the browser may have moved focus
-  // (a row re-render, a toast). What the user expects is "focus goes back where
-  // I left it", and the opener is the honest answer.
+  // Capture the opener now; it may be replaced by the time the layer closes.
   const opener = previous && previous !== document.body ? previous : null;
+  let released = false;
   const focusFirst = () => {
-    if (!container.isConnected) return;
+    if (released || !container.isConnected || container.contains(document.activeElement)) return;
     const target = focusables()[0];
     if (target) target.focus();
     else if (typeof container.focus === 'function') container.focus({ preventScroll: true });
@@ -177,20 +174,23 @@ export function trapFocus(container) {
   };
   if (typeof requestAnimationFrame === 'function') requestAnimationFrame(focusFirst);
   else focusFirst();
-  return function release() {
+  return function release({ restoreFocus = true } = {}) {
+    if (released) return;
+    released = true;
     container.removeEventListener('keydown', onKey);
-    // Restore in a microtask-free frame: the overlay is removed synchronously
-    // after this returns, and focusing a node that is about to be detached is
-    // another silent no-op.
+    if (!restoreFocus) return;
     const restore = () => {
-      const target = opener && document.contains(opener) ? opener : null;
-      if (target && typeof target.focus === 'function') {
-        target.focus({ preventScroll: true });
-        return;
+      const active = document.activeElement;
+      // A closing panel can stay mounted for its exit animation. Move focus
+      // out now, without overriding a destination the user already focused.
+      if (active && active !== document.body && active.isConnected !== false
+        && !container.contains(active)) return;
+      if (opener && document.contains(opener) && opener.isConnected !== false
+        && !opener.closest?.('.is-closing, [inert]') && typeof opener.focus === 'function') {
+        opener.focus({ preventScroll: true });
+        if (document.activeElement === opener) return;
       }
-      // Nothing to go back to: at least do not leave the caret on <body>, where
-      // the next Tab restarts from the top of the document.
-      if (document.activeElement === document.body) focusMain();
+      focusMain();
     };
     if (typeof requestAnimationFrame === 'function') requestAnimationFrame(restore);
     else restore();

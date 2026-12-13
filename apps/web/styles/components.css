@@ -66,13 +66,13 @@
 /* icon-only buttons */
 .icon-btn{
   width:32px;height:32px;display:inline-flex;align-items:center;justify-content:center;
-  border:1px solid transparent;border-radius:var(--radius-pill);
-  background:transparent;color:var(--text-muted);
+  border-radius:var(--radius-pill);
   transition:var(--transition-surface);
   transform-origin:center;
 }
-.icon-btn:hover{background:var(--hover);color:var(--text)}
-.icon-btn:active:not([disabled]){background:var(--active);transform:scale(var(--press-scale));transition-duration:var(--duration-instant)}
+.icon-btn:where(:not(.lg-glass)){border:1px solid transparent;background:transparent;color:var(--text-muted)}
+.icon-btn:not(.lg-glass):hover{background:var(--hover);color:var(--text)}
+.icon-btn:not(.lg-glass):active:not([disabled]){background:var(--active);transform:scale(var(--press-scale));transition-duration:var(--duration-instant)}
 .icon-btn[aria-pressed="true"]{color:var(--accent);background:var(--accent-soft)}
 .icon-btn[disabled]{color:var(--text-faint);background:transparent;opacity:.5}
 .icon-btn svg{width:16px;height:16px}
@@ -145,35 +145,36 @@
 .field-hint{font-size:var(--fs-xs);color:var(--text-muted);line-height:1.5}
 .input,.textarea{
   width:100%;height:36px;padding:0 12px;
-  background:var(--surface-2);color:var(--text);
-  border:1px solid var(--control-border);border-radius:var(--radius-sm);
+  background:rgba(118,118,128,.20);color:var(--text);
+  border:0;border-radius:10px;
+  box-shadow:inset 0 0 0 1px rgba(255,255,255,.06);
   font-size:var(--fs-sm);
   transition:var(--transition-colors),box-shadow var(--duration-fast) var(--ease-standard);
 }
 .textarea{height:auto;min-height:72px;padding:10px 12px;resize:vertical;line-height:1.55}
 .input::placeholder,.textarea::placeholder{color:var(--text-faint)}
-.input:hover,.textarea:hover{border-color:var(--control-border)}
-.input:focus,.textarea:focus{outline:none;border-color:var(--border-strong);background:var(--surface)}
-.input[aria-invalid="true"]{border-color:var(--danger);box-shadow:0 0 0 3px var(--danger-soft)}
-.input[disabled]{color:var(--text-faint);background:var(--surface);cursor:not-allowed}
+.input:hover,.textarea:hover,.input:focus,.textarea:focus{outline:none;background:rgba(118,118,128,.28)}
+.input[aria-invalid="true"]{box-shadow:inset 0 0 0 1px rgba(255,69,58,.55),0 0 0 3px var(--danger-soft)}
+.input[disabled]{color:var(--text-faint);background:var(--surface);cursor:not-allowed;box-shadow:none}
 
 .select{
   display:flex;width:100%;align-items:center;gap:6px;
   height:36px;padding:0 12px;min-width:0;
-  background:var(--surface-2);color:var(--text);
-  border:1px solid var(--control-border);border-radius:var(--radius-sm);
+  background:rgba(118,118,128,.22);color:var(--text);
+  border:0;border-radius:10px;
+  box-shadow:inset 0 .5px 0 rgba(255,255,255,.12);
   font-size:var(--fs-sm);text-align:left;
   transition:var(--transition-surface);
   transform-origin:center;
 }
-.select:hover{background:var(--hover)}
+.select:hover,.select[aria-expanded="true"]{background:rgba(118,118,128,.32)}
 .select.search-select,.select.trash-select,.select.shares-select{
   width:100%;min-width:0;max-width:100%;box-sizing:border-box;height:36px;
+  border-radius:var(--radius-pill);padding:0 14px;
 }
 .select:active:not([disabled]){transform:scale(var(--press-scale));transition-duration:var(--duration-instant)}
 .select:focus-visible{outline:2px solid color-mix(in srgb,var(--accent) 55%,transparent);outline-offset:1px}
-.select[aria-expanded="true"]{border-color:var(--border-strong);background:var(--hover)}
-.select[disabled]{color:var(--text-faint);background:var(--surface);cursor:not-allowed}
+.select[disabled]{color:var(--text-faint);background:var(--surface);cursor:not-allowed;box-shadow:none}
 .select .select-value{
   flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
 }
@@ -184,6 +185,39 @@
 }
 .select:hover svg{color:var(--text-secondary)}
 .select[aria-expanded="true"] svg{transform:rotate(180deg);color:var(--accent)}
+
+:root[data-theme="light"] .input,:root[data-theme="light"] .textarea{
+  background:rgba(118,118,128,.11);
+  box-shadow:inset 0 0 0 1px rgba(0,0,0,.04);
+}
+:root[data-theme="light"] .input:hover,:root[data-theme="light"] .textarea:hover,
+:root[data-theme="light"] .input:focus,:root[data-theme="light"] .textarea:focus{
+  background:rgba(118,118,128,.17);
+}
+:root[data-theme="light"] .select{
+  background:rgba(118,118,128,.12);
+  box-shadow:inset 0 .5px 0 rgba(255,255,255,.55);
+}
+:root[data-theme="light"] .select:hover,:root[data-theme="light"] .select[aria-expanded="true"]{
+  background:rgba(118,118,128,.18);
+}
+@media (prefers-color-scheme:light){
+  :root:not([data-theme="dark"]) .input,:root:not([data-theme="dark"]) .textarea{
+    background:rgba(118,118,128,.11);
+    box-shadow:inset 0 0 0 1px rgba(0,0,0,.04);
+  }
+  :root:not([data-theme="dark"]) .input:hover,:root:not([data-theme="dark"]) .textarea:hover,
+  :root:not([data-theme="dark"]) .input:focus,:root:not([data-theme="dark"]) .textarea:focus{
+    background:rgba(118,118,128,.17);
+  }
+  :root:not([data-theme="dark"]) .select{
+    background:rgba(118,118,128,.12);
+    box-shadow:inset 0 .5px 0 rgba(255,255,255,.55);
+  }
+  :root:not([data-theme="dark"]) .select:hover,:root:not([data-theme="dark"]) .select[aria-expanded="true"]{
+    background:rgba(118,118,128,.18);
+  }
+}
 
 .btn-menu{
   gap:5px;height:34px;padding:0 11px 0 12px;
@@ -205,15 +239,24 @@
 .field-error svg{width:14px;height:14px;margin-top:1px}
 
 /* search field */
-.search-field{position:relative;display:flex;align-items:center;border-radius:var(--radius-pill)}
-.search-field:focus-within .input{background:var(--surface);border-color:var(--border-strong)}
+.search-field{position:relative;display:flex;align-items:center;width:100%;min-width:0;border-radius:var(--radius-pill)}
+.search-field:focus-within .input{background:rgba(118,118,128,.28);box-shadow:none}
 .search-field input:focus-visible,.search-field input:focus{outline:none}
-.search-field > svg{position:absolute;left:11px;width:14px;height:14px;color:var(--text-muted);pointer-events:none;transition:color var(--duration-fast) var(--ease-standard)}
+.search-field > svg{position:absolute;left:12px;width:14px;height:14px;color:var(--text-muted);pointer-events:none;transition:color var(--duration-fast) var(--ease-standard)}
 .search-field:focus-within > svg{color:var(--accent)}
-.search-field .input{padding-left:32px;padding-right:34px;height:34px;border-radius:var(--radius-pill);border-color:var(--border);-webkit-appearance:none;appearance:none}
+.search-field .input{
+  padding-left:34px;padding-right:36px;height:36px;border:0;border-radius:var(--radius-pill);
+  background:rgba(118,118,128,.20);box-shadow:none;-webkit-appearance:none;appearance:none;
+}
+:root[data-theme="light"] .search-field .input{background:rgba(118,118,128,.12);box-shadow:none}
+:root[data-theme="light"] .search-field:focus-within .input{background:rgba(118,118,128,.18);box-shadow:none}
+@media (prefers-color-scheme:light){
+  :root:not([data-theme="dark"]) .search-field .input{background:rgba(118,118,128,.12);box-shadow:none}
+  :root:not([data-theme="dark"]) .search-field:focus-within .input{background:rgba(118,118,128,.18);box-shadow:none}
+}
 .search-field .input::-webkit-search-cancel-button,.search-field .input::-webkit-search-decoration{-webkit-appearance:none;appearance:none}
 .search-clear{
-  position:absolute;right:0;top:0;width:34px;height:34px;
+  position:absolute;right:0;top:0;width:36px;height:100%;
   display:grid;place-items:center;border-radius:var(--radius-pill);
   z-index:2;
 }
@@ -312,13 +355,16 @@
   padding:6px;display:flex;flex-direction:column;gap:1px;
   border-radius:22px;
   --lg-radius:22px;
-  animation:motion-sink-in var(--duration-base) var(--ease-spring-snappy) backwards;
   transform-origin:top right;
 }
-.menu.is-morphing{animation:none}
+/* Measure the final frame before starting either entrance. A CSS transform
+   during place()/createMorph() displaces the spring's source and destination.
+   openMenu only calls markAnimating for its non-morph fallback. */
+.menu.is-animating{animation:motion-sink-in var(--duration-base) var(--ease-spring-snappy) backwards}
 .menu-content{display:flex;flex-direction:column;gap:1px}
 .menu.is-start{transform-origin:top left}
-.menu.is-up{animation-name:motion-rise-in;transform-origin:bottom right}
+.menu.is-up{transform-origin:bottom right}
+.menu.is-animating.is-up{animation-name:motion-rise-in}
 .menu.is-up.is-start{transform-origin:bottom left}
 .menu-item{
   display:flex;align-items:center;gap:10px;width:100%;height:32px;padding:0 10px;
@@ -404,6 +450,10 @@
 
 @media (max-width:880px){
   .menu-item kbd{display:none}
+  .menu-content .menu-item{min-height:var(--touch-target);font-size:15px;border-radius:calc(var(--radius-lg) - 6px)}
+  .menu-content .menu-item svg{width:17px;height:17px}
+  .menu.lg-popover{--lg-radius:var(--radius-lg);border-radius:var(--lg-radius)}
+  .menu-content .menu-item:focus-visible{outline:2px solid var(--nav-tint);outline-offset:-2px}
 }
 
 /* ── compact iOS DatePicker popover ──────────────────────────── */

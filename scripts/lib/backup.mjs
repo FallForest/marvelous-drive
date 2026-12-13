@@ -3,6 +3,7 @@ import { createReadStream } from 'node:fs'
 import { chmod, copyFile, lstat, mkdir, mkdtemp, open, readdir, rename, rm, rmdir, writeFile } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { tmpdir } from 'node:os'
 
 const HASH = /^[a-f0-9]{64}$/
 const BLOCK = 512
@@ -289,6 +290,18 @@ async function extractArchive(archive, stage) {
       if (!tail.every((byte) => byte === 0)) throw new Error('Unexpected trailing archive records.')
     }
   } finally { await input.close() }
+}
+
+/** Check the same recovery layout as restore, without promoting any files. */
+export async function verifyArchive(archive) {
+  const temporaryRoot = tmpdir()
+  const stage = await mkdtemp(join(temporaryRoot, '.drive-backup-'))
+  try {
+    await extractArchive(resolve(archive), stage)
+    return await verifyBackup(stage)
+  } finally {
+    await cleanStage(stage, temporaryRoot)
+  }
 }
 
 /** Validate in a private sibling directory, then promote into an empty target. */

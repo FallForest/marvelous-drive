@@ -40,6 +40,64 @@ function taskStub(state) {
 }
 
 describe('createUploadScheduler', () => {
+  for (const action of ['pause', 'cancel']) {
+    it(action + ' during a network retry releases the slot without turning into a failure', async () => {
+      const scheduler = createUploadScheduler({ limit: 1 })
+      let calls = 0
+      const task = createUploadTask({
+        file: fileOf('flaky.txt'), hash: 'cached', retryBackoff: [1000],
+        api: { putRaw: async () => {
+          if (++calls === 1) throw Object.assign(new Error('offline'), { status: 503 })
+          return { node: { id: 'restored' } }
+        } },
+      })
+      const states = []
+      task.on('state', (event) => states.push(event.state))
+      scheduler.add(task)
+      await flush()
+      assert.equal(calls, 1)
+      task[action]()
+      await flush()
+      assert.equal(scheduler.activeCount, 0, 'the backoff must end on abort')
+      assert.equal(task.state, action === 'pause' ? 'paused' : 'canceled')
+      assert.equal(states.includes('error'), false)
+      assert.equal(calls, 1)
+      if (action === 'pause') {
+        assert.equal(scheduler.isParked(task), true)
+        await task.resume()
+        await scheduler.whenIdle()
+        assert.equal(task.state, 'done')
+        assert.equal(calls, 2)
+      } else {
+        await scheduler.whenIdle()
+        assert.equal(task.error, null)
+      }
+    })
+  }
+
+  it('canceling the last parked and waiting rows unblocks idle without resuming the queue', async () => {
+    const started = []
+    const scheduler = createUploadScheduler({ limit: 1, start: (task) => started.push(task.name) })
+    const parked = createUploadTask({ file: fileOf('parked.txt') })
+    const waiting = createUploadTask({ file: fileOf('waiting.txt') })
+    parked.pause()
+    scheduler.add(parked)
+    scheduler.pause()
+    scheduler.add(waiting)
+    let idle = false
+    scheduler.whenIdle().then(() => { idle = true })
+    parked.cancel()
+    await flush()
+    assert.equal(scheduler.isParked(parked), false)
+    assert.equal(idle, false)
+    waiting.cancel()
+    await flush()
+    assert.equal(idle, true)
+    assert.equal(scheduler.pendingCount, 0)
+    scheduler.resume()
+    assert.deepEqual(started, [])
+  })
+
   it('starts at most the concurrency limit in one round', async () => {
     const gates = new Map()
     const started = []

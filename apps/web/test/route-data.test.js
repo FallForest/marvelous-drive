@@ -87,3 +87,62 @@ it('merges metadata without duplicating a visible folder or losing a newer row',
   assert.equal(starred.get('starred'), '1')
   assert.equal(starred.has('parentId'), false)
 })
+
+it('refreshes the explored search window under the same filters and returns the last cursor', async () => {
+  const requests = []
+  const route = {
+    name: 'search', query: 'summary', kind: 'document',
+    folderId: 'a/b', scope: 'name', updatedAfter: '2026-01-01T00:00:00.000Z',
+  }
+  const loader = createRouteData({ async get(path) {
+    if (!path.startsWith('/search?')) return {}
+    const query = new URLSearchParams(path.split('?')[1])
+    requests.push(query)
+    const offset = Number(query.get('offset'))
+    return {
+      results: [{ id: 'first', version: offset }, { id: 'hit-' + offset }],
+      offset, limit: 50, hasMore: true,
+    }
+  } })
+  await loader.load(route)
+  assert.equal(requests.length, 1, 'a fresh search loads one page')
+  requests.length = 0
+  const { payload } = await loader.load(route, { force: true, count: 150 })
+  assert.deepEqual(requests.map((q) => q.get('offset')), ['0', '50', '100'])
+  for (const q of requests) {
+    assert.equal(q.get('limit'), '50')
+    assert.equal(q.get('q'), route.query)
+    for (const key of ['folderId', 'kind', 'scope', 'updatedAfter']) assert.equal(q.get(key), route[key])
+  }
+  assert.equal(payload.hasMore, true)
+  assert.equal(payload.offset, 100)
+  assert.equal(payload.limit, 50)
+  assert.deepEqual(payload.results.map((hit) => hit.id), ['first', 'hit-0', 'hit-50', 'hit-100'])
+  assert.equal(payload.results[0].version, 100)
+})
+
+it('stops at the new last page after search results shrink, even on a filter-only search', async () => {
+  const { calls, loader } = harness()
+  const { payload } = await loader.load({ name: 'search', kind: 'image' }, { force: true, count: 150 })
+  assert.equal(payload.hasMore, false)
+  assert.deepEqual(payload.results, [file])
+  await loader.load({ name: 'search', scope: 'content' }, { force: true, count: 150 })
+  assert.equal(calls.filter((path) => path.startsWith('/search?')).length, 1)
+})
+
+it('does not request another search page after navigation or a session change', async () => {
+  for (const stop of ['navigate', 'clear']) {
+    let current = true
+    const offsets = []
+    const loader = createRouteData({ async get(path) {
+      if (!path.startsWith('/search?')) return {}
+      const offset = Number(new URLSearchParams(path.split('?')[1]).get('offset'))
+      offsets.push(offset)
+      if (stop === 'navigate') current = false
+      else loader.clear()
+      return { results: [file], offset, limit: 50, hasMore: true }
+    } })
+    await loader.load({ name: 'search', query: 'hit' }, { count: 150, isCurrent: () => current })
+    assert.deepEqual(offsets, [0])
+  }
+})

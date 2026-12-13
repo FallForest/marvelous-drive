@@ -1,0 +1,22 @@
+# The app and updater both build from this root. Only admit their COPY inputs.
+**
+!package.json
+!package-lock.json
+!pnpm-workspace.yaml
+!apps/server
+!apps/web
+!apps/updater/update-agent.mjs
+!packages/cli
+!docs
+
+# Last match wins. Keep local files out even inside allowed source directories.
+**/.env*
+**/.npmrc
+**/.git
+**/.tmp
+**/.cache
+**/node_modules
+**/coverage
+**/data
+**/backups
+**/*.log

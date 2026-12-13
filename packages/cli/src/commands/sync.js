@@ -25,7 +25,7 @@ export const syncCommand = {
   details:
     'Compares content, not timestamps: a photo library keeps its EXIF capture time as\n' +
     'the file mtime, so mtime cannot say whether a file is new. A baseline under\n' +
-    '~/.config/mdrive/sync records the last agreed state per path; the first run\n' +
+    '~/.config/mdrive/sync records the last agreed state per file in the resolved drive folder; the first run\n' +
     'adopts what it finds and the second run is a no-op, which is how you verify it\n' +
     'before trusting it with 70 GB.\n\n' +
     'A path changed on both sides is reported as a conflict and left untouched.\n' +
@@ -93,7 +93,8 @@ export const syncCommand = {
     // the path look like an empty drive and upload 70 GB into the wrong place.
     const remote = await scanRemote(client, remotePath, workspace);
 
-    const store = baselinePath(localRoot, remotePath, ctx.server);
+    const remoteFolderId = remote.folders.get('');
+    const store = baselinePath(localRoot, remoteFolderId, ctx.server);
     const baseline = await readBaseline(store);
 
     const progress = ctx.flags.bool('quiet') || dryRun ? undefined : ctx.out.progress('hash');
@@ -186,9 +187,10 @@ export const syncCommand = {
     const nextCache = {};
     for (const [rel, entry] of local) nextCache[rel] = { size: entry.size, mtimeMs: entry.mtimeMs, sha256: entry.sha256 };
     await writeBaseline(store, {
-      version: 1,
+      version: 2,
       server: ctx.server,
       localRoot,
+      remoteFolderId,
       remotePath,
       updatedAt: new Date().toISOString(),
       entries: outcome.entries,

@@ -870,7 +870,7 @@ export function renderShared(root, token, ctx) {
             class: 'crumb',
             attrs: { type: 'button', title: item.name },
             text: item.name,
-            on: { click: () => { trail.length = index + 1; renderCrumbs(); void openFolder(item.id); } },
+            on: { click: () => { trail.length = index + 1; renderCrumbs(); void openFolder(item.id, true); } },
           }));
         }
       });
@@ -887,7 +887,7 @@ export function renderShared(root, token, ctx) {
             if (entry.kind === 'folder') {
               trail.push({ id: entry.id, name: entry.name, kind: 'folder' });
               renderCrumbs();
-              void openFolder(entry.id);
+              void openFolder(entry.id, true);
               return;
             }
             void openEntry(entry);
@@ -935,23 +935,46 @@ export function renderShared(root, token, ctx) {
       );
     };
 
-    const openFolder = async (parentId) => {
+    const openFolder = async (parentId, placeFocus = false) => {
       const requestId = ++openToken;
-      mount(listHost, h('div', { class: 'empty' }, h('span', { class: 'spinner' }), h('p', { text: '正在读取文件夹…' })));
+      // This pane tracks focus while exchanging the controls a visitor used.
+      // If they Tab away while waiting, the result must not bring them back.
+      const pending = h('div', { class: 'empty', attrs: { tabindex: '-1' } },
+        h('span', { class: 'spinner' }), h('p', { text: '正在读取文件夹…' }));
+      mount(listHost, pending);
+      if (placeFocus) pending.focus({ preventScroll: true });
+      const current = () => requestId === openToken && !destroyed && listHost.isConnected;
+      const paint = (content, nextFocus) => {
+        const ownsFocus = document.activeElement === pending;
+        mount(listHost, content);
+        if (ownsFocus && nextFocus) nextFocus.focus({ preventScroll: true });
+      };
       try {
         const payload = await request(shareChildrenUrl(token, state.password, parentId), { auth: false });
         // A slower answer for a folder the visitor has already left must not
         // overwrite the one they are looking at.
-        if (requestId !== openToken) return;
+        if (!current()) return;
         const entries = payload && Array.isArray(payload.entries) ? payload.entries : [];
         if (!entries.length) {
-          mount(listHost, h('div', { class: 'empty' }, h('b', { text: '这个文件夹是空的' }), h('p', { text: '分享者还没有放东西进来。' })));
+          const empty = h('div', { class: 'empty', attrs: { tabindex: '-1' } },
+            h('b', { text: '这个文件夹是空的' }), h('p', { text: '分享者还没有放东西进来。' }));
+          paint(empty, empty);
           return;
         }
-        mount(listHost, entries.map(rowFor));
+        const rows = entries.map(rowFor);
+        const first = rows[0].matches('button.public-file') ? rows[0] : rows[0].querySelector('button.public-file');
+        paint(rows, first);
       } catch (error) {
-        if (requestId !== openToken) return;
-        mount(listHost, h('p', { class: 'public-note', text: (error && error.message) || '读取文件夹失败。' }));
+        if (!current()) return;
+        const status = Number(error && error.status) || 0;
+        const canRetry = status === 0 || status === 408 || status === 429 || status >= 500;
+        const retry = canRetry ? h('button', {
+          class: 'btn', attrs: { type: 'button' }, text: '重试',
+          on: { click: () => { void openFolder(parentId, true); } },
+        }) : null;
+        const failure = h('div', { class: 'public-folder-error', attrs: { tabindex: '-1' } },
+          h('p', { class: 'public-note', text: (error && error.message) || '读取文件夹失败。' }), retry);
+        paint(failure, retry || failure);
       }
     };
 

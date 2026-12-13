@@ -37,8 +37,8 @@
 .side-label svg{width:13px;height:13px}
 
 .side-row{
-  display:flex;align-items:center;gap:9px;width:100%;height:34px;padding:0 12px;
-  border-radius:var(--radius-pill);font-size:var(--fs-sm);color:var(--text-secondary);
+  display:flex;align-items:center;gap:9px;width:100%;min-height:38px;padding:0 12px;
+  border-radius:var(--radius-pill);font-size:var(--fs-base);color:var(--text-secondary);
   transition:var(--transition-surface);
 }
 .side-row svg{width:16px;height:16px;color:var(--text-muted);transition:color var(--duration-fast) var(--ease-standard)}
@@ -151,21 +151,45 @@ button.crumb:active,.top-actions .icon-btn:active:not([disabled]){background:var
   display:none;
 }
 @media (max-width:880px){
-  .nav-toggle{display:inline-flex}
+  .nav-toggle{display:inline-flex;width:var(--touch-target);height:var(--touch-target)}
+  .top-actions,.crumbs-pill{height:var(--touch-target)}
+  .top-actions .icon-btn,.crumb{min-width:var(--touch-target);height:var(--touch-target)}
+  .top-actions .icon-btn{color:var(--nav-label)}
+  .top-actions .icon-btn svg,.nav-toggle svg{width:19px;height:19px}
+  .crumb{font-size:14px;padding-inline:9px}
+  .topbar :is(.icon-btn,button.crumb):focus-visible{outline-offset:-4px}
+  .side-row,.side-label:has(button),.user-row{min-height:var(--touch-target);flex-shrink:0}
+  .side-row{font-size:15px;gap:12px}
+  .side-row > svg:not(.caret){width:19px;height:19px}
+  .side-label button{width:var(--touch-target);height:var(--touch-target)}
+  .side-search .search-field .input{height:var(--touch-target);font-size:16px;padding-right:44px}
+  .side-search .search-clear{width:var(--touch-target)}
+  .side-search kbd{display:none}
   .mobile-dock{
     position:fixed;
-    left:16px;right:16px;
-    bottom:calc(env(safe-area-inset-bottom,0px) + 12px);
+    left:calc(16px + var(--chrome-inset-left));
+    right:calc(16px + var(--chrome-inset-right));
+    max-width:540px;margin-inline:auto;
+    bottom:calc(var(--chrome-inset-bottom) + var(--dock-gap));
     z-index:var(--z-sticky);
-    display:flex;align-items:flex-end;gap:10px;
+    display:flex;align-items:center;gap:10px;
     pointer-events:none;
-    transition:transform var(--duration-base) var(--ease-spring-snappy),opacity var(--duration-fast) var(--ease-standard);
+    transition:opacity var(--duration-fast) var(--ease-standard);
   }
-  .mobile-dock.is-condensed{
-    transform:scale(.95) translateY(4px);
+  /* Keep the backdrop root stationary. Shrink the glass surfaces only;
+     the independent scale leaves the press spring's transform intact. */
+  .mobile-dock > .lg-glass{
+    transition:scale var(--duration-slow) var(--ease-spring-snappy),
+      translate var(--duration-slow) var(--ease-spring-snappy),
+      background-color var(--duration-base) var(--ease-standard);
   }
+  .mobile-dock.is-condensed > .lg-glass{scale:.94;translate:0 4px}
+  .mobile-tabbar{transform-origin:right bottom}
+  .mobile-search-btn{transform-origin:left bottom}
+  .mobile-tabbar .lg-droplet{transform-origin:left center}
+  .mobile-tabbar[data-scrubbing] .lg-droplet{background:color-mix(in srgb,var(--nav-tint) 18%,var(--lg-droplet))}
   .mobile-tabbar{
-    flex:1;height:60px;min-width:0;
+    flex:1;height:var(--dock-height);min-width:0;
     display:flex;align-items:center;padding:4px;
     border-radius:var(--radius-pill);
     --lg-radius:var(--radius-pill);
@@ -173,21 +197,37 @@ button.crumb:active,.top-actions .icon-btn:active:not([disabled]){background:var
     position:relative;
   }
   .mobile-tab{
-    flex:1;height:52px;min-width:0;border:0;background:none;color:var(--text-secondary);
+    flex:1;height:100%;min-width:0;border:0;background:none;color:var(--nav-label);
+    touch-action:pan-y pinch-zoom;
     display:flex;flex-direction:column;align-items:center;justify-content:center;
     gap:2px;font-size:10px;font-weight:500;position:relative;z-index:1;
     border-radius:var(--radius-pill);
     transition:color var(--duration-fast) var(--ease-standard);
   }
-  .mobile-tab svg{width:20px;height:20px}
-  .mobile-tab[aria-current="page"]{color:var(--accent);font-weight:600}
+  .mobile-tab svg{width:22px;height:22px;transition:transform var(--duration-base) var(--ease-spring-bouncy)}
+  .mobile-tab:active svg{transform:scale(1.10)}
+  .mobile-tab[aria-current="page"]{color:var(--nav-tint);font-weight:600}
   .mobile-search-btn{
-    width:60px;height:60px;flex:0 0 60px;
+    width:52px;height:52px;flex:0 0 52px;
     display:grid;place-items:center;
     border-radius:var(--radius-pill);
     --lg-radius:var(--radius-pill);
     pointer-events:auto;
   }
-  .mobile-search-btn[aria-current="page"]{color:var(--accent)}
+  .mobile-search-btn[aria-current="page"]{color:var(--nav-tint)}
   .mobile-search-btn svg{width:21px;height:21px}
+}
+
+/* HIG tab bars: labels sit beside the icons when the horizontal space is
+   regular and the height is compact. Use actual bounds, not orientation:
+   landscape, desktop split view and resizable phone windows can all qualify. */
+@media (min-width:640px) and (max-width:880px) and (max-height:540px){
+  :root{--dock-height:52px}
+  .mobile-tab{flex-direction:row;gap:6px;font-size:12px}
+  .mobile-tab svg{width:20px;height:20px;flex:none}
+}
+
+@media (prefers-reduced-motion:reduce){
+  .mobile-dock.is-condensed > .lg-glass{scale:none;translate:none}
+  .mobile-tab:active svg{transform:none}
 }

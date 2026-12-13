@@ -249,8 +249,8 @@ export const downloadCommand = {
   usage: 'download NODE [DEST] [--resume] [--force]',
   details:
     'Without DEST the bytes land in the current directory under the node name.\n' +
-    'Pass "-" as DEST to stream to stdout. --resume continues a partial file with a\n' +
-    'Range request when the server answers 206.',
+    'Pass "-" as DEST to stream raw bytes to stdout. On disk, --resume continues with a\n' +
+    'Range request when the server answers 206, then checks the complete file before replacing the local copy.',
   flags: [
     { name: 'resume', kind: 'boolean', description: 'Continue a partial destination file with a Range request.' },
     { name: 'force', kind: 'boolean', short: 'f', description: 'Overwrite DEST when it already exists.' },
@@ -284,18 +284,25 @@ export const downloadCommand = {
         }
       }
     }
+    const toStdout = destination === '-';
+    const resume = !toStdout && ctx.flags.bool('resume');
+    const expectedSha256 = !toStdout && typeof node.blobHash === 'string' && /^[0-9a-f]{64}$/i.test(node.blobHash)
+      ? node.blobHash.toLowerCase() : undefined;
+    if (resume && !expectedSha256) {
+      throw new CliError('Cannot safely resume: the server did not provide a file checksum. Download a fresh copy without --resume.',
+        EXIT.ERROR, { code: 'CHECKSUM_UNAVAILABLE' });
+    }
     const started = Date.now();
-    const progress = ctx.flags.bool('quiet') ? undefined : ctx.out.progress('download ' + node.name);
+    const progress = toStdout || ctx.flags.bool('quiet') ? undefined : ctx.out.progress('download ' + node.name);
     const result = await client.download('/files/' + encodeURIComponent(node.id) + '/content', {
       destination,
       query: { download: 1 },
-      resume: ctx.flags.bool('resume'),
-      onProgress: progress
+      resume,
+      expectedSha256,
+      onProgress: progress,
+      writeChunk: toStdout ? (chunk) => ctx.out.rawChunk(chunk) : undefined
     });
-    if (destination === '-') {
-      ctx.out.raw(result.data.toString('utf8'));
-      return 0;
-    }
+    if (toStdout) return 0;
     const seconds = (Date.now() - started) / 1000;
     if (ctx.out.data({
       ok: true,

@@ -54,6 +54,33 @@ test('--scope content reports the matching sentence in --json', async t => {
   assert.match(payload.results[0].snippet, /QX-7781/);
 });
 
+test('kind is applied before the one-result limit in name and content search', async t => {
+  const h = await createHarness(t);
+  const dir = await tempDir(t);
+  const file = join(dir, 'mock-search.txt');
+  await writeFile(file, 'the mintneedle note');
+  for (const command of [
+    ['mkdir', '/amberneedle-folder'],
+    ['upload', file, '--name', 'amberneedle.txt'],
+    ['mkdir', '/mintneedle-folder'],
+    ['upload', file, '--name', 'independent.txt']
+  ]) {
+    const result = await h.run(command);
+    assert.equal(result.status, 0, result.stderr);
+  }
+  for (const [query, kind, name, matched] of [
+    ['amberneedle', 'folder', 'amberneedle-folder', 'name'],
+    ['mintneedle', 'file', 'amberneedle.txt', 'content']
+  ]) {
+    const result = await h.run(['search', query, '--kind', kind, '--limit', '1', '--json']);
+    assert.equal(result.status, 0, result.stderr);
+    const payload = JSON.parse(result.stdout);
+    assert.equal(payload.limit, 1);
+    assert.deepEqual(payload.results.map((row) => ({ name: row.name, kind: row.kind, matched: row.matched })),
+      [{ name, kind, matched }]);
+  }
+});
+
 test('an invalid scope is a usage error', async t => {
   const h = await createHarness(t);
   const result = await h.run(['search', 'x', '--scope', 'everything']);

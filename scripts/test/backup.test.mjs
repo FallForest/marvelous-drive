@@ -191,6 +191,111 @@ test('restore rejects corrupt checksums, invalid lengths, missing terminators an
   }
 })
 
+function backupCli(f, args, env = {}) {
+  return spawnSync(process.execPath, [join(repoRoot, 'scripts', 'backup.mjs'), ...args], {
+    cwd: f.root, encoding: 'utf8', env: { ...process.env, DRIVE_DATA_DIR: join(f.root, 'must-not-be-used'), ...env },
+  })
+}
+
+test('restore refuses omitted, blank, and ambiguous destination flags without touching the ambient path', async (t) => {
+  const f = await fixture(t)
+  f.db.close()
+  const backup = await createFullBackup({ ...f, name: 'isolated', offline: true })
+  for (const args of [[], ['--data'], ['--data='], ['--data', '   '], ['--data', 'one', '--data', 'two']]) {
+    const result = backupCli(f, ['restore', backup.path, ...args])
+    assert.equal(result.status, 1, result.stdout + result.stderr)
+    assert.match(result.stderr, /--data|option.*data/i)
+    for (const path of ['must-not-be-used', 'one', 'two']) assert.ok(!existsSync(join(f.root, path)))
+  }
+})
+
+test('restore honors only the explicit empty destination on an isolated fixture', async (t) => {
+  const f = await fixture(t)
+  f.db.close()
+  const backup = await createFullBackup({ ...f, name: 'isolated', offline: true })
+  const target = join(f.root, 'selected destination')
+  await mkdir(target)
+  const result = backupCli(f, ['restore', backup.path, '--data', target])
+  assert.equal(result.status, 0, result.stderr + result.stdout)
+  assert.match(result.stdout, /restored 2 verified blobs/)
+  assert.ok(existsSync(join(target, 'drive.db')))
+  assert.ok(!existsSync(join(f.root, 'must-not-be-used')))
+})
+
+test('verify detects valid and corrupted archive fixtures without restoring and always cleans staging', async (t) => {
+  const f = await fixture(t)
+  f.db.close()
+  const temporary = join(f.root, 'temp')
+  await mkdir(temporary)
+  const opts = { TEMP: temporary, TMP: temporary, TMPDIR: temporary }
+  const backup = await createFullBackup({ ...f, name: 'verified', offline: true })
+  const original = await readFile(backup.path)
+  const intact = backupCli(f, ['verify', backup.path], opts)
+  assert.equal(intact.status, 0, intact.stderr + intact.stdout)
+  assert.match(intact.stdout, /verified: 2 referenced blobs .* nothing was restored/)
+  assert.deepEqual(await readFile(backup.path), original)
+  assert.deepEqual(await readdir(temporary), [])
+
+  const edited = Buffer.from(original)
+  const contents = edited.indexOf(oldBody)
+  assert.ok(contents >= 0, 'the fixture should contain its historical bytes')
+  edited[contents] ^= 1
+  const corruptPath = join(f.root, 'bad archive.tar')
+  await writeFile(corruptPath, edited)
+  const damaged = backupCli(f, ['verify', corruptPath], opts)
+  assert.equal(damaged.status, 1, damaged.stdout + damaged.stderr)
+  assert.match(damaged.stderr, /Blob checksum mismatch/)
+  assert.deepEqual(await readdir(temporary), [])
+  assert.ok(!existsSync(join(f.root, 'must-not-be-used')))
+})
+
+test('verify accepts a compatible unmarked ustar archive, not a metadata-only snapshot', async (t) => {
+  const f = await fixture(t)
+  f.db.close()
+  const temporary = join(f.root, 'temp')
+  await mkdir(temporary)
+  const opts = { TEMP: temporary, TMP: temporary, TMPDIR: temporary }
+  const snapshot = await createDatabaseSnapshot({ ...f, name: 'only-db' })
+  const archive = join(f.root, 'portable legacy.tar')
+  const entry = (path, body) => {
+    const data = tarEntry('./' + path, { body })
+    data.write('ustar\0' + '00', 257, 8, 'ascii')
+    data.fill(0x20, 148, 156)
+    const checksum = data.subarray(0, 512).reduce((sum, byte) => sum + byte, 0)
+    data.write(checksum.toString(8).padStart(6, '0') + '\0 ', 148, 8, 'ascii')
+    return data
+  }
+  await writeFile(archive, Buffer.concat([
+    entry('drive.db', await readFile(snapshot)),
+    ...[oldBody, currentBody].map((body) => {
+      const hash = sha256(body)
+      return entry('blobs/' + hash.slice(0, 2) + '/' + hash, body)
+    }),
+    Buffer.alloc(1024),
+  ]))
+  const valid = backupCli(f, ['verify', archive], opts)
+  assert.equal(valid.status, 0, valid.stderr + valid.stdout)
+  assert.match(valid.stdout, /verified: 2 referenced blobs/)
+  const metadataOnly = backupCli(f, ['verify', snapshot], opts)
+  assert.equal(metadataOnly.status, 1)
+  assert.match(metadataOnly.stderr, /tar|archive/)
+  assert.deepEqual(await readdir(temporary), [])
+  assert.ok(!existsSync(join(f.root, 'must-not-be-used')))
+})
+
+test('backup help and mistyped commands do not fall through to creation', async (t) => {
+  const f = await fixture(t)
+  f.db.close()
+  const help = backupCli(f, ['--help'])
+  assert.equal(help.status, 0, help.stderr)
+  assert.match(help.stdout, /verify <archive\.tar>/)
+  assert.match(help.stdout, /restore <archive\.tar> --data/)
+  const unknown = backupCli(f, ['restroe', '--offline', '--out', f.outDir])
+  assert.equal(unknown.status, 1)
+  assert.match(unknown.stderr, /Unknown backup command/)
+  assert.ok(!existsSync(f.outDir))
+})
+
 const bash = process.platform === 'win32'
   ? ['C:/Program Files/Git/bin/bash.exe', 'C:/Program Files/Git/usr/bin/bash.exe'].find(existsSync)
   : '/bin/bash'

@@ -408,12 +408,13 @@ export function createUploader(options) {
    * pre-seeded with the bytes the server already holds, so the row opens at the
    * real percentage instead of 0%.
    */
-  function enqueueResume(file, session, parentId) {
+  function enqueueResume(file, session, parentId, hash = '') {
     if (retired) return null;
     const task = add(makeTask({
       file,
       parentId: parentId === undefined ? null : parentId,
       sessionId: session.id,
+      hash,
       onConflict: session.onConflict || null,
       expectedVersion: session.expectedVersion,
       expectedNodeId: session.expectedNodeId,
@@ -578,7 +579,7 @@ export function createUploader(options) {
         label: item.label,
         onResume: () => {
           if (retired) return;
-          if (typeof opts.onResume === 'function') opts.onResume(item);
+          return typeof opts.onResume === 'function' ? opts.onResume(item) : undefined;
         },
         onDiscard: () => {
           if (retired) return;

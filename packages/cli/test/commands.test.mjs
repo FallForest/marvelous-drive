@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHarness, parseJson, runCli } from './helpers.mjs';
@@ -371,6 +371,36 @@ test('cat refuses folders and non-text mimetypes', async t => {
   assert.equal(forced.stdout, 'PNG!');
 });
 
+test('download - preserves binary bytes and ignores a partial file named dash', async t => {
+  const h = await createHarness(t);
+  const dir = await tempDir(t);
+  const fixture = Buffer.from([0, 255, 195, 40, 128, 13, 10, 240, 159, 147, 132, 0, 254]);
+  const local = join(dir, 'binary-output-fixture.bin');
+  await writeFile(local, fixture);
+  const seed = await h.run(['upload', local]);
+  assert.equal(seed.status, 0, seed.stderr);
+  await writeFile(join(dir, '-'), fixture.subarray(0, 3));
+
+  const result = await h.run(['download', '/binary-output-fixture.bin', '-', '--resume'], { cwd: dir, binaryStdout: true });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout, fixture);
+  const last = h.server.requests.filter((request) => request.path.endsWith('/content')).pop();
+  assert.equal(last.headers.range, undefined, 'stdout has no partial destination to resume');
+  assert.deepEqual(await readFile(join(dir, '-')), fixture.subarray(0, 3));
+});
+
+test('download --quiet --json describes actual disk bytes without progress output', async t => {
+  const h = await createHarness(t);
+  const dir = await tempDir(t);
+  const destination = join(dir, 'quiet.md');
+  const result = await h.run(['download', '/Projects/plan.md', destination, '--quiet', '--json']);
+  assert.equal(result.status, 0, result.stderr);
+  const actual = await readFile(destination);
+  assert.equal(actual.toString('utf8'), PLAN_BODY);
+  assert.equal(JSON.parse(result.stdout).bytes, actual.byteLength);
+});
+
+
 test('download --resume continues a partial file with a Range request', async t => {
   const h = await createHarness(t);
   const dir = await tempDir(t);
@@ -389,6 +419,54 @@ test('download --resume continues a partial file with a Range request', async t 
   assert.equal(last.headers.range, 'bytes=8-', 'resume sends a Range header for the missing suffix');
   assert.equal(last.headers.authorization, 'Bearer ' + TOKEN);
 });
+
+test('download --resume refuses an unrelated prefix without touching it, then accepts the correct prefix', async t => {
+  const h = await createHarness(t);
+  const dir = await tempDir(t);
+  const target = join(dir, 'plan.md');
+  await writeFile(target, 'X'.repeat(8));
+  const failure = await h.run(['download', '/Projects/plan.md', target, '--resume', '--quiet', '--json']);
+  assert.equal(failure.status, 1);
+  assert.match(failure.stderr, /do not match the file checksum.*destination was not changed/);
+  assert.equal(await readFile(target, 'utf8'), 'X'.repeat(8));
+  assert.deepEqual(await readdir(dir), ['plan.md']);
+
+  await writeFile(target, PLAN_BODY.slice(0, 8));
+  const success = await h.run(['download', '/Projects/plan.md', target, '--resume', '--quiet', '--json']);
+  assert.equal(success.status, 0, success.stderr);
+  const result = JSON.parse(success.stdout);
+  assert.equal(result.resumed, true);
+  assert.equal(result.bytes, Buffer.byteLength(PLAN_BODY));
+  assert.equal(await readFile(target, 'utf8'), PLAN_BODY);
+  assert.deepEqual(await readdir(dir), ['plan.md']);
+});
+
+test('download --force preserves the destination when the body fails its checksum', async t => {
+  const h = await createHarness(t);
+  const dir = await tempDir(t);
+  const target = join(dir, 'plan.md');
+  await writeFile(target, 'a different existing file');
+  h.server.state.corrupt = (_entry, data) => Buffer.alloc(data.length, 0xff);
+  const result = await h.run(['download', '/Projects/plan.md', target, '--force', '--quiet']);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /do not match the file checksum/);
+  assert.equal(await readFile(target, 'utf8'), 'a different existing file');
+  assert.deepEqual(await readdir(dir), ['plan.md']);
+});
+
+test('download --resume requires a server checksum before requesting file content', async t => {
+  const h = await createHarness(t);
+  const dir = await tempDir(t);
+  const target = join(dir, 'plan.md');
+  await writeFile(target, PLAN_BODY.slice(0, 8));
+  h.server.state.nodes.get(IDS.plan).blobHash = null;
+  const result = await h.run(['download', '/Projects/plan.md', target, '--resume']);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /server did not provide a file checksum/);
+  assert.equal(await readFile(target, 'utf8'), PLAN_BODY.slice(0, 8));
+  assert.ok(!h.server.requests.some((request) => request.path.endsWith('/content')));
+});
+
 
 test('download without --resume overwrites instead of appending', async t => {
   const h = await createHarness(t);

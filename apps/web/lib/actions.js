@@ -10,11 +10,12 @@
 
 import { h, raw } from './dom.js';
 import { icon, relativeTime } from './format.js';
-import { api, request, requestArchive, clearToken, archiveDownloadUrl } from './api.js';
+import { api, request, requestArchive, getToken, clearToken, archiveDownloadUrl } from './api.js';
 import { toast, dialog, promptDialog, confirmDialog, copyText, drawer, openMenu } from './ui.js';
 import { beginInlineRename, toggleStar, renameNode, moveNode, createFolder, deleteNode, restoreNode, purgeNode } from './files.js';
 import { openPreview, showDetails } from './preview.js';
 import { openShareDialog } from './share.js';
+import { shareAbsoluteUrl, shareAvailability, shareSettingsLine } from './share-edit.js';
 import { chooseFolder } from './move.js';
 import { openWorkspacePanel } from './workspace.js';
 import { openDuplicatesDrawer } from './duplicates.js';
@@ -61,6 +62,7 @@ export function openPreviewFor(node) {
   // allowed into the folder/query the drawer was opened on — a drawer left open
   // across a navigation must not pull page two of the directory the user left.
   const route = store.state.route;
+  const openedToken = getToken();
   openPreview(node, {
     gallery: () => {
       if (store.state.route !== route) return null;
@@ -85,8 +87,16 @@ export function openPreviewFor(node) {
     onDownload: (target) => downloadOne(target),
     onShare: (target) => openShareDialog(target),
     onDetails: (target) => showDetails(target),
-    // A restore changes the row's version, so the list has to re-read.
-    onChanged: () => runtime.refreshData(),
+    // Saving or restoring changes the row even if its preview already closed.
+    // Do not refresh a public page or transfer a callback to a new session.
+    onChanged: async () => {
+      const refreshRoute = store.state.route;
+      if (!openedToken || openedToken !== getToken() || !store.state.user || refreshRoute.name === 'shared') return;
+      await runtime.refreshData();
+      if (openedToken === getToken() && store.state.route === refreshRoute && store.state.loadError) {
+        throw new Error(store.state.loadError);
+      }
+    },
   });
 }
 
@@ -301,9 +311,10 @@ function reportArchiveFailure(archive, result) {
   if (!temporary) runtime.refreshData();
 }
 
-/** Zips whatever is selected and downloads it, then drops the carrier node. */
-export async function downloadSelectionArchive() {
-  const selected = Array.from(store.state.selection).map(lookupNode).filter(Boolean);
+/** Zips the passed selection, or the current selection for the keyboard shortcut. */
+export async function downloadSelectionArchive(
+  selected = Array.from(store.state.selection).map(lookupNode).filter(Boolean),
+) {
   if (!selected.length) return;
   const handle = downloadCenter().start({
     name: selected.length > 1 ? selected.length + ' 个项目的压缩包' : (selected[0].name || '压缩包') + '.zip',
@@ -367,7 +378,7 @@ export function startRename(node) {
     ? session.shellEls.viewEl.querySelector('.frow[data-id="' + cssEscape(node.id) + '"]')
     : null;
   if (row) {
-    beginInlineRename(row, node.name, (value) => { commitRename(node, value); });
+    beginInlineRename(row, node.name, (value) => commitRename(node, value));
     return;
   }
   promptDialog({ title: '重命名', label: '名称', value: node.name }).then((value) => {
@@ -376,14 +387,24 @@ export function startRename(node) {
 }
 
 async function commitRename(node, value) {
+  const token = getToken();
+  let saved;
   try {
-    await renameNode(node, value);
-    toast('已重命名为 ' + value, { type: 'success', timeout: 2000 });
-    await runtime.refreshData();
+    saved = await renameNode(node, value);
   } catch (error) {
-    toast((error && error.message) || '重命名失败。', { type: 'error' });
-    runtime.renderShell();
+    if (getToken() === token) {
+      const message = error?.code === 'CONFLICT' ? '此文件夹中已有同名项目，请换个名称。'
+        : error?.message || '重命名失败。';
+      toast(message, { type: 'error' });
+    }
+    return null;
   }
+  if (getToken() !== token) return null;
+  const name = saved?.name || value;
+  node.name = name;
+  toast('已重命名为 ' + name, { type: 'success', timeout: 2000 });
+  runtime.refreshData();
+  return name;
 }
 
 /**
@@ -836,7 +857,7 @@ export async function deleteSelection(nodes) {
 }
 
 /**
- * Downloads several files at once, through the page's download center.
+ * Downloads the whole selection: files individually, or one ZIP if it includes a folder.
  *
  * Every file becomes a handle up front and the batch waits on all of them at
  * the same time: the center owns the real queue (its own limit decides how many
@@ -847,10 +868,14 @@ export async function deleteSelection(nodes) {
  *
  * The gap between browser save dialogs is the delivery layer's job now, not
  * this loop's: delaying here would stack a second throttle on top of the one
- * the center already applies. The counters and the summary below are unchanged.
+ * the center already applies.
  */
 export async function downloadSelection(nodes) {
-  const files = (nodes || []).filter((node) => node.kind === 'file');
+  const selected = nodes || [];
+  // Folders have no individual content stream. Use the existing ZIP path for
+  // the whole selection rather than silently dropping those folders.
+  if (selected.some((node) => node.kind === 'folder')) return downloadSelectionArchive(selected);
+  const files = selected.filter((node) => node.kind === 'file');
   if (!files.length) { toast('选择的项目中没有可下载的文件。', { type: 'warning' }); return; }
   // Created synchronously, in selection order, so the panel lists the batch in
   // the order the user picked it regardless of which transfer finishes first.
@@ -859,33 +884,26 @@ export async function downloadSelection(nodes) {
   }));
   const results = await Promise.all(handles.map((handle) => handle.done));
   const failures = [];
-  let started = 0;
+  let handedOff = 0;
+  let canceled = 0;
   for (let index = 0; index < results.length; index += 1) {
     const result = results[index];
-    // A canceled file is not a failure of the batch: the panel still offers it.
-    if (result && result.state === 'done') started += 1;
-    else if (result && result.state === 'failed') {
-      failures.push({ name: files[index].name, reason: result.message || '下载失败' });
-    }
+    // This batch hands bytes to the browser, not to a file picker. It cannot
+    // confirm a disk save, and a user cancellation is distinct from failure.
+    if (result?.state === 'done') handedOff += 1;
+    else if (result?.state === 'canceled') canceled += 1;
+    else failures.push({ name: files[index].name, reason: result?.message || '下载失败' });
   }
-  const total = files.length;
-  if (!failures.length) {
-    const canceled = total - started;
-    if (!started) { toast('已取消下载。', { type: 'info' }); return; }
-    toast(canceled ? '已下载 ' + started + ' 个，' + canceled + ' 个已取消。' : '已开始下载 ' + total + ' 个文件。', {
-      type: canceled ? 'warning' : 'success',
-      detail: canceled ? '已取消的文件仍在下载面板中，可以重试。' : '',
-    });
-    return;
-  }
+  const summary = [];
+  if (handedOff) summary.push(handedOff + ' 个已交给浏览器保存');
+  if (failures.length) summary.push(failures.length + ' 个失败');
+  if (canceled) summary.push(canceled + ' 个已取消');
   const details = failures.slice(0, 3).map((entry) => entry.name + '：' + entry.reason).join('；');
-  if (!started) {
-    toast('没有文件下载成功。', { type: 'error', detail: details + '。可在下载面板重试。' });
-    return;
-  }
-  toast('已下载 ' + started + ' 个，' + failures.length + ' 个失败。', {
-    type: 'warning',
-    detail: details + '。可在下载面板重试。',
+  const type = failures.length ? (handedOff ? 'warning' : 'error')
+    : canceled ? (handedOff ? 'warning' : 'info') : 'success';
+  toast(summary.join('，') + '。', {
+    type,
+    detail: failures.length || canceled ? (details ? details + '。' : '') + '可在下载面板重试。' : '',
   });
 }
 
@@ -1040,39 +1058,18 @@ export async function toggleStarWithToast(node) {
   }
 }
 
-/** Absolute URL of a share row, whatever shape the server returned. */
-export function shareUrlOf(share) {
-  if (!share) return '';
-  const raw = String(share.url || '');
-  if (/^https?:\/\//i.test(raw)) return raw;
-  const origin = typeof window !== 'undefined' && window.location ? window.location.origin : '';
-  return origin + (raw || '/s/' + share.token);
-}
-
 /**
- * An existing link that can be handed out again as-is.
- *
- * Only a link that is still alive, still a downloader link, not password
- * protected and not past its download budget qualifies: copying any of the
- * others would send someone a URL they cannot open, which is exactly the kind
- * of silent failure this menu entry was fixed to stop producing.
+ * An existing link that can be handed out again as-is. Keep the record with
+ * its URL so a denied clipboard can still show the actual policy and link id.
  */
-export function reusableShareUrl(shares, now) {
-  const at = now === undefined ? Date.now() : Number(now);
+export function findReusableShare(shares, now = Date.now()) {
   const list = Array.isArray(shares) ? shares : [];
   for (const share of list) {
-    if (!share || share.permission !== 'downloader') continue;
-    if (share.hasPassword) continue;
-    if (share.maxDownloads !== null && share.maxDownloads !== undefined
-      && Number(share.downloads || 0) >= Number(share.maxDownloads)) continue;
-    if (share.expiresAt) {
-      const expires = Date.parse(share.expiresAt);
-      if (Number.isFinite(expires) && expires <= at) continue;
-    }
-    const url = shareUrlOf(share);
-    if (url) return url;
+    if (share?.permission !== 'downloader' || share.hasPassword || !shareAvailability(share, now).usable) continue;
+    const url = shareAbsoluteUrl(share);
+    if (url) return { share, url };
   }
-  return '';
+  return null;
 }
 
 /**
@@ -1082,8 +1079,7 @@ export function reusableShareUrl(shares, now) {
  * A toast cannot host a button, and a link that exists on the server with no
  * visible handle is a link nobody can take back. The dialog is that handle.
  */
-function shareLinkDialog(url, options) {
-  const opts = options || {};
+function shareLinkDialog({ share, url }, opts = {}) {
   const input = h('input', {
     class: 'input',
     attrs: { type: 'text', readonly: 'readonly', 'aria-label': '下载链接', spellcheck: 'false' },
@@ -1092,8 +1088,11 @@ function shareLinkDialog(url, options) {
   const note = h('p', { class: 'muted', attrs: { 'aria-live': 'polite' }, text: opts.note || '' });
   return dialog({
     title: opts.title || '链接已创建',
-    description: '任何拿到这条链接的人都能下载，不需要密码，链接永久有效。',
-    body: h('div', { class: 'field' }, h('label', { text: '下载链接' }), input, note),
+    description: '任何拿到这条链接的人都能下载。',
+    body: h('div', { class: 'field' },
+      h('label', { text: '下载链接' }), input,
+      h('p', { class: 'muted', text: shareSettingsLine(share) }),
+      note),
     // A factory, because dialog() removes an empty footer: buttons appended
     // after it returns would end up in a detached <footer>.
     footer: (dlg) => {
@@ -1107,24 +1106,38 @@ function shareLinkDialog(url, options) {
           },
         },
       });
-      const revokeBtn = h('button', {
+      let revoking = false;
+      const revokeBtn = share.id ? h('button', {
         class: 'btn btn-danger', attrs: { type: 'button' }, text: '撤销链接',
         on: {
           click: async () => {
-            revokeBtn.disabled = true;
-            copyBtn.disabled = true;
+            if (revoking) return;
+            revoking = true;
             try {
-              await api.del('/shares/' + opts.share.id);
+              // A reused link may already have recipients. Unlike undoing the
+              // link just created, ask before taking their access away.
+              if (opts.existing && !await confirmDialog({
+                title: '撤销已有分享链接',
+                description: '撤销后，已经拿到这条链接的人也不能再打开它。',
+                confirmLabel: '撤销',
+                danger: true,
+              })) return;
+              if (dlg.closed) return;
+              revokeBtn.disabled = true;
+              copyBtn.disabled = true;
+              await api.del('/shares/' + encodeURIComponent(share.id));
               toast('链接已撤销。', { type: 'success', timeout: 2400 });
               dlg.close();
             } catch (error) {
+              note.textContent = error?.message || '撤销失败，请重试。';
+            } finally {
+              revoking = false;
               revokeBtn.disabled = false;
               copyBtn.disabled = false;
-              note.textContent = (error && error.message) || '撤销失败，请重试。';
             }
           },
         },
-      });
+      }) : null;
       const copyAndSelect = () => { input.focus(); input.select(); };
       requestAnimationFrame(copyAndSelect);
       return [
@@ -1153,19 +1166,22 @@ export async function copyShareLink(node) {
     toast(ok ? '文件夹名已复制。' : '复制失败。', { type: ok ? 'success' : 'error' });
     return;
   }
-  let existing = '';
+  let existing = null;
   try {
     const payload = await api.get('/nodes/' + node.id + '/shares');
-    existing = reusableShareUrl(payload && payload.shares);
+    existing = findReusableShare(payload?.shares);
   } catch {
     // Listing is a convenience: a failure must not block creating a link, it
     // only means the duplicate check could not be made.
-    existing = '';
   }
   if (existing) {
-    const ok = await copyText(existing);
-    if (ok) { toast('已有下载链接，已直接复制。', { type: 'success', detail: existing }); return; }
-    shareLinkDialog(existing, { title: '已有下载链接', note: '浏览器没有允许自动复制，请在这里手动复制。' });
+    const ok = await copyText(existing.url);
+    if (ok) { toast('已有下载链接，已直接复制。', { type: 'success', detail: existing.url }); return; }
+    shareLinkDialog(existing, {
+      existing: true,
+      title: '已有下载链接',
+      note: '浏览器没有允许自动复制，请在这里手动复制。',
+    });
     return;
   }
   const yes = await confirmDialog({
@@ -1183,12 +1199,11 @@ export async function copyShareLink(node) {
     toast((error && error.message) || '创建链接失败。', { type: 'error' });
     return;
   }
-  const url = shareUrlOf(share);
+  const url = shareAbsoluteUrl(share);
   const ok = await copyText(url);
   if (ok) toast('公开下载链接已创建并复制。', { type: 'success', detail: url, timeout: 6000 });
   // Either way the link now exists, so it gets a visible handle with 撤销.
-  shareLinkDialog(url, {
-    share,
+  shareLinkDialog({ share, url }, {
     title: ok ? '链接已创建' : '链接已创建，复制没有成功',
     note: ok ? '已经复制到剪贴板。撤销后这条链接立即失效。' : '浏览器没有允许自动复制，请在这里手动复制；不想要就点撤销。',
   });

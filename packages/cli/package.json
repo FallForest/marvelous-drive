@@ -1,6 +1,6 @@
 {
   "name": "@marvelous-drive/cli",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "private": true,
   "description": "Command line client for Marvelous Drive",
   "type": "module",

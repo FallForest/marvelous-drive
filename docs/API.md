@@ -66,6 +66,7 @@ type Node = {
 | POST | `/nodes` | `{ name, kind?, parentId? }` → `201 { node }` |
 | PUT | `/nodes/:id` | `{ name?, parentId?, expectedVersion? }` → `{ node }` |
 | DELETE | `/nodes/:id` | Soft delete with cascade → `{ ok, trashed }` |
+| POST | `/nodes/:id/trash-duplicate` | `{ keeperId, expectedHash }` from the duplicate report → `{ ok, trashed: 1 }`. Both distinct files must still be live, owned by the caller and match the reported hash. Otherwise `409 DUPLICATE_CHANGED` with no change |
 | POST | `/nodes/:id/restore` | Restores the node and its trashed descendants → `{ node }` |
 | DELETE | `/nodes/:id/permanent` | Trashed nodes only; drops blobs whose refcount hits zero → `{ ok, purged }` |
 | PUT | `/nodes/:id/star` | `{ starred: boolean }` → `{ starred }` |
@@ -407,12 +408,15 @@ a long max-age would serve yesterday's code after every deploy.
 ## Search, stats, system
 
 ```http
-GET /search?q=&limit=20&scope=all|name|content
+GET /search?q=&limit=20&offset=0&scope=all|name|content&kind=
                             → { results: [{ id, name, kind, parentId, size, mime, updatedAt, path, matched, snippet }], scope }
 GET /storage/stats          → { stats: { files, folders, trashed, bytes, quotaBytes, starred, shares, uploads } }
 GET /healthz                → { status: "ok", version }
 GET /system/version         → { version, name: "Marvelous Drive" }
 ```
+
+The optional `kind=folder` or `kind=file` selects a node type before ranking and
+paging. File format filters such as `kind=pdf` are also available.
 
 ## Static client
 

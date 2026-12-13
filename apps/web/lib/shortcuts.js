@@ -247,7 +247,7 @@ export function hasCustomShortcutBindings() {
 
 /**
  * Sets or unbinds a shortcut for `actionId`.
- * Returns `{ ok: true, binding }` or `{ ok: false, conflictId, conflictLabel }`.
+ * Returns the binding, plus the conflicting action when it is already in use.
  */
 export function setShortcutBinding(actionId, binding, { force = false } = {}) {
   const action = ACTION_MAP.get(actionId);
@@ -260,7 +260,7 @@ export function setShortcutBinding(actionId, binding, { force = false } = {}) {
       if (other.id === actionId) continue;
       if (getShortcutBinding(other.id) === norm) {
         if (!force) {
-          return { ok: false, conflictId: other.id, conflictLabel: other.label };
+          return { ok: false, binding: norm, conflictId: other.id, conflictLabel: other.label };
         }
         if (other.defaultBinding === '') delete customBindings[other.id];
         else customBindings[other.id] = '';
@@ -276,12 +276,11 @@ export function setShortcutBinding(actionId, binding, { force = false } = {}) {
   return { ok: true, binding: norm };
 }
 
-/** Restores a single action to its default binding. */
+/** Restores one default subject to the same conflict check as recording it. */
 export function resetShortcutBinding(actionId) {
-  if (!ACTION_MAP.has(actionId)) return;
-  delete customBindings[actionId];
-  writeStoredBindings();
-  notifyChange();
+  const action = ACTION_MAP.get(actionId);
+  if (!action) return { ok: false, error: 'unknown_action' };
+  return setShortcutBinding(actionId, action.defaultBinding);
 }
 
 /** Restores all actions to their default bindings. */

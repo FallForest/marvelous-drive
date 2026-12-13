@@ -7,6 +7,9 @@
  *   node scripts/storage-check.mjs [--server URL]
  */
 
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { readZip } from '../apps/server/src/text/zip-read.js'
 import { serverUrl, runBrowserCheck, signUpInPage, sleep } from './lib/browser.mjs'
 
 const server = serverUrl()
@@ -15,6 +18,17 @@ process.exit(await runBrowserCheck({ title: 'Storage surface check', network: tr
   await page.navigate(server + '/', { settle: 1300 })
   const session = await signUpInPage(page, { prefix: 'storage', password: 'storage check password' })
   check('signed in', typeof session.token === 'string' && session.token.length > 20)
+
+  const downloadPath = page.downloadDirectory()
+  const downloads = []
+  const completed = new Set()
+  const onEvent = page.onEvent.bind(page)
+  page.onEvent = (event) => {
+    if (event.method === 'Browser.downloadWillBegin') downloads.push(event.params)
+    if (event.method === 'Browser.downloadProgress' && event.params.state === 'completed') completed.add(event.params.guid)
+    return onEvent(event)
+  }
+  await page.send('Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath, eventsEnabled: true })
 
   const seeded = await page.run(async () => {
     const token = localStorage.getItem('mdrive-token')
@@ -28,8 +42,8 @@ process.exit(await runBrowserCheck({ title: 'Storage surface check', network: tr
     })
     await put('parentId=' + folder.node.id + '&name=slides.pptx', new Uint8Array(2000), 'application/octet-stream')
     await put('name=chart.png', new Uint8Array(4000), 'image/png')
-    await put('name=notes.md', '# notes', 'text/markdown')
-    return { folder: folder.node.id }
+    const notes = await (await put('name=notes.md', '# notes', 'text/markdown')).json()
+    return { folder: folder.node.id, notes: notes.node.id }
   })
   check('seed data created', typeof seeded.folder === 'string')
 
@@ -54,7 +68,49 @@ process.exit(await runBrowserCheck({ title: 'Storage surface check', network: tr
   const menuLabels = await page.evaluate("Array.from(document.querySelectorAll('.menu-item')).map((node) => node.innerText.trim())")
   check('menu offers "下载为 ZIP"', menuLabels.some((label) => /下载为 ZIP/.test(label)), JSON.stringify(menuLabels))
 
-  // Selection archive: pick two rows and use the shortcut, then confirm the zip.
+  // Download selected through the actual batch control. A folder must not
+  // disappear merely because a flat file sits next to it in the selection.
+  await page.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+  await page.waitFor("!document.querySelector('.menu')")
+  const downloadSelection = async (ids) => {
+    const preceding = downloads.length
+    const point = await page.run((selection) => {
+      for (const id of selection) document.querySelector('.frow[data-id="' + id + '"] .pick').click()
+      const button = document.querySelector('.sel-bar [aria-label="下载所选项目"]')
+      const rect = button.getBoundingClientRect()
+      return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 }
+    }, ids)
+    await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', ...point, button: 'left', clickCount: 1 })
+    await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...point, button: 'left', clickCount: 1 })
+    const started = Date.now()
+    let item
+    while (Date.now() - started < 10000) {
+      item = downloads.slice(preceding).find((download) => completed.has(download.guid))
+      if (item) break
+      await sleep(100)
+    }
+    await page.run(() => document.querySelector('.sel-bar .sel-close').click())
+    await page.waitFor("!document.querySelector('.sel-bar')")
+    return item && { name: item.suggestedFilename, bytes: readFileSync(join(downloadPath, item.guid)) }
+  }
+  const folderOnly = await downloadSelection([seeded.folder])
+  const folderZip = folderOnly?.name.endsWith('.zip') ? readZip(folderOnly.bytes) : undefined
+  check('downloading a selected folder saves a ZIP with its child',
+    folderZip?.get('报告/slides.pptx')?.equals(Buffer.alloc(2000)) === true && !folderZip.has('notes.md'),
+    folderOnly?.name || 'no download')
+  const mixed = await downloadSelection([seeded.folder, seeded.notes])
+  const mixedZip = mixed?.name.endsWith('.zip') ? readZip(mixed.bytes) : undefined
+  check('a mixed selection saves the selected file and the folder contents in one ZIP',
+    mixedZip?.get('notes.md')?.toString('utf8') === '# notes'
+    && mixedZip.get('报告/slides.pptx')?.equals(Buffer.alloc(2000)) === true && !mixedZip.has('chart.png'),
+    mixed?.name || 'no download')
+
+  const fileOnly = await downloadSelection([seeded.notes])
+  check('selecting only a file still saves it separately rather than packaging a ZIP',
+    fileOnly?.name === 'notes.md' && fileOnly.bytes.toString('utf8') === '# notes',
+    fileOnly?.name || 'no download')
+
+  // The API also handles direct requests with a mixed selection.
   const selection = await page.run(async () => {
     const token = localStorage.getItem('mdrive-token')
     const headers = { authorization: 'Bearer ' + token }

@@ -78,9 +78,10 @@ while the multiplier is above fit, so a drag can never page the album by acciden
   picture previews use, and a late response is dropped before it can paint or
   create an object URL. Shared audio/video keep native Range requests unchanged,
   and the public share's PDF reader keeps the Blob progress surface above.
-- Closing a preview keeps the folder route. Browser Back history management is
-  outside this change; the visible Close button and Escape are the supported
-  dismissal actions.
+- Closing a preview keeps the current route. Navigating to another route,
+  including with Back or Forward, dismisses read-only preview, version history
+  and details. Returning does not reopen them. The text editor stays open
+  until you close it so the unsaved-draft confirmation still applies.
 
 ## Text editing
 

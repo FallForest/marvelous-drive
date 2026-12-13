@@ -62,6 +62,42 @@ async function seedRemote(h, folder, files, dir) {
 
 /* ── P0: downloads must be verified before they are published ─────────── */
 
+test('a renamed folder retains its history while a new folder at the same path does not inherit it', async (t) => {
+  const h = await createHarness(t);
+  const local = await tempDir(t);
+  const staging = await tempDir(t);
+  const name = 'plan.txt';
+  await writeFile(join(local, name), 'synthetic accepted plan');
+  await seedRemote(h, '/Sync', { [name]: 'synthetic accepted plan' }, staging);
+
+  const adopted = await h.run(['sync', local, '/Sync', '--json']);
+  assert.equal(adopted.status, 0, adopted.stderr);
+  assert.equal(JSON.parse(adopted.stdout).summary.unchanged, 1);
+
+  const move = await h.run(['mv', '/Sync', '/Renamed']);
+  assert.equal(move.status, 0, move.stderr);
+  await seedRemote(h, '/Sync', { [name]: 'alternate plan for another folder' }, staging);
+
+  const candidate = await h.run(['sync', local, '/Sync', '--dry-run', '--json']);
+  assert.equal(candidate.status, 0, candidate.stderr);
+  assert.deepEqual(JSON.parse(candidate.stdout).plan.map(({ action, reason }) => [action, reason]), [
+    ['conflict', 'no-baseline'],
+  ]);
+
+  const modified = join(staging, name);
+  await writeFile(modified, 'edited plan from the original folder');
+  const updated = await h.run(['upload', modified, '--to', '/Renamed']);
+  assert.equal(updated.status, 0, updated.stderr);
+  const existing = await h.run(['sync', local, '/Renamed', '--dry-run', '--json']);
+  assert.equal(existing.status, 0, existing.stderr);
+  assert.deepEqual(JSON.parse(existing.stdout).plan.map(({ action, reason }) => [action, reason]), [
+    ['download', 'remote-changed'],
+  ]);
+  assert.equal(await readFile(join(local, name), 'utf8'), 'synthetic accepted plan', 'both checks were dry runs');
+  assert.equal((await readdir(join(h.configDir, 'sync'))).length, 1, 'dry runs must not fork or advance the baseline');
+});
+
+
 test('a corrupt sync download leaves the local file and baseline intact, and a retry succeeds', async (t) => {
   const h = await createHarness(t);
   const local = await tempDir(t);

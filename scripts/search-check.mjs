@@ -6,7 +6,7 @@
  *   node scripts/search-check.mjs [--server URL]
  */
 
-import { serverUrl, runBrowserCheck, signUpInPage } from './lib/browser.mjs'
+import { serverUrl, runBrowserCheck, signUpInPage, sleep } from './lib/browser.mjs'
 
 const server = serverUrl()
 
@@ -110,5 +110,56 @@ process.exit(await runBrowserCheck({ title: 'Content search check' }, async (pag
   check('the sidebar reports real usage on the search page', !/已用 0 B/.test(used), JSON.stringify(used))
 
   await page.shot('search-content')
+
+  // Keep the caret through the search it requested, but not through an
+  // unrelated navigation after the results are on screen.
+  await page.run(() => {
+    const input = document.querySelector('.side-search input')
+    input.focus()
+    input.value = '采购合同'
+    input.setSelectionRange(2, 2)
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await page.waitFor("document.querySelector('.frow .name')?.textContent === '采购合同.docx'")
+  const caret = await page.evaluate("({ sidebar: document.activeElement.matches('.side-search input'), start: document.activeElement.selectionStart })")
+  check('a sidebar search preserves the caret through its results repaint', caret.sidebar && caret.start === 2, JSON.stringify(caret))
+  await page.run(() => document.querySelector('.frow [aria-label^="打开所在文件夹"]').focus())
+  for (const type of ['keyDown', 'keyUp']) {
+    await page.send('Input.dispatchKeyEvent', { type, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13,
+      ...(type === 'keyDown' ? { text: '\r', unmodifiedText: '\r' } : {}) })
+  }
+  await page.waitFor("location.pathname === '/' && document.querySelector('[data-route-heading]')?.textContent === '全部文件'")
+  check('keyboard navigation from a result focuses the opened folder instead of the old search',
+    await page.evaluate("document.activeElement.matches('#view, [data-route-heading]')"),
+    await page.evaluate("document.activeElement.tagName"))
+
+  // Chrome's native composition emits real trusted events. A candidate must
+  // be allowed to sit for longer than the 320 ms live-search debounce without
+  // replacing the field, even if ordinary typing already queued a search.
+  await page.run(() => {
+    const input = document.querySelector('.side-search input')
+    input.focus()
+    const ime = { input, composing: false, enter: false, committed: '' }
+    window.__searchImeProbe = ime
+    input.addEventListener('input', (event) => { if (event.isTrusted && event.isComposing) ime.composing = true })
+    input.addEventListener('keydown', (event) => { if (event.isTrusted && event.isComposing && event.key === 'Enter') ime.enter = true })
+    input.addEventListener('compositionend', (event) => { ime.committed = event.data })
+  })
+  await page.send('Input.insertText', { text: 'ca' })
+  await page.send('Input.imeSetComposition', { text: 'cai gou', selectionStart: 7, selectionEnd: 7, replacementStart: 0, replacementEnd: 2 })
+  await sleep(550)
+  const candidate = await page.evaluate("({ trusted: window.__searchImeProbe.composing, value: window.__searchImeProbe.input.value, focused: document.activeElement === window.__searchImeProbe.input, path: location.pathname })")
+  check('unfinished Chinese composition does not trigger the sidebar search or replace its input',
+    candidate.trusted && candidate.value === 'cai gou' && candidate.focused && candidate.path === '/', JSON.stringify(candidate))
+  for (const type of ['rawKeyDown', 'keyUp']) {
+    await page.send('Input.dispatchKeyEvent', { type, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 })
+  }
+  check('Enter inside the IME is not treated as a request to search',
+    await page.evaluate("window.__searchImeProbe.enter && location.pathname === '/' && document.activeElement === window.__searchImeProbe.input"))
+  await page.send('Input.insertText', { text: '采购合同' })
+  await page.waitFor("new URLSearchParams(location.search).get('q') === '采购合同' && document.querySelector('.frow .name')?.textContent === '采购合同.docx'")
+  check('committing the Chinese candidate searches only for the finalized text',
+    await page.evaluate("window.__searchImeProbe.committed === '采购合同' && document.activeElement.matches('.side-search input') && document.activeElement.value === '采购合同'"))
+
   check('no console errors', page.consoleErrors.length === 0, page.consoleErrors.slice(0, 2).join(' | '))
 }))

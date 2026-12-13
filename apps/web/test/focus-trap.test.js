@@ -33,7 +33,7 @@ function makeElement(tag, { focusable = false, connected = true } = {}) {
     addEventListener(type, handler) { element.listeners[type] = handler; },
     removeEventListener(type) { delete element.listeners[type]; },
     querySelectorAll: () => [],
-    contains(other) { return other === element; },
+    contains(other) { return other === element || element.querySelectorAll().includes(other); }
   };
   return element;
 }
@@ -62,6 +62,19 @@ describe('trapFocus', () => {
     assert.equal(document.activeElement.tagName, 'BUTTON');
   });
 
+  it('does not replace input focus claimed before the first frame', () => {
+    const frames = [];
+    globalThis.requestAnimationFrame = (fn) => { frames.push(fn); return frames.length; };
+    const input = makeElement('textarea');
+    const button = makeElement('button');
+    const panel = makeElement('aside');
+    panel.querySelectorAll = () => [button, input];
+    trapFocus(panel);
+    input.focus();
+    frames.shift()();
+    assert.equal(document.activeElement, input);
+  });
+
   it('does not focus a detached panel', () => {
     document.activeElement = document.body;
     const panel = makeElement('div', { connected: false });
@@ -81,7 +94,8 @@ describe('trapFocus', () => {
     const opener = makeElement('button');
     document.activeElement = opener;
     const panel = makeElement('div');
-    panel.querySelectorAll = () => [makeElement('button')];
+    const button = makeElement('button');
+    panel.querySelectorAll = () => [button];
     const release = trapFocus(panel);
     release();
     assert.equal(document.activeElement, opener);
@@ -98,6 +112,34 @@ describe('trapFocus', () => {
     release();
     assert.notEqual(document.activeElement, document.body);
   });
+
+  it('moves focus out of an animating drawer whose opener was detached', () => {
+    const opener = makeElement('button')
+    document.activeElement = opener
+    const input = makeElement('textarea')
+    const panel = makeElement('aside')
+    panel.querySelectorAll = () => [input]
+    const main = makeElement('main')
+    document.querySelector = () => main
+    const release = trapFocus(panel)
+    opener.isConnected = false
+    release()
+    assert.equal(panel.isConnected, true)
+    assert.equal(document.activeElement, main)
+    assert.deepEqual(main.lastFocusOptions, { preventScroll: true })
+  })
+
+  it('does not steal focus from a control that gained it before a close', () => {
+    const opener = makeElement('button')
+    document.activeElement = opener
+    const panel = makeElement('aside')
+    panel.querySelectorAll = () => [makeElement('button')]
+    const release = trapFocus(panel)
+    const nextEditor = makeElement('textarea')
+    nextEditor.focus()
+    release()
+    assert.equal(document.activeElement, nextEditor)
+  })
 
   it('removes its key listener on release', () => {
     const panel = makeElement('div');

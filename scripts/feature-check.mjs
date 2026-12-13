@@ -33,6 +33,7 @@ process.exit(await runBrowserCheck({ title: 'Feature surface check' }, async (pa
     await put('shot.png', 'image/png', png)
     await put('dupA.txt', 'text/plain', 'identical content')
     await put('dupB.txt', 'text/plain', 'identical content')
+    await put('dupC.txt', 'text/plain', 'identical content')
     localStorage.setItem('mdrive-token', login.token)
     return { folder: folder.node.id }
   })
@@ -62,20 +63,47 @@ process.exit(await runBrowserCheck({ title: 'Feature surface check' }, async (pa
   const draggable = await page.evaluate("Array.from(document.querySelectorAll('[data-id]')).filter((n) => n.getAttribute('draggable') === 'true').length")
   check('rows are draggable', draggable >= 3, String(draggable))
 
-  await page.evaluate("(function () { const b = document.querySelector('[aria-label=\"账号菜单\"]'); if (b) b.click(); })()")
-  await sleep(400)
-  const menu = await page.evaluate("Array.from(document.querySelectorAll('.menu-item')).map((n) => n.innerText.trim())")
-  check('user menu offers 重复文件', menu.some((label) => /重复文件/.test(label)), JSON.stringify(menu))
-
-  await page.run(() => {
-    const item = Array.from(document.querySelectorAll('.menu-item')).find((n) => /重复文件/.test(n.innerText))
-    if (item) item.click()
-  })
-  await sleep(1800)
-
-  const dup = await page.evaluate("(document.querySelector('.drawer') || {}).innerText || 'missing'")
-  check('duplicates drawer lists the pair', /dupA|dupB|重复/.test(dup), JSON.stringify(dup.slice(0, 140)))
-
+  await page.run(() => document.querySelector('.topbar [aria-label="设置"]').click())
+  await page.waitFor("document.querySelector('.settings-tab[data-tab=system]')")
+  await page.run(() => document.querySelector('.settings-tab[data-tab=system]').click())
+  const cleanup = await page.run(() => [...document.querySelectorAll('.settings-row')].find((row) => row.textContent === '重复文件清理')?.textContent)
+  check('workspace settings offer duplicate cleanup', cleanup === '重复文件清理')
+  await page.run(() => [...document.querySelectorAll('.settings-row')].find((row) => row.textContent === '重复文件清理').click())
+  await page.waitFor("document.querySelector('.duplicates-drawer .dup-group')")
+  const dup = await page.evaluate("document.querySelector('.duplicates-drawer').innerText")
+  check('duplicates drawer lists three copies', /3 个文件/.test(dup), JSON.stringify(dup.slice(0, 140)))
   await page.shot('duplicates')
-  check('no console errors', page.consoleErrors.length === 0, page.consoleErrors.slice(0, 2).join(' | '))
+
+  const ids = await page.run(async () => {
+    const headers = { authorization: 'Bearer ' + localStorage.getItem('mdrive-token') }
+    const response = await fetch('/api/v1/storage/duplicates', { headers })
+    return (await response.json()).groups[0].nodes.map((item) => item.id)
+  })
+  await page.run(() => [...document.querySelectorAll('.dup-group button')].find((button) => button.textContent === '只保留第一个').click())
+  await page.waitFor("document.querySelector('.dialog:not(.is-closing) .btn-danger')")
+  const changed = await page.run(async (id) => {
+    const headers = { authorization: 'Bearer ' + localStorage.getItem('mdrive-token'), 'content-type': 'text/plain' }
+    const response = await fetch('/api/v1/files/' + id + '/content', { method: 'PUT', headers, body: 'new working content' })
+    return response.ok
+  }, ids[1])
+  check('a copy is edited while the cleanup confirmation is open', changed)
+  await page.run(() => document.querySelector('.dialog:not(.is-closing) .btn-danger').click())
+  await page.waitFor("document.querySelector('.toast.is-warning')?.textContent.includes('已移除 1 个副本')")
+  const result = await page.run(async (wanted) => {
+    const headers = { authorization: 'Bearer ' + localStorage.getItem('mdrive-token') }
+    const read = async (id) => (await (await fetch('/api/v1/nodes/' + id, { headers })).json()).node
+    const [keeper, changed, duplicate] = await Promise.all(wanted.map(read))
+    const edit = await (await fetch('/api/v1/files/' + changed.id + '/content', { headers })).text()
+    return { keeper: keeper.deletedAt, edited: changed.deletedAt, duplicate: duplicate.deletedAt, edit,
+      message: document.querySelector('.toast.is-warning').innerText }
+  }, ids)
+  check('cleanup keeps the original and the changed copy, recycling only the true duplicate',
+    !result.keeper && !result.edited && !!result.duplicate && result.edit === 'new working content', JSON.stringify(result))
+  check('the cleanup report counts one recycled file and one skipped file',
+    result.message.includes('已移除 1 个副本') && result.message.includes('跳过 1 个'), result.message)
+  await page.waitFor("!document.querySelector('.duplicates-drawer .dup-group')")
+  const errors = page.consoleErrors.slice()
+  const conflict = errors.findIndex((line) => /409 \(Conflict\)/.test(line))
+  if (conflict >= 0) errors.splice(conflict, 1)
+  check('no unexpected console errors', errors.length === 0, errors.slice(0, 2).join(' | '))
 }))

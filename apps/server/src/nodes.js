@@ -281,6 +281,26 @@ export function trashNode(userId, id) {
 }
 
 /**
+ * A duplicate report is a snapshot. Revalidate the two owned, live files
+ * under the same write transaction that sends the extra copy to the trash.
+ */
+export function trashDuplicateNode(userId, id, { keeperId, expectedHash } = {}) {
+  if (typeof keeperId !== 'string' || !keeperId || keeperId === id
+    || typeof expectedHash !== 'string' || !/^[0-9a-f]{64}$/.test(expectedHash)) {
+    throw fail(400, 'INVALID_INPUT', 'A distinct keeper and the duplicate report hash are required.')
+  }
+  return transaction(() => {
+    // Same ownership scope as the duplicate report. Every mismatch returns
+    // one conflict without revealing what changed or who owns a missing row.
+    const { matched } = db.prepare(`SELECT COUNT(*) AS matched FROM nodes
+      WHERE user_id=? AND id IN (?,?) AND kind='file' AND deleted_at IS NULL AND blob_hash=?`)
+      .get(userId, id, keeperId, expectedHash)
+    if (matched !== 2) throw fail(409, 'DUPLICATE_CHANGED', 'The two files are no longer copies in this report.')
+    return trashNode(userId, id)
+  })
+}
+
+/**
  * Restores `id` and the trashed descendants that belong to its deletion batch.
  *
  * The batch is the operation, not the time: a child that was deleted on its own

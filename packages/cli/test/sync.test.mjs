@@ -258,7 +258,7 @@ describe('scanLocal', () => {
 });
 
 describe('baseline', () => {
-  it('round-trips and is keyed by the (server, local root, remote path) triple', async () => {
+  it('round-trips and is keyed by the (server, local root, remote folder id) triple', async () => {
     const path = baselinePath('/local/photos', '/照片', 'http://127.0.0.1:4400');
     await writeBaseline(path, { version: 1, entries: { 'a.jpg': { sha256: 'abc', size: 1, remoteId: 'n1', version: 3 } } });
     const back = await readBaseline(path);
@@ -267,9 +267,9 @@ describe('baseline', () => {
     await rm(path, { force: true });
   });
 
-  it('two remote paths on the same local folder get separate memories', () => {
-    const a = baselinePath('/local/photos', '/Photos', 'http://s');
-    const b = baselinePath('/local/photos', '/Backup', 'http://s');
+  it('two remote folders on the same local folder get separate memories', () => {
+    const a = baselinePath('/local/photos', 'photos-folder-id', 'http://s');
+    const b = baselinePath('/local/photos', 'backup-folder-id', 'http://s');
     assert.notEqual(a, b);
   });
 

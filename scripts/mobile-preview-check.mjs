@@ -500,9 +500,87 @@ process.exit(await runBrowserCheck({ title: 'Mobile preview check', network: tru
     JSON.stringify(servedPdf))
   await page.shot('mobile-preview-03-pdf-desktop')
 
+  // The window handoff is observed through a test tab object; requests and
+  // Range reads still go to the real fixture server. Never log the ticket.
+  await page.run(() => {
+    const originalFetch = window.fetch
+    const originalOpen = window.open
+    const frame = document.querySelector('.preview-drawer .preview-frame')
+    const probe = {
+      requests: 0, opened: 0, aborted: 0, closed: 0, urls: [], isolated: [],
+      hold: false, inlineSrc: frame.getAttribute('src'),
+      button: [...document.querySelectorAll('.preview-drawer button')].find((button) => button.textContent === '新标签页打开'),
+      restore() { window.fetch = originalFetch; window.open = originalOpen },
+    }
+    window.__pdfTabProbe = probe
+    window.open = (url, _target, features) => {
+      probe.opened += 1
+      if (url !== 'about:blank') {
+        probe.urls.push(url)
+        probe.isolated.push(String(features).includes('noopener'))
+        return null
+      }
+      const tab = {
+        opener: window, closed: false,
+        location: { replace(next) { probe.urls.push(next); probe.isolated.push(tab.opener === null) } },
+        close() { if (!tab.closed) probe.closed += 1; tab.closed = true },
+      }
+      return tab
+    }
+    window.fetch = (input, init = {}) => {
+      if (init.method !== 'POST' || !String(input).endsWith('/api/v1/pdf-preview-ticket')) return originalFetch(input, init)
+      probe.requests += 1
+      if (!probe.hold) return originalFetch(input, init)
+      return new Promise((_, reject) => {
+        init.signal.addEventListener('abort', () => {
+          probe.aborted += 1
+          reject(new DOMException('The operation was aborted.', 'AbortError'))
+        }, { once: true })
+      })
+    }
+  })
+  try {
+    await page.run(() => {
+      window.__pdfTabProbe.button.click()
+      window.__pdfTabProbe.button.click()
+    })
+    await page.waitFor('window.__pdfTabProbe.urls.length === 1', { label: 'the first standalone PDF handoff' })
+    check('rapid clicks coalesce into one pending popup and one authorized request',
+      await page.evaluate('window.__pdfTabProbe.opened === 1 && window.__pdfTabProbe.requests === 1'))
+    await page.run(() => window.__pdfTabProbe.button.click())
+    await page.waitFor('window.__pdfTabProbe.urls.length === 2', { label: 'the second standalone PDF handoff' })
+    const tabs = await page.run(async () => {
+      const probe = window.__pdfTabProbe
+      const ranges = await Promise.all(probe.urls.map(async (url) => {
+        const response = await fetch(url, { headers: { Range: 'bytes=0-3' } })
+        return response.status === 206 && await response.text() === '%PDF'
+      }))
+      return {
+        requests: probe.requests, isolated: probe.isolated.every(Boolean), ranges: ranges.every(Boolean),
+        unchanged: document.querySelector('.preview-drawer .preview-frame').getAttribute('src') === probe.inlineSrc,
+      }
+    })
+    check('each completed new-tab action requests a fresh, working PDF read', tabs.requests === 2 && tabs.ranges, JSON.stringify(tabs))
+    check('new tabs have no opener and leave the inline PDF unchanged', tabs.isolated && tabs.unchanged, JSON.stringify(tabs))
+    // Old implementations already fail the freshness check above. Only enter
+    // the cancellation path if a second mint actually happened.
+    if (tabs.requests === 2) {
+      await page.run(() => { window.__pdfTabProbe.hold = true; window.__pdfTabProbe.button.click() })
+      await page.waitFor('window.__pdfTabProbe.requests === 3', { label: 'the pending standalone PDF request' })
+    }
+    await realKey('Escape', 'Escape', 27)
+    if (tabs.requests === 2) {
+      await page.waitFor('window.__pdfTabProbe.aborted === 1 && window.__pdfTabProbe.closed === 1',
+        { label: 'the canceled PDF request and closed placeholder' })
+      check('closing the preview aborts the mint and never navigates its blank tab',
+        await page.evaluate('window.__pdfTabProbe.urls.length === 2'))
+    }
+  } finally {
+    await page.run(() => window.__pdfTabProbe.restore())
+  }
+
   // Escape is the keyboard's close; the row the user came from must get focus
   // back, or the next Tab restarts at the top of the page.
-  await realKey('Escape', 'Escape', 27)
   await page.waitFor("!document.querySelector('.preview-drawer:not(.is-closing)')", { label: 'the PDF drawer to close' })
   await sleep(300)
   const returned = await page.run((id) => {

@@ -1,4 +1,4 @@
-# Marvelous Drive ‚Ä?implementation contract
+# Marvelous Drive ÔøΩ?implementation contract
 
 This file is the single source of truth shared by the server, the web client and
 the CLI. Every module is implemented against the shapes below.
@@ -39,7 +39,7 @@ in SQLite (`node:sqlite`, no external database), so it runs with
 | 401 | `UNAUTHENTICATED`, `INVALID_CREDENTIALS`, `SHARE_LOCKED` |
 | 403 | `FORBIDDEN` |
 | 404 | `NOT_FOUND`, `SHARE_NOT_FOUND`, `BLOB_NOT_FOUND` |
-| 409 | `CONFLICT` (name already used in the folder), `VERSION_CONFLICT`, `UPLOAD_INCOMPLETE`, `CHECKSUM_MISMATCH`, `DRIVER_UNSUPPORTED`, `LOCKED` |
+| 409 | `CONFLICT` (name already used in the folder), `VERSION_CONFLICT`, `UPLOAD_INCOMPLETE`, `CHECKSUM_MISMATCH`, `DRIVER_UNSUPPORTED`, `LOCKED`, `DUPLICATE_CHANGED` |
 | 413 | `FILE_TOO_LARGE` |
 | 500 | `INTERNAL_ERROR` |
 | 503 | `DATABASE_UNAVAILABLE` (health probe could not read SQLite) |
@@ -49,10 +49,10 @@ Successful list responses are objects, never bare arrays: `{ "nodes": [...] }`,
 
 ## Authentication
 
-- `POST /api/v1/auth/register` `{email,password,name?}` ‚Ü?`201 {token,user}`.
-  Password: 8‚Ä?00 chars. Email is lowercased and unique.
-- `POST /api/v1/auth/login` `{email,password}` ‚Ü?`200 {token,user}`.
-- `GET /api/v1/me` ‚Ü?`{user}`.
+- `POST /api/v1/auth/register` `{email,password,name?}` ÔøΩ?`201 {token,user}`.
+  Password: 8ÔøΩ?00 chars. Email is lowercased and unique.
+- `POST /api/v1/auth/login` `{email,password}` ÔøΩ?`200 {token,user}`.
+- `GET /api/v1/me` ÔøΩ?`{user}`.
 - `user` = `{id,email,name,role,createdAt}`, role always `owner` for a personal
   drive.
 - JWT HS256, claims `{sub,email,name,exp,iat}`, 12 h TTL, header
@@ -92,7 +92,7 @@ Endpoints (auth required unless marked public):
 - Inside a folder (`?parentId=<uuid>`), visibility follows the **folder's**
   workspace rather than the caller's ownership: a member's upload into my folder
   must appear when I open it. The root level stays personal.
-- `GET /api/v1/nodes` ‚Ä?folders first then files, each group sorted by name
+- `GET /api/v1/nodes` ÔøΩ?folders first then files, each group sorted by name
   (case-insensitive). No `parentId` returns the whole live tree in one call, which
   is what the web client caches; `?parentId=<uuid>` returns only that folder's
   direct children; `?parentId=root` returns only the root level. `?trash=1`
@@ -114,10 +114,10 @@ Endpoints (auth required unless marked public):
   it. Every row of one deletion carries the same label on every page it
   appears on, and two deletions inside the same millisecond stay separate.
   The unpaged trash listing keeps its old shape and has no `trashGroup`.
-- `GET /api/v1/nodes/:id/breadcrumb` and `/nodes/:id/path` ‚Ä?`{path:[{id,name,kind}]}`
+- `GET /api/v1/nodes/:id/breadcrumb` and `/nodes/:id/path` ÔøΩ?`{path:[{id,name,kind}]}`
   from the root down.
-- `POST /api/v1/nodes/:id/archive` ‚Ä?stores the folder as a `.zip` file node next
-  to it ‚Ü?`201 {node}`.
+- `POST /api/v1/nodes/:id/archive` ÔøΩ?stores the folder as a `.zip` file node next
+  to it ÔøΩ?`201 {node}`.
 - Default (legacy): the archive stays a `.zip` file node next to the folder,
   `201 {node}`. Opt-in `?temporary=1` changes the payload to the carrier
   `{id,name,size,mime,expiresAt,temporary:true}` and writes no file node.
@@ -130,19 +130,19 @@ Endpoints (auth required unless marked public):
 - Folder and selection archives may use ZIP64 when file sizes, offsets or entry
   count exceed standard ZIP limits; writers keep ordinary ZIP for smaller
   archives, and unzip software must support ZIP64 for large outputs.
-- `GET /api/v1/files/:id/text?limit=` ‚Ä?`{text,truncated,mime}`, for previews and
+- `GET /api/v1/files/:id/text?limit=` ÔøΩ?`{text,truncated,mime}`, for previews and
   the push path (default 512 KiB, max 4 MiB).
-- `PATCH /api/v1/me` `{name}` ‚Ü?`{user}`.
-- `GET /api/v1/nodes/:id` ‚Ä?single node + `children` count.
-- `POST /api/v1/nodes` `{name,kind,parentId?}` ‚Ü?`201 {node}`. Folders get an
+- `PATCH /api/v1/me` `{name}` ÔøΩ?`{user}`.
+- `GET /api/v1/nodes/:id` ÔøΩ?single node + `children` count.
+- `POST /api/v1/nodes` `{name,kind,parentId?}` ÔøΩ?`201 {node}`. Folders get an
   empty file? No: folders carry `kind:"folder"`, `size:0`. Names are trimmed,
-  1‚Ä?55 chars, must not contain `/` or `\\`.
-- `PUT /api/v1/nodes/:id` `{name?,parentId?,expectedVersion?}` ‚Ü?`{node}`.
-  Moving into itself or a descendant ‚Ü?`400 INVALID_PARENT`. Name collision in
-  the target folder ‚Ü?`409 CONFLICT`.
-- `DELETE /api/v1/nodes/:id` ‚Ä?soft delete (trash), cascades to descendants.
+  1ÔøΩ?55 chars, must not contain `/` or `\\`.
+- `PUT /api/v1/nodes/:id` `{name?,parentId?,expectedVersion?}` ÔøΩ?`{node}`.
+  Moving into itself or a descendant ÔøΩ?`400 INVALID_PARENT`. Name collision in
+  the target folder ÔøΩ?`409 CONFLICT`.
+- `DELETE /api/v1/nodes/:id` ÔøΩ?soft delete (trash), cascades to descendants.
   Missing `expectedVersion` is allowed.
-- `POST /api/v1/nodes/:id/restore` ‚Ä?restore node and trashed descendants.
+- `POST /api/v1/nodes/:id/restore` ÔøΩ?restore node and trashed descendants.
   It follows the same deletion operation that paged trash labels
   `trashGroup` (`batch:<trash_batch_id>`), or, for legacy rows that predate
   the column, the connected branch that shares the same original
@@ -151,34 +151,34 @@ Endpoints (auth required unless marked public):
   workspace members): on a collision it becomes `name (restored)`, then
   `name (restored) (1)`, `(2)`... until free. A member restoring a root node
   renames against the row owner namespace. `200 {node}`.
-- `DELETE /api/v1/nodes/:id/permanent` ‚Ä?only for trashed nodes; removes blobs
+- `DELETE /api/v1/nodes/:id/permanent` ÔøΩ?only for trashed nodes; removes blobs
   whose refcount drops to zero.
-- `PUT /api/v1/nodes/:id/star` `{starred:boolean}` ‚Ü?`{starred}`.
-- `POST /api/v1/nodes/:id/copy` `{name?,parentId?}` ‚Ü?`201 {node}` (files only;
+- `PUT /api/v1/nodes/:id/star` `{starred:boolean}` ÔøΩ?`{starred}`.
+- `POST /api/v1/nodes/:id/copy` `{name?,parentId?}` ÔøΩ?`201 {node}` (files only;
   folders copy recursively).
 
 ## Content
 
-- `PUT /api/v1/files/:id/content` ‚Ä?raw body, `Content-Type` sets the mime,
+- `PUT /api/v1/files/:id/content` ÔøΩ?raw body, `Content-Type` sets the mime,
   optional `X-Checksum-Sha256` header. Creates a new version and appends the
   previous blob to `/versions`. `200 {node}`. Optional `?onConflict=`:
   `skip` answers `200 {node, skipped:true}` with the current node and writes
   nothing; `overwrite` is the default; `rename` is `400 INVALID_INPUT` because
   the target already exists and there is nothing to rename away from.
-- `GET /api/v1/files/:id/content` ‚Ä?streams the blob. Supports `Range`
+- `GET /api/v1/files/:id/content` ÔøΩ?streams the blob. Supports `Range`
   (`206`, `Content-Range`, `Accept-Ranges: bytes`), `?download=1` sets
   `Content-Disposition: attachment; filename="..."`; otherwise inline with the
   stored mime (images, pdf, text preview).
-- `GET /api/v1/files/:id/versions` ‚Ü?`{versions:[{id,version,size,mime,createdBy,createdAt,downloadUrl}], currentVersion}`.
-- `GET /api/v1/files/:id/versions/:versionId/content[?download=1]` ‚Ä?the bytes of
+- `GET /api/v1/files/:id/versions` ÔøΩ?`{versions:[{id,version,size,mime,createdBy,createdAt,downloadUrl}], currentVersion}`.
+- `GET /api/v1/files/:id/versions/:versionId/content[?download=1]` ÔøΩ?the bytes of
   one stored version, **without touching the live file**; `404` when the version
   belongs to another node, `410 GONE` when the blob is no longer on disk.
-- `POST /api/v1/files/:id/versions/:versionId/restore` `{expectedVersion}` ‚Ü?  `{node}`; `409 VERSION_CONFLICT` when stale.
-- Upload limits: `DRIVE_MAX_UPLOAD_BYTES` (default 2 GiB) ‚Ü?`413 FILE_TOO_LARGE`.
+- `POST /api/v1/files/:id/versions/:versionId/restore` `{expectedVersion}` ÔøΩ?  `{node}`; `409 VERSION_CONFLICT` when stale.
+- Upload limits: `DRIVE_MAX_UPLOAD_BYTES` (default 2 GiB) ÔøΩ?`413 FILE_TOO_LARGE`.
 
 ### Simple upload
 
-`PUT /api/v1/uploads?parentId=<uuid>&name=<encoded>` ‚Ä?raw body. Returns
+`PUT /api/v1/uploads?parentId=<uuid>&name=<encoded>` ÔøΩ?raw body. Returns
 `201 {node}`. When `name` is omitted the `X-File-Name` header (or
 `Content-Disposition` filename, or `upload.bin`) is used. An existing live file
 with the same name in that folder is overwritten as a new version (returns
@@ -187,11 +187,11 @@ with the same name in that folder is overwritten as a new version (returns
 `?onConflict=overwrite|rename|skip` selects what a name collision means
 (default `overwrite`, i.e. the behaviour above):
 
-- `overwrite` ‚Ä?replace the bytes, `version` +1, one new `/versions` row.
-- `rename` ‚Ä?keep both: the new bytes get the existing `uniqueName()` form
+- `overwrite` ÔøΩ?replace the bytes, `version` +1, one new `/versions` row.
+- `rename` ÔøΩ?keep both: the new bytes get the existing `uniqueName()` form
   `name (1).ext` (the counter goes before the extension) and the response is
   `201 {node, renamedFrom}`. The old file keeps its content and version.
-- `skip` ‚Ä?nothing is written: `200 {node, skipped:true}` with the node that
+- `skip` ÔøΩ?nothing is written: `200 {node, skipped:true}` with the node that
   already owns the name. The freshly uploaded blob is released again, so
   `blobs.refs` is unchanged.
 
@@ -210,33 +210,33 @@ the global physical blob. A hash by itself is never a read capability.
 The server already addresses content by sha256, so a client that knows the hash
 of its bytes can skip the transfer entirely.
 
-- `GET /api/v1/blobs/:sha256` (auth) ‚Ü?`200 {exists:true, sha256, size, refs}`
+- `GET /api/v1/blobs/:sha256` (auth) ÔøΩ?`200 {exists:true, sha256, size, refs}`
   when the blob is stored and readable, `404 NOT_FOUND` otherwise, `400 INVALID_INPUT`
   unless the path segment matches `^[a-f0-9]{64}$`. Only `size` and `refs` are
   exposed; the on-disk path never is.
 - `POST /api/v1/uploads/instant` (auth)
-  `{name, sha256, size, parentId?, mime?, onConflict?}` ‚Ü?creates a node that
+  `{name, sha256, size, parentId?, mime?, onConflict?}` ÔøΩ?creates a node that
   points at the stored blob (`retainBlob`, no bytes read, no second copy) and
   answers `201 {node, deduplicated:true}`. The blob is global, so `size` must
   equal the stored blob's size (`400 INVALID_INPUT` otherwise). A missing blob
   is `404 BLOB_NOT_FOUND` so the client can fall back to a real upload.
-  `onConflict` works as above (`skip` ‚Ü?`200 {node, skipped:true,
+  `onConflict` works as above (`skip` ÔøΩ?`200 {node, skipped:true,
   deduplicated:true}` without touching `refs`).
 
 ### Resumable upload
 
 1. `POST /api/v1/uploads/sessions` `{name,size,sha256?,parentId?,chunkSize?}`
-   ‚Ü?`201 {upload:{id,name,size,parentId,chunkSize,totalChunks,receivedChunks,expiresAt}}`.
+   ÔøΩ?`201 {upload:{id,name,size,parentId,chunkSize,totalChunks,receivedChunks,expiresAt}}`.
    `chunkSize` default 8 MiB, min 64 KiB, max 64 MiB. `totalChunks` is
    `max(1, ceil(size/chunkSize))`.
 2. `PUT /api/v1/uploads/sessions/:id/chunks/:index` raw body, 0-based index,
    length must not exceed `chunkSize`; last chunk may be shorter, total must
-   equal `size`. ‚Ü?`200 {upload}` with the updated `receivedChunks` array.
-3. `GET /api/v1/uploads/sessions/:id` ‚Ü?`{upload}` (resume support).
-4. `POST /api/v1/uploads/sessions/:id/complete` ‚Ü?assembles, verifies sha256 when
-   supplied, creates the node ‚Ü?`201 {node}`. Incomplete ‚Ü?`409 UPLOAD_INCOMPLETE`;
-   bad hash ‚Ü?`409 CHECKSUM_MISMATCH`.
-5. `DELETE /api/v1/uploads/sessions/:id` ‚Ü?`{ok:true}`, drops temp chunks.
+   equal `size`. ÔøΩ?`200 {upload}` with the updated `receivedChunks` array.
+3. `GET /api/v1/uploads/sessions/:id` ÔøΩ?`{upload}` (resume support).
+4. `POST /api/v1/uploads/sessions/:id/complete` ÔøΩ?assembles, verifies sha256 when
+   supplied, creates the node ÔøΩ?`201 {node}`. Incomplete ÔøΩ?`409 UPLOAD_INCOMPLETE`;
+   bad hash ÔøΩ?`409 CHECKSUM_MISMATCH`.
+5. `DELETE /api/v1/uploads/sessions/:id` ÔøΩ?`{ok:true}`, drops temp chunks.
 6. `GET /api/v1/uploads/sessions` lists the caller's live sessions;
    `DELETE /api/v1/uploads/sessions` drops the expired ones.
 
@@ -244,7 +244,7 @@ Sessions expire after 24 h; expired sessions answer `404 NOT_FOUND`.
 
 ## Office preview
 
-- `GET /api/v1/files/:id/office` ‚Ü?`200 {office:{kind,pages,sheets,meta}, file}`
+- `GET /api/v1/files/:id/office` ÔøΩ?`200 {office:{kind,pages,sheets,meta}, file}`
   for `.pptx`/`.docx`/`.xlsx`; `400 NOT_OFFICE` when the file is not OOXML,
   `422 PREVIEW_UNAVAILABLE` when it is but cannot be parsed, `413 FILE_TOO_LARGE`
   above 64 MiB. Legacy `.ppt`/`.doc`/`.xls` are `NOT_OFFICE`.
@@ -271,7 +271,7 @@ Sessions expire after 24 h; expired sessions answer `404 NOT_FOUND`.
 ## Quota
 
 - `DRIVE_QUOTA_BYTES` sets a per-account ceiling over **live file bytes**; `0`
-  (the default) means unlimited. The trash is never charged ‚Ä?a deleted file is
+  (the default) means unlimited. The trash is never charged ÔøΩ?a deleted file is
   meant to be recoverable, not to keep blocking uploads.
 - Enforcement happens on every path that adds bytes: `PUT /uploads` (checked
   from `Content-Length` before spooling, then again against the stored size),
@@ -293,7 +293,7 @@ Every account owns a workspace and is its `admin`; `nodes.user_id` stays the
 
 - `user.workspace` is returned by `POST /auth/register`, `POST /auth/login` and
   `GET /me`: `{ id, name, ownerId, role }`. The active workspace is
-  deterministic ‚Ä?the one you own first, then the oldest membership ‚Ä?so being a
+  deterministic ÔøΩ?the one you own first, then the oldest membership ÔøΩ?so being a
   member somewhere never silently changes what "my drive" means.
 - **Visibility**: a node is readable when the caller owns it *or* belongs to its
   workspace. This is the whole point of the table: without it every account is an
@@ -301,15 +301,15 @@ Every account owns a workspace and is its `admin`; `nodes.user_id` stays the
 - **One namespace per folder**: name collisions, `plan.txt`-style renames and the
   "does this file already exist" lookup all span the folder, not the owner, or a
   shared folder would grow two identical-looking rows.
-- `GET /api/v1/workspaces` ‚Ü?`{ workspaces: [{ id, name, ownerId, role, active, files, folders, bytes }] }`.
+- `GET /api/v1/workspaces` ÔøΩ?`{ workspaces: [{ id, name, ownerId, role, active, files, folders, bytes }] }`.
   `/workspace/members` only reports the *active* workspace; a member added to
   someone else's drive needs this list to discover that workspace's id before it
   can pass `?workspace=`.
-- `GET /api/v1/workspace/members` ‚Ü?`{ workspace, members:[{id,email,name,role,joinedAt}] }`.
-- `POST /api/v1/workspace/members` `{ email, role? }` (admin) ‚Ü?`201 { members }`.
+- `GET /api/v1/workspace/members` ÔøΩ?`{ workspace, members:[{id,email,name,role,joinedAt}] }`.
+- `POST /api/v1/workspace/members` `{ email, role? }` (admin) ÔøΩ?`201 { members }`.
   There is no mail delivery, so an invite means "an account that already exists
-  joins my drive" ‚Ä?`404` when no such account exists.
-- `DELETE /api/v1/workspace/members/:id` (admin) ‚Ü?`{ ok }`; the workspace owner
+  joins my drive" ÔøΩ?`404` when no such account exists.
+- `DELETE /api/v1/workspace/members/:id` (admin) ÔøΩ?`{ ok }`; the workspace owner
   cannot be removed (`400`).
 
 Adding a member does **not** make it their active workspace: their own drive stays
@@ -319,12 +319,12 @@ primary, and the shared nodes stay reachable by id (links, search results, share
 
 A lock says "someone is editing this"; it is **not** a write barrier.
 
-- `GET /api/v1/nodes/:id/lock` ‚Ü?`{ lock: null | { nodeId, userId, client, acquiredAt, expiresAt } }`.
+- `GET /api/v1/nodes/:id/lock` ÔøΩ?`{ lock: null | { nodeId, userId, client, acquiredAt, expiresAt } }`.
   `GET /nodes/:id` also embeds `lock` in the node payload.
-- `POST /api/v1/nodes/:id/lock` `{ client?, ttlMs?, force? }` ‚Ü?  `{ lock, tookOver, supersededClient }`. `ttlMs` is clamped to 15 minutes by
+- `POST /api/v1/nodes/:id/lock` `{ client?, ttlMs?, force? }` ÔøΩ?  `{ lock, tookOver, supersededClient }`. `ttlMs` is clamped to 15 minutes by
   default and 8 hours maximum. A live lock held by **another user** answers
   `409 LOCKED` with the holder's client in the message unless `force` is set.
-- `DELETE /api/v1/nodes/:id/lock` ‚Ü?`{ released }`; releasing someone else's lock
+- `DELETE /api/v1/nodes/:id/lock` ÔøΩ?`{ released }`; releasing someone else's lock
   is `403`.
 - The same user in a second window is never blocked: the lock moves to the newest
   client and `supersededClient` names the window that lost it, which is what the
@@ -335,7 +335,7 @@ A lock says "someone is editing this"; it is **not** a write barrier.
   atomically after reading the body. A stale version returns `409 VERSION_CONFLICT`
   without changing content or history. Omitting it preserves the legacy API.
 - A lock **expires** so a crashed client cannot hold a file, and a write is
-  **never** refused because of a lock ‚Ä?`expectedVersion` is the mechanism that
+  **never** refused because of a lock ÔøΩ?`expectedVersion` is the mechanism that
   prevents lost updates.
 
 ## Audit log
@@ -343,18 +343,18 @@ A lock says "someone is editing this"; it is **not** a write barrier.
 Every mutation appends one row: `upload`, `instant-upload`, `overwrite`, `trash`,
 `restore`, `purge` (plus rename/move/copy/star/share on the same table). The log
 is written **after** the change succeeds, so a rejected request leaves no entry,
-and it is never updated or deleted by the application ‚Ä?only an account deletion
+and it is never updated or deleted by the application ÔøΩ?only an account deletion
 cascades, and rows older than 90 days are pruned by the hourly sweep.
 
-`GET /api/v1/audit?limit=50&action=upload&nodeId=<uuid>` ‚Ü?`{ entries: [{ id, action, nodeId, detail, ip, createdAt }], retentionDays: 90 }`.
+`GET /api/v1/audit?limit=50&action=upload&nodeId=<uuid>` ÔøΩ?`{ entries: [{ id, action, nodeId, detail, ip, createdAt }], retentionDays: 90 }`.
 `limit` is clamped to 200; an account only ever sees its own rows.
 
 ## Hot / cold storage
 
 - `blob_access(hash, last_access, hits)` records at most **one write per blob per
-  day** when it is downloaded (or its thumbnail is) ‚Ä?enough resolution for an
+  day** when it is downloaded (or its thumbnail is) ÔøΩ?enough resolution for an
   archival decision, and no write burst behind a download burst.
-- `GET /api/v1/maintenance/storage/tiers?days=90` (owner) ‚Ü?  `{tiers:{thresholdDays,cutoff,blobs,hotBytes,coldBytes,coldCount,cold:[{hash,size,lastAccess,hits}]}}`,
+- `GET /api/v1/maintenance/storage/tiers?days=90` (owner) ÔøΩ?  `{tiers:{thresholdDays,cutoff,blobs,hotBytes,coldBytes,coldCount,cold:[{hash,size,lastAccess,hits}]}}`,
   biggest cold file first. A blob with no access row counts as cold.
 - This is **report-only**: moving bytes needs a second storage backend, so nothing
   is migrated automatically. `mdrive tiers [--days N]` prints the same report.
@@ -378,7 +378,7 @@ key with `Range` support. Downloads, share downloads, version downloads,
 verification, quarantine and orphan reclaim all go through the seam, which is what
 makes a second tier (or S3) a drop-in rather than a rewrite.
 
-`GET /api/v1/maintenance/storage/backend` (owner) ‚Ü?`{backend:{name,kind,blobs,bytes}}`
+`GET /api/v1/maintenance/storage/backend` (owner) ÔøΩ?`{backend:{name,kind,blobs,bytes}}`
 reports what is actually running.
 
 **The seam is enforced**: `seam.test.js` fails if any module outside
@@ -390,7 +390,7 @@ opens a `createReadStream` on stored content. Paths that must parse bytes anyway
 ## Blob integrity
 
 - Cheap scan: `GET /api/v1/maintenance/blobs` (rows vs disk, missing/orphans/size).
-- Checksum pass: `GET /api/v1/maintenance/blobs/verify[?limit=&maxBytes=]` ‚Ä?  rehashes and compares to the blob name; the only check that finds silent
+- Checksum pass: `GET /api/v1/maintenance/blobs/verify[?limit=&maxBytes=]` ÔøΩ?  rehashes and compares to the blob name; the only check that finds silent
   corruption. Always opt-in, sliced by `limit` so a big drive is checked across
   several runs.
 - Repair: `POST /api/v1/maintenance/blobs/quarantine { hashes? }` moves corrupt
@@ -404,10 +404,10 @@ opens a `createReadStream` on stored content. Paths that must parse bytes anyway
   refused (`not-text`, `binary`, `empty`, `no-text`, `office-too-big`,
   `pdf-too-big`, `encrypted`, `unreadable`). Without it "up to date" would be
   unreachable: a refused file otherwise looks exactly like a file that was never
-  indexed. The reason matters ‚Ä?`encrypted` and `no-text` (a scan) are different
+  indexed. The reason matters ÔøΩ?`encrypted` and `no-text` (a scan) are different
   answers to "why can I not find this?".
-- `GET /api/v1/maintenance/search` (owner) ‚Ü?  `{coverage:{eligible,covered,refused,missing}, upToDate}`.
-- `POST /api/v1/maintenance/search/reindex` (owner) ‚Ü?`{summary,before,after}`;
+- `GET /api/v1/maintenance/search` (owner) ÔøΩ?  `{coverage:{eligible,covered,refused,missing}, upToDate}`.
+- `POST /api/v1/maintenance/search/reindex` (owner) ÔøΩ?`{summary,before,after}`;
   reads every blob, so it is an explicit operation.
 - `GET /api/v1/storage/stats` includes `stats.search` (this account's coverage),
   and the search page warns when `missing > 0` instead of pretending "nothing
@@ -418,30 +418,33 @@ opens a `createReadStream` on stored content. Paths that must parse bytes anyway
 - Trash is a safety net with a clock: `DRIVE_TRASH_RETENTION_DAYS` (default 30)
   days after `deletedAt`, a trashed subtree is purged and blobs that lose their
   last reference are removed from disk. The sweep runs on boot and hourly, and on
-  demand via `POST /api/v1/trash/sweep` ‚Ü?`{swept,nodes,bytes,blobs,cutoff,retentionDays}`.
+  demand via `POST /api/v1/trash/sweep` ÔøΩ?`{swept,nodes,bytes,blobs,cutoff,retentionDays}`.
 - `GET /api/v1/storage/stats` now also returns:
   - `byKind: { totalBytes, kinds: { document|image|video|audio|archive|code|other: {files,bytes} } }`
   - `trash: { nodes, bytes, oldestAt, expiresAt, retentionDays }`
 - Blob integrity (owner only):
-  - `GET /api/v1/maintenance/blobs` ‚Ü?`{scan:{rows,files,bytesOnDisk,missing,orphans,sizeMismatch,checkedAt}}`
-  - `POST /api/v1/maintenance/blobs/reclaim` ‚Ü?deletes files no row references
-  - `POST /api/v1/maintenance/blobs/forget-missing` ‚Ü?drops rows whose file is gone
+  - `GET /api/v1/maintenance/blobs` ÔøΩ?`{scan:{rows,files,bytesOnDisk,missing,orphans,sizeMismatch,checkedAt}}`
+  - `POST /api/v1/maintenance/blobs/reclaim` ÔøΩ?deletes files no row references
+  - `POST /api/v1/maintenance/blobs/forget-missing` ÔøΩ?drops rows whose file is gone
   - A checksum rehash pass is deliberately **not** automatic: it costs I/O
     proportional to the drive.
 
 ## Search and stats
 
-- `GET /api/v1/search?q=&limit=20&scope=all|name|content` ‚Ü?  `{results:[{id,name,kind,parentId,size,mime,updatedAt,matched,snippet}], scope}`.
+- `GET /api/v1/search?q=&limit=20&scope=all|name|content` ÔøΩ?  `{results:[{id,name,kind,parentId,size,mime,updatedAt,matched,snippet}], scope}`.
   `scope=name` is the old case-insensitive substring match on names;
   `scope=content` searches the FTS5 body index; `all` (default) unions them with
   name hits first, and `matched` says which half matched.
+  - Optional `kind=folder` or `kind=file` selects directories or regular files
+    before applying `limit` and `offset`. More specific kinds such as `pdf`
+    still filter by file format.
   - The index is scoped by **workspace**: a result is returned when the caller
     owns the row or belongs to its workspace, so a member's upload into a shared
     folder is findable by every member.
   - The index covers text-like files up to 2 MiB (`MAX_INDEX_BYTES`), plus
     **container documents**: Office files (`.pptx`/`.docx`/`.xlsx` up to 16 MiB,
     flattened by `office-text.js`) and **PDFs** (`.pdf` up to 24 MiB, read by
-    `pdf-text.js` ‚Ä?Flate streams, `/ToUnicode` CMaps so CJK PDFs decode to real
+    `pdf-text.js` ÔøΩ?Flate streams, `/ToUnicode` CMaps so CJK PDFs decode to real
     characters, WinAnsi for simple fonts). A PDF that is encrypted or is a scan
     has no extractable text and is recorded as a refusal with that reason, not as
     a coverage hole. Anything containing a NUL byte is skipped, and the index is
@@ -452,22 +455,22 @@ opens a `createReadStream` on stored content. Paths that must parse bytes anyway
     that list and the boot compares the live table's shape against it. A test
     pins both halves: the silent-fallback behaviour of FTS5 and our column order.
   - Two mechanisms are merged: FTS5 (ranked, with snippets) and a `LIKE` scan.
-    FTS5's tokeniser glues digits and words to CJK ‚Ä?`1765` does not match
-    Áî±ÈªëÊ†ºÂ∞î‰∫?765Âπ¥ÊèêÂá?‚Ä?so the substring scan is the superset, and FTS hits
+    FTS5's tokeniser glues digits and words to CJK ÔøΩ?`1765` does not match
+    Áî±ÈªëÊ†ºÂ∞îÔøΩ?765Âπ¥ÊèêÔøΩ?ÔøΩ?so the substring scan is the superset, and FTS hits
     stay on top because they matched a real token boundary.
   - It is derived data: trashing or purging drops the rows, renaming keeps the
     name in sync, restoring re-indexes.
   - Chinese is handled by a substring scan, because FTS5's `unicode61` treats a
     run of CJK characters as a single token and could never match Ëê•Êî∂ inside
-    Êú¨Â≠£Â∫¶Ëê•Êî?
-- `GET /api/v1/storage/stats` ‚Ü?  `{stats:{files,folders,trashed,bytes,quotaBytes,starred,shares,uploads}}`.
+    Êú¨Â≠£Â∫¶Ëê•ÔøΩ?
+- `GET /api/v1/storage/stats` ÔøΩ?  `{stats:{files,folders,trashed,bytes,quotaBytes,starred,shares,uploads}}`.
 
 ## Sharing
 
 - `POST /api/v1/nodes/:id/share` `{permission:"viewer"|"downloader",expiresInDays?,password?,maxDownloads?}`
-  ‚Ü?`201 {share:{id,token,url,permission,expiresAt,maxDownloads,downloads,hasPassword,createdAt}}`.
+  ÔøΩ?`201 {share:{id,token,url,permission,expiresAt,maxDownloads,downloads,hasPassword,createdAt}}`.
   `url` is `/s/<token>` on the same origin.
-- `GET /api/v1/nodes/:id/shares` ‚Ü?`{shares:[...]}`.
+- `GET /api/v1/nodes/:id/shares` ÔøΩ?`{shares:[...]}`.
 - `GET /api/v1/shares?limit=&offset=` (auth) lists every link the current account
   created, including links whose source node is in the trash. Order is descending
   creation with `id` descending as the tiebreaker; `limit` defaults to 50 (max
@@ -477,7 +480,7 @@ opens a `createReadStream` on stored content. Paths that must parse bytes anyway
   and `node:{id,name,kind,deletedAt}`.
 - `DELETE /api/v1/shares/:shareId` only revokes a link created by the current
   account (`404` otherwise), including one whose source is already trashed.
-- Public, no auth: `GET /api/v1/shared/:token` ‚Ü?`{share:{token,permission,expiresAt,node:{id,name,size,mime,kind}},
+- Public, no auth: `GET /api/v1/shared/:token` ÔøΩ?`{share:{token,permission,expiresAt,node:{id,name,size,mime,kind}},
   protected:boolean, locked:false}`; when a password is set the response is `401`
   with `code:"SHARE_LOCKED"` until a valid `?password=` (or `X-Share-Password`)
   is supplied.
@@ -485,7 +488,7 @@ opens a `createReadStream` on stored content. Paths that must parse bytes anyway
   `GET /api/v1/shared/:token/file/:nodeId` (same password rule).
 - Public download: `GET /api/v1/shared/:token/content` (same range handling,
   always `Content-Disposition: attachment`), increments `downloads`; over
-  `maxDownloads` ‚Ü?`404 SHARE_NOT_FOUND`.
+  `maxDownloads` ÔøΩ?`404 SHARE_NOT_FOUND`.
 - Public page: the web client serves `/s/<token>` (same bundle, SPA route).
 
 ## Static hosting
@@ -514,13 +517,13 @@ The server serves `apps/web` at `/`, with SPA fallback to `index.html` for
   records the state as `paused`; `task.resume()` restarts from the chunks the
   server already holds. `task.cancel()` keeps its old meaning: state
   `canceled` and the temp session is dropped.
-- The queue header owns ÂÖ®ÈÉ®ÊöÇÂÅú / ÂÖ®ÈÉ®ÁªßÁª≠ (the global switch) and Ê∏ÖÁ©∫Â∑≤ÂÆåÊà?
+- The queue header owns ÂÖ®ÈÉ®ÊöÇÂÅú / ÂÖ®ÈÉ®ÁªßÁª≠ (the global switch) and Ê∏ÖÁ©∫Â∑≤ÂÆåÔøΩ?
   A row shows speed and ETA (`1.2 MB/s ¬∑ Ââ©‰Ωô 8s`, percentage only when no rate
   is known yet) and marks a deduplicated upload with `Áßí‰º†`.
 - History: the summary of every finished task `{name,size,parentId,sessionId,state}`
   is stored in `localStorage["mdrive-uploads"]` (last 30). A reload shows those
   rows as read-only history, drops the ones that cannot be rebuilt (a `File`
-  object cannot survive a page load) and toasts `‰∏äÊ¨°Êú?N ‰∏™‰∏ä‰º†Êú™ÂÆåÊàê`. No
+  object cannot survive a page load) and toasts `‰∏äÊ¨°ÔøΩ?N ‰∏™‰∏ä‰º†Êú™ÂÆåÊàê`. No
   progress or location is invented for them.
 - Dark, quiet, dense: neutral near-black surfaces, one accent, 13px UI text,
   32px rows, focus rings, reduced-motion respected.

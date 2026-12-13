@@ -25,18 +25,15 @@ import { saveDirectoryPrefs } from './directory-prefs.js';
 import { onRowDragStart, onRowDragEnd, onFolderDragOver, onFolderDragLeave, onFolderDrop } from './dnd.js';
 import { matchesShortcut } from './shortcuts.js';
 
-/* The sidebar is re-created on every render, so the search field keeps its
-   focus + caret across a debounced navigation. */
-const searchFocus = { active: false, start: 0, end: 0 };
+/* The sidebar is rebuilt for the skeleton and again for the search results.
+   Carry the caret through those two paints, not later folder navigations. */
+let searchFocus = null;
 
-function rememberSearchFocus() {
+function rememberSearchFocus(path) {
   const input = document.querySelector('.side-search input');
-  if (!input) return;
-  searchFocus.active = document.activeElement === input;
-  if (searchFocus.active) {
-    searchFocus.start = input.selectionStart || 0;
-    searchFocus.end = input.selectionEnd || 0;
-  }
+  searchFocus = input && document.activeElement === input
+    ? { path, start: input.selectionStart || 0, end: input.selectionEnd || 0 }
+    : null;
 }
 
 /**
@@ -57,12 +54,21 @@ function searchField() {
 }
 
 export function restoreSearchFocus() {
-  if (!searchFocus.active) return;
+  const saved = searchFocus;
+  if (!saved) return;
+  const sameRoute = routePath(store.state.route) === saved.path;
+  if (!sameRoute || !store.state.loading) searchFocus = null;
+  if (!sameRoute) return;
   const input = searchField();
   if (!input) return;
-  input.focus();
+  const active = document.activeElement;
+  if (active && active !== document.body && active !== input && active.isConnected) {
+    searchFocus = null;
+    return;
+  }
+  input.focus({ preventScroll: true });
   if (typeof input.setSelectionRange === 'function') {
-    try { input.setSelectionRange(searchFocus.start, searchFocus.end); } catch { /* not a text input */ }
+    try { input.setSelectionRange(saved.start, saved.end); } catch { /* not a text input */ }
   }
 }
 
@@ -120,7 +126,8 @@ export function buildContext(ancestors, selectionSlot) {
       if (store.state.serverSorted) runtime.reloadRoute();
       else runtime.renderShell();
     },
-    onViewChange: (view) => {
+    onViewChange: (view, trigger) => {
+      const keepFocus = trigger && document.activeElement === trigger;
       const state = store.state;
       const changed = state.view !== view;
       state.view = view;
@@ -132,6 +139,13 @@ export function buildContext(ancestors, selectionSlot) {
         try { localStorage.setItem('mdrive-view', view); } catch { /* storage disabled */ }
       }
       runtime.renderShell();
+      // The toolbar was remounted with the view. Keep the equivalent button
+      // focused so the next Tab continues rather than starting from <body>.
+      if (keepFocus && document.activeElement === document.body) {
+        const buttons = session.shellEls?.toolbar?.querySelectorAll('button[data-view-mode]');
+        const replacement = Array.from(buttons || []).find((button) => button.dataset.viewMode === view);
+        replacement?.focus({ preventScroll: true });
+      }
     },
     onSearchInput: debounce((event) => {
       // The field is re-created on every render, so the debounced callback can
@@ -139,22 +153,23 @@ export function buildContext(ancestors, selectionSlot) {
       // reading it would navigate back to a query typed a moment ago.
       const target = event && event.target;
       if (!target || target.isConnected === false) return;
-      rememberSearchFocus();
       const value = String(target.value || '').trim();
       // One character is not a search yet, and the page must not flicker for it.
       if (value.length === 1) return;
       const path = searchTarget(value);
-      if (path === '/') {
-        // Empty box: leave the page the user is on, unless a search is showing.
-        if (store.state.route.name === 'search') runtime.navigate('/');
-        return;
-      }
-      runtime.navigate(path, { replace: store.state.route.name === 'search' });
+      const onSearch = store.state.route.name === 'search';
+      // Empty box: leave the page the user is on, unless a search is showing.
+      if (path === '/' && !onSearch) return;
+      rememberSearchFocus(path);
+      runtime.navigate(path, { replace: path !== '/' && onSearch });
     }, 320),
     onSearchCommit: (value) => {
-      runtime.navigate(searchTarget(String(value || '').trim()));
+      const path = searchTarget(String(value || '').trim());
+      rememberSearchFocus(path);
+      runtime.navigate(path);
     },
     onSearchClear: () => {
+      searchFocus = null;
       const route = store.state.route;
       if (route.name !== 'search') return;
       // Escape leaves the search but keeps the user where the search was scoped:

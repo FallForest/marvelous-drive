@@ -131,6 +131,46 @@ function clientWithBody(body, { failAfter = null } = {}) {
   });
 }
 
+test('download to a pipe sends raw chunks in order and awaits a blocked writer', async () => {
+  const first = new Uint8Array([0, 255, 195]);
+  const second = new Uint8Array([40, 128, 13, 10]);
+  const entered = Promise.withResolvers();
+  const unblock = Promise.withResolvers();
+  const client = new ApiClient({
+    server: 'http://127.0.0.1:4400',
+    token: 'test-token',
+    fetchImpl: async () => new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(first);
+        controller.enqueue(second);
+        controller.close();
+      }
+    }))
+  });
+  const chunks = [];
+  const downloading = client.download('/files/a/content', {
+    destination: '-',
+    writeChunk: async (chunk) => {
+      chunks.push(chunk);
+      if (chunks.length === 1) {
+        entered.resolve('writing');
+        await unblock.promise;
+      }
+    }
+  });
+  try {
+    const step = await Promise.race([entered.promise, downloading.then(() => 'buffering')]);
+    assert.equal(step, 'writing');
+    assert.equal(chunks.length, 1);
+    assert.deepEqual(chunks[0], first);
+  } finally {
+    unblock.resolve();
+  }
+  assert.equal((await downloading).bytes, first.byteLength + second.byteLength);
+  assert.deepEqual(chunks, [first, second]);
+});
+
+
 test('download replaces the destination only after the body is fully written', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'mdrive-http-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -139,6 +179,7 @@ test('download replaces the destination only after the body is fully written', a
 
   const result = await clientWithBody('new body').download('/files/a/content', { destination });
   assert.equal(result.path, destination);
+  assert.equal(result.bytes, Buffer.byteLength('new body'));
   assert.equal(await readFile(destination, 'utf8'), 'new body');
   assert.deepEqual(await readdir(dir), ['a.txt'], 'no staging file survives a success');
 });

@@ -122,27 +122,43 @@ export async function openDuplicatesDrawer(options) {
       class: 'btn btn-sm', attrs: { type: 'button' }, text: '只保留第一个',
       on: { click: async () => {
         const ids = removableIds(group);
-        if (!ids.length) return;
-        const yes = await confirmDialog({
-          title: '保留第一个副本',
-          description: '其余 ' + ids.length + ' 个副本会移到回收站，之后可以还原。',
-          confirmLabel: '移到回收站',
-          danger: true,
-        });
-        if (!yes) return;
+        const keeperId = group.nodes[0]?.id;
+        if (!ids.length || !keeperId || keep.disabled) return;
         keep.disabled = true;
-        let trashed = 0;
-        let failed = 0;
-        for (const id of ids) {
-          try { await api.del('/nodes/' + id); trashed += 1; } catch { failed += 1; }
+        try {
+          const yes = await confirmDialog({
+            title: '保留第一个副本',
+            description: '仍与首个副本内容相同的文件才会移到回收站，之后可以还原。',
+            confirmLabel: '移到回收站',
+            danger: true,
+          });
+          if (!yes || handle.closed) return;
+          let trashed = 0;
+          let changed = 0;
+          let failed = 0;
+          for (const id of ids) {
+            try {
+              await api.post('/nodes/' + encodeURIComponent(id) + '/trash-duplicate', {
+                keeperId, expectedHash: group.hash,
+              });
+              trashed += 1;
+            } catch (error) {
+              if (error?.code === 'DUPLICATE_CHANGED') changed += 1;
+              else failed += 1;
+            }
+          }
+          const parts = ['已移除 ' + trashed + ' 个副本'];
+          if (changed) parts.push('跳过 ' + changed + ' 个已变更或不再重复的文件');
+          if (failed) parts.push(failed + ' 个失败');
+          toast(parts.join('，') + '。', {
+            type: changed || failed ? 'warning' : 'success',
+            detail: trashed ? '可在回收站还原。' : undefined,
+          });
+          if (trashed && typeof opts.onChanged === 'function') opts.onChanged();
+          if (!handle.closed) await translate();
+        } finally {
+          if (keep.isConnected) keep.disabled = false;
         }
-        keep.disabled = false;
-        toast(failed
-          ? '已移除 ' + trashed + ' 个副本，' + failed + ' 个失败'
-          : '已移除 ' + trashed + ' 个副本，可在回收站还原',
-        { type: failed ? 'warning' : 'success' });
-        if (typeof opts.onChanged === 'function') opts.onChanged();
-        await translate();
       } },
     });
 

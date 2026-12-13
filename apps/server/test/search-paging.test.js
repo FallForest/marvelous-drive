@@ -128,6 +128,44 @@ describe('search paging', () => {
     assert.equal(new Set([...firstIds, ...second.json.results.map((row) => row.id)]).size, 55);
   });
 
+  it('filters general file and folder kinds before taking one mixed search result', async () => {
+    const folder = async (name) => {
+      const result = await api('POST', '/api/v1/nodes', auth({ body: { name, kind: 'folder' } }));
+      assert.equal(result.status, 201, result.text);
+      return result.json.node;
+    };
+    const file = async (name, body) => {
+      const result = await api('PUT', '/api/v1/uploads?name=' + encodeURIComponent(name), auth({
+        raw: true, body, headers: { 'content-type': 'text/plain' },
+      }));
+      assert.equal(result.status, 201, result.text);
+      return result.json.node;
+    };
+
+    const wantedFolder = await folder('amberneedle folder');
+    const nameDecoy = await file('amberneedle.txt', 'some synthetic contents');
+    const folderDecoy = await folder('mintneedle folder');
+    const wantedFile = await file('independent.txt', 'the mintneedle note');
+
+    for (const [q, kind, decoy, expected, matched] of [
+      ['amberneedle', 'folder', nameDecoy, wantedFolder, 'name'],
+      ['mintneedle', 'file', folderDecoy, wantedFile, 'content'],
+    ]) {
+      const first = await search({ q, limit: 1 });
+      assert.equal(first.status, 200, first.text);
+      assert.deepEqual(first.json.results.map(({ id }) => id), [decoy.id], 'the default ranking first shows the other kind');
+      assert.equal(first.json.hasMore, true);
+
+      const filtered = await search({ q, kind, limit: 1 });
+      assert.equal(filtered.status, 200, filtered.text);
+      assert.equal(filtered.json.kind, kind);
+      assert.deepEqual(filtered.json.results.map(({ id }) => id), [expected.id]);
+      assert.equal(filtered.json.results[0].matched, matched);
+      assert.equal(filtered.json.hasMore, false);
+    }
+  });
+
+
   it('combines folder scope, kind and updatedAfter without leaking descendants elsewhere', async () => {
     const folder = await api('POST', '/api/v1/nodes', auth({ body: { name: 'marigold-target', kind: 'folder' } }));
     assert.equal(folder.status, 201, folder.text);

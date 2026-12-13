@@ -11,7 +11,7 @@ export const searchCommand = {
     'hits carry the matching sentence. Only text-like files are indexed.',
   flags: [
     { name: 'limit', value: 'N', description: 'Maximum results, 1–100 (default 20).' },
-    { name: 'kind', value: 'KIND', description: 'Only folder or only file results.' },
+    { name: 'kind', value: 'KIND', description: 'Only folder or file results, before limiting.' },
     { name: 'scope', value: 'SCOPE', description: 'all (default), name, or content.' }
   ],
   positionals: [['QUERY', 'Words to look for in names and file bodies.']],
@@ -27,9 +27,10 @@ export const searchCommand = {
     const kind = ctx.flags.choice('kind', ['folder', 'file']);
     const scope = ctx.flags.choice('scope', ['all', 'name', 'content']);
     const client = ctx.api();
-    const response = await client.get('/search', { query: { q: query, limit, scope } });
-    let results = Array.isArray(response?.results) ? response.results : [];
-    if (kind !== undefined) results = results.filter(result => result.kind === kind);
+    // The server applies kind to name and content candidates before ranking
+    // and paging. Filtering here would silently lose matches outside page one.
+    const response = await client.get('/search', { query: { q: query, limit, scope, kind } });
+    const results = Array.isArray(response?.results) ? response.results : [];
     if (ctx.out.data({ ok: true, command: 'search', query, limit, results })) return 0;
     ctx.out.table(
       [

@@ -41,15 +41,16 @@ export async function hashFile(path) {
 }
 
 /**
- * Where the baseline for one (local dir, remote path) pair lives.
- *
- * Keyed by the pair, not by a name the user types, so `sync A /Photos` and
- * `sync A /Backup` keep separate memories and moving a folder on disk does not
- * silently inherit the wrong history.
+ * One baseline per local directory and concrete remote folder at this server.
+ * Paths are labels: another workspace can contain the same path, and a name
+ * can be reused after a folder moves. Neither should transfer sync history.
  */
-export function baselinePath(localRoot, remotePath, server) {
+export function baselinePath(localRoot, remoteFolderId, server) {
+  if (typeof remoteFolderId !== 'string' || !remoteFolderId.trim()) {
+    throw new CliError('The remote folder has no stable identity. Sync did not write anything.', EXIT.ERROR, { code: 'NOT_FOUND' });
+  }
   const key = createHash('sha256')
-    .update(String(server) + '\u0000' + localRoot + '\u0000' + remotePath)
+    .update('sync-v2\u0000' + String(server) + '\u0000' + localRoot + '\u0000' + remoteFolderId)
     .digest('hex')
     .slice(0, 16);
   return join(configDirectory(), 'sync', key + '.json');
@@ -61,7 +62,7 @@ export async function readBaseline(path) {
     const parsed = JSON.parse(await readFile(path, 'utf8'));
     if (parsed && typeof parsed === 'object' && parsed.entries && typeof parsed.entries === 'object') return parsed;
   } catch { /* absent, or written by an older version: start over */ }
-  return { version: 1, entries: {} };
+  return { version: 2, entries: {} };
 }
 
 /** Writes the baseline atomically: a crash must not leave a half-written map. */

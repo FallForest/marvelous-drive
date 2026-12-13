@@ -748,7 +748,10 @@ function openRowMenu(ctx, node, anchor) {
 }
 
 /* ── inline rename ────────────────────────────────────────────── */
-/** Swap a row's name for an input; Enter commits, Escape cancels. */
+/**
+ * Swap a row's name for an input. The async commit returns the saved name or
+ * null after reporting a failure, so a rejected draft remains correctable.
+ */
 export function beginInlineRename(rowEl, initialName, commit) {
   if (!rowEl) return;
   const nameEl = rowEl.querySelector('.name');
@@ -766,23 +769,43 @@ export function beginInlineRename(rowEl, initialName, commit) {
   if (ext > 0) input.setSelectionRange(0, ext);
   else input.select();
   let done = false;
-  const finish = (value) => {
+  let submitting = false;
+  let rejectedValue = null;
+  function close(name) {
     if (done) return;
     done = true;
+    const heldFocus = document.activeElement === input;
     if (draggable === null) rowEl.removeAttribute('draggable');
     else rowEl.setAttribute('draggable', draggable);
-    if (value && value !== initialName) commit(value);
-    else {
-      const restored = h('span', { class: 'name', attrs: { title: initialName }, text: initialName });
-      input.replaceWith(restored);
-    }
-  };
+    nameEl.textContent = name;
+    nameEl.title = name;
+    rowEl.setAttribute('aria-label', name);
+    input.replaceWith(nameEl);
+    if (heldFocus && rowEl.isConnected) rowEl.focus({ preventScroll: true });
+  }
+  async function submit(fromBlur) {
+    if (done || submitting) return;
+    const value = input.value.trim();
+    if (!value || value === initialName) { close(initialName); return; }
+    // Leaving a rejected draft must not submit it again. Enter remains an
+    // explicit retry, and a changed draft can still save on blur.
+    if (fromBlur && value === rejectedValue) return;
+    submitting = true;
+    input.readOnly = true;
+    input.setAttribute('aria-busy', 'true');
+    const name = await commit(value);
+    if (name !== null) { close(name); return; }
+    rejectedValue = value;
+    submitting = false;
+    input.readOnly = false;
+    input.removeAttribute('aria-busy');
+  }
   input.addEventListener('keydown', (event) => {
     event.stopPropagation();
-    if (event.key === 'Enter') { event.preventDefault(); finish(input.value.trim()); }
-    else if (event.key === 'Escape') { event.preventDefault(); input.value = initialName; finish(null); }
+    if (event.key === 'Enter') { event.preventDefault(); void submit(false); }
+    else if (event.key === 'Escape') { event.preventDefault(); if (!submitting) close(initialName); }
   });
-  input.addEventListener('blur', () => finish(input.value.trim()));
+  input.addEventListener('blur', () => { void submit(true); });
   input.addEventListener('click', (event) => event.stopPropagation());
   input.addEventListener('dblclick', (event) => event.stopPropagation());
   input.addEventListener('dragstart', (event) => event.stopPropagation());

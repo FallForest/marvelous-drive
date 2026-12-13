@@ -53,9 +53,10 @@ process.exit(await runBrowserCheck({ title: 'File interactions check', network: 
   const select = (ids) => page.run((nodeIds) => {
     for (const id of nodeIds) document.querySelector('[data-id="' + id + '"] .pick').click()
   }, ids)
-  const nodes = () => page.run(async () => (await (await fetch('/api/v1/nodes', {
+  const persistedNodes = () => page.run(async () => (await (await fetch('/api/v1/nodes', {
     headers: { authorization: 'Bearer ' + localStorage.getItem('mdrive-token') },
-  })).json()).nodes.map((node) => node.id))
+  })).json()).nodes)
+  const nodes = async () => (await persistedNodes()).map((node) => node.id)
 
   await page.reload()
   await page.waitFor("document.querySelectorAll('.frow[data-id]').length === 8")
@@ -74,6 +75,52 @@ process.exit(await runBrowserCheck({ title: 'File interactions check', network: 
   check('editing a name cannot start a row move', !renaming.draggable && !renaming.moving, JSON.stringify(renaming))
   await key('Escape', 'Escape', 27)
   check('ending rename restores row dragging', await page.run((id) => document.querySelector('[data-id="' + id + '"]').draggable, seeded.first))
+
+  // A genuine duplicate-name response must leave the inline draft correctable.
+  const renameStatuses = []
+  const onEvent = page.onEvent.bind(page)
+  page.onEvent = (event) => {
+    if (event.method === 'Network.responseReceived') {
+      const { url, status } = event.params.response
+      if (new URL(url).pathname === '/api/v1/nodes/' + seeded.first) renameStatuses.push(status)
+    }
+    return onEvent(event)
+  }
+  const inputForFirst = '.frow[data-id="' + seeded.first + '"] .name-input'
+  const queryFirstInput = 'document.querySelector(' + JSON.stringify(inputForFirst) + ')'
+  await focus(seeded.first)
+  await key('F2', 'F2', 113)
+  await page.waitFor(queryFirstInput)
+  await page.run((input) => { document.querySelector(input).value = 'notes-b.txt' }, inputForFirst)
+  await key('Enter', 'Enter', 13)
+  await page.waitFor("document.querySelector('.toast.is-error')")
+  const afterConflict = await persistedNodes()
+  check('a real rename collision leaves both saved names unchanged',
+    renameStatuses.includes(409) && afterConflict.find((node) => node.id === seeded.first).name === 'notes-a.txt'
+    && afterConflict.find((node) => node.id === seeded.second).name === 'notes-b.txt', JSON.stringify(renameStatuses))
+  const draft = await page.run((inputSelector) => {
+    const input = document.querySelector(inputSelector)
+    return input && { value: input.value, focused: input === document.activeElement, editable: !input.readOnly }
+  }, inputForFirst)
+  check('F2 rename keeps the rejected draft editable and focused', draft?.value === 'notes-b.txt' && draft.focused && draft.editable, JSON.stringify(draft))
+  if (draft) {
+    await page.run((input) => { document.querySelector(input).value = 'notes-a  corrected.txt' }, inputForFirst)
+    await key('Enter', 'Enter', 13)
+    const finalName = 'notes-a corrected.txt'
+    const rowName = queryFirstInput.replace(' .name-input', ' .name')
+    await page.waitFor(rowName + '?.textContent === ' + JSON.stringify(finalName))
+    const afterRetry = await persistedNodes()
+    check('correcting the same editor saves the canonical name without changing its sibling',
+      renameStatuses.includes(200) && afterRetry.find((node) => node.id === seeded.first).name === finalName
+      && afterRetry.find((node) => node.id === seeded.second).name === 'notes-b.txt', JSON.stringify(renameStatuses))
+  }
+  page.onEvent = onEvent
+
+  await page.run(() => document.querySelector('.toolbar [aria-label="网格视图"]').focus())
+  await key('Enter', 'Enter', 13)
+  await page.waitFor("document.querySelectorAll('.gcard[data-id]').length === 8")
+  check('switching to grid with the keyboard keeps focus on the view toggle',
+    await page.evaluate("document.activeElement.matches('.toolbar [aria-label=\"网格视图\"][aria-pressed=\"true\"]')"))
 
   await page.run(() => localStorage.setItem('mdrive-view', 'grid'))
   await page.reload()
@@ -112,6 +159,15 @@ process.exit(await runBrowserCheck({ title: 'File interactions check', network: 
   const unchanged = await nodes()
   check('cancelling batch deletion keeps both selected files', unchanged.includes(seeded.first) && unchanged.includes(seeded.second))
   await page.shot('interaction-01-grid')
+
+  // The selection bar replaces normal view controls until selection is cleared.
+  await key('Escape', 'Escape', 27)
+  await page.waitFor("!document.querySelector('.sel-bar')")
+  await page.run(() => document.querySelector('.toolbar [aria-label="列表视图"]').focus())
+  await key('Enter', 'Enter', 13)
+  await page.waitFor("document.querySelectorAll('.frow[data-id]').length === 8")
+  check('switching back to list with the keyboard keeps focus on the view toggle',
+    await page.evaluate("document.activeElement.matches('.toolbar [aria-label=\"列表视图\"][aria-pressed=\"true\"]')"))
 
   await page.run(() => localStorage.setItem('mdrive-view', 'list'))
   await page.reload()

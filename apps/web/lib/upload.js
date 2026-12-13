@@ -45,8 +45,18 @@ export function isRetryable(error) {
   return status === 408 || status === 429 || status >= 500;
 }
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+// A pause or cancellation releases the slot immediately, even mid-backoff.
+function waitForRetry(ms, signal) {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(finish, ms);
+    function finish() {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', finish);
+      resolve();
+    }
+    signal.addEventListener('abort', finish, { once: true });
+  });
 }
 
 /**
@@ -482,6 +492,9 @@ export function createUploadTask(options) {
         client.request('/uploads/sessions/' + encodeURIComponent(task.sessionId), { method: 'DELETE' }).catch(() => {});
       } catch { /* ignore */ }
     }
+    // A canceled waiting/parked row must not pin whenIdle until someone
+    // resumes the queue. Active attempts still own their slot until they exit.
+    owner?.remove?.(task);
     if (task.state !== 'canceled') setState('canceled');
   };
 
@@ -608,7 +621,7 @@ export function createUploadTask(options) {
       // would fail identically again, so it goes straight to the row.
       if (isRetryable(error) && task.attempts < maxAttempts && !isPaused() && !isStopped()) {
         const delay = backoff[Math.min(task.attempts - 1, backoff.length - 1)];
-        await sleep(delay);
+        await waitForRetry(delay, signal);
         // Stopped during the backoff (retired, signed out, or the owning
         // scheduler was closed): never issue the next request.
         if (isStopped()) throw retiredError || interruptedError();
@@ -617,8 +630,11 @@ export function createUploadTask(options) {
         // is not built per retry and start()'s single dispose covers them all.
         if (!isPaused() && !signal.aborted) return runUpload(signal);
       }
-      fail(error);
-      throw error;
+      // The last network error predates the user's action. Never let it
+      // replace paused/canceled (or a retry requeued while we unwound).
+      const failure = signal.aborted && error?.name !== 'AbortError' ? abortError() : error;
+      fail(failure);
+      throw failure;
     }
   }
 

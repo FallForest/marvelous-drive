@@ -95,11 +95,11 @@ input,textarea,select,[contenteditable="true"]{
   overflow:hidden;
   background:transparent;
 }
-/* iOS 27 3-layer progressive blur scroll edges */
+/* Scroll edge coverage follows the measured floating controls, not viewport height. */
 .main .lg-scroll-edge-top{
   position:absolute;
   top:0;left:0;right:0;
-  height:calc(var(--chrome-top-clearance) + 10px);
+  height:calc(var(--chrome-top-clearance) + var(--top-edge-feather));
   opacity:0;
   pointer-events:none;
   z-index:calc(var(--z-sticky) - 1);
@@ -108,7 +108,7 @@ input,textarea,select,[contenteditable="true"]{
   display:none;
   position:absolute;
   left:0;right:0;bottom:0;
-  height:calc(96px + env(safe-area-inset-bottom,0px));
+  height:var(--dock-clearance);
   pointer-events:none;
   z-index:calc(var(--z-sticky) - 1);
 }
@@ -120,7 +120,7 @@ input,textarea,select,[contenteditable="true"]{
   display:flex;
   align-items:center;
   gap:10px;
-  padding:8px 16px 4px;
+  padding:calc(8px + var(--chrome-inset-top)) 16px 4px;
   background:transparent;
   border-bottom:0;
   pointer-events:none;
@@ -135,6 +135,7 @@ input,textarea,select,[contenteditable="true"]{
   overscroll-behavior:contain;
   padding-top:var(--chrome-top-clearance);
   padding-bottom:38px;
+  scroll-padding-block:var(--chrome-top-clearance) 38px;
   scrollbar-width:none;
 }
 .view::-webkit-scrollbar{display:none}
@@ -149,8 +150,10 @@ input,textarea,select,[contenteditable="true"]{
   gap:14px;
   padding:4px 18px 0;
   font-size:var(--fs-xs);
-  color:var(--text-faint);
-  background:linear-gradient(0deg,var(--bg) 45%,transparent 100%);
+  /* Fade the top edge only; never let a scrolling filename show through
+     the line containing counts and the active account. */
+  color:var(--text-secondary);
+  background:linear-gradient(0deg,var(--bg) 76%,transparent 100%);
   border-top:0;
   font-variant-numeric:tabular-nums;
   pointer-events:none;
@@ -209,11 +212,15 @@ input,textarea,select,[contenteditable="true"]{
 }
 
 @media (max-width:880px){
-  :root{--chrome-top-clearance:114px}
+  :root{--chrome-top-clearance:calc(var(--topbar-h) + 56px)}
+  .main:has(> .toolbar[hidden]){--chrome-top-clearance:var(--topbar-h)}
   .app-shell{grid-template-columns:minmax(0,1fr)}
   .sidebar{
-    position:fixed;inset:8px auto 8px 0;width:min(var(--sidebar-w),calc(100vw - 48px));z-index:var(--z-panel);
+    position:fixed;inset:8px auto 8px 0;z-index:var(--z-panel);
     margin:0;
+    padding-left:var(--chrome-inset-left);
+    padding-bottom:var(--chrome-inset-bottom);
+    width:min(calc(var(--sidebar-w) + var(--chrome-inset-left)),calc(100vw - 48px));
     border-radius:0 var(--radius-lg) var(--radius-lg) 0;
     transform:translateX(-100%);
     visibility:hidden;
@@ -232,13 +239,15 @@ input,textarea,select,[contenteditable="true"]{
   }
   .app-shell.nav-open::after{opacity:1;pointer-events:auto}
   .main .lg-scroll-edge-bottom{display:block}
-  .topbar{padding:max(8px,env(safe-area-inset-top,0px)) 12px 4px}
-  .view{padding-top:var(--chrome-top-clearance);padding-bottom:calc(100px + env(safe-area-inset-bottom,0px))}
+  .main > :is(.topbar,.toolbar,.view){left:var(--chrome-inset-left);right:var(--chrome-inset-right)}
+  .topbar{padding-inline:12px}
+  .view{padding-bottom:var(--dock-clearance);scroll-padding-bottom:var(--dock-clearance)}
+  .sidebar .brand{padding-top:var(--chrome-inset-top)}
   .statusbar{display:none}
 }
 
 @media (max-width:680px){
-  :root{--chrome-top-clearance:154px}
+  :root{--chrome-top-clearance:calc(var(--topbar-h) + 106px)}
 }
 
 @media (prefers-reduced-motion:reduce){

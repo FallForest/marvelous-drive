@@ -333,6 +333,7 @@ export function openSettingsDialog({
     });
 
     const gridEl = h('div', { class: 'settings-shortcuts-grid' });
+    const keycaps = new Map();
     const noticeHost = h('div', { class: 'settings-keyboard-notes' });
 
     function startRecording(actionId) {
@@ -352,6 +353,12 @@ export function openSettingsDialog({
 
       const onRecordKey = (e) => {
         if (!recordingId) return;
+        // Tab (and Shift+Tab) must keep its normal dialog navigation.
+        if (e.key === 'Tab') {
+          stopRecording();
+          renderKeyboardGroup();
+          return;
+        }
         e.preventDefault();
         if (typeof e.stopPropagation === 'function') e.stopPropagation();
         if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
@@ -361,27 +368,21 @@ export function openSettingsDialog({
           renderKeyboardGroup();
           return;
         }
-        if (e.key === 'Backspace') {
-          const id = recordingId;
-          stopRecording();
-          resetShortcutBinding(id);
-          renderKeyboardGroup();
-          return;
-        }
-        const binding = eventToBinding(e);
-        if (!binding) return;
+        const restore = e.key === 'Backspace';
+        const binding = restore ? null : eventToBinding(e);
+        if (!restore && !binding) return;
 
         const id = recordingId;
-        const result = setShortcutBinding(id, binding);
+        const result = restore ? resetShortcutBinding(id) : setShortcutBinding(id, binding);
         stopRecording();
         if (!result.ok && result.conflictId) {
           conflictState = {
             actionId: id,
-            binding,
+            binding: result.binding,
             conflictLabel: result.conflictLabel,
           };
         }
-        renderKeyboardGroup();
+        renderKeyboardGroup(Boolean(conflictState));
       };
 
       if (target) {
@@ -392,29 +393,31 @@ export function openSettingsDialog({
       renderKeyboardGroup();
     }
 
-    function renderKeyboardGroup() {
+    function renderKeyboardGroup(focusConflict = false) {
       resetAllBtn.disabled = !hasCustomShortcutBindings();
-      gridEl.textContent = '';
 
+      // Keep the focused keycap mounted during recording, cancellation and Tab.
       for (const action of SHORTCUT_ACTIONS) {
+        let capBtn = keycaps.get(action.id);
+        if (!capBtn) {
+          capBtn = h('button', {
+            type: 'button',
+            class: 'settings-keycap',
+            'data-action-id': action.id,
+            on: { click: () => startRecording(action.id) },
+          });
+          keycaps.set(action.id, capBtn);
+          gridEl.appendChild(h('div', { class: 'settings-shortcut-cell' },
+            h('span', { class: 'settings-shortcut-label', text: action.label }),
+            capBtn,
+          ));
+        }
         const current = getShortcutBinding(action.id);
-        const isCustom = current !== action.defaultBinding;
         const isRec = recordingId === action.id;
-        const keyLabel = isRec ? '按下按键…' : formatShortcut(current);
-
-        const capBtn = h('button', {
-          type: 'button',
-          class: `settings-keycap${isCustom ? ' is-custom' : ''}${isRec ? ' is-recording' : ''}`,
-          'data-action-id': action.id,
-          'aria-label': `${action.label}快捷键：${formatShortcut(current)}`,
-          text: keyLabel,
-          on: { click: () => startRecording(action.id) },
-        });
-
-        gridEl.appendChild(h('div', { class: 'settings-shortcut-cell' },
-          h('span', { class: 'settings-shortcut-label', text: action.label }),
-          capBtn,
-        ));
+        capBtn.classList.toggle('is-custom', current !== action.defaultBinding);
+        capBtn.classList.toggle('is-recording', isRec);
+        capBtn.textContent = isRec ? '按下按键…' : formatShortcut(current);
+        capBtn.setAttribute('aria-label', `${action.label}快捷键：${isRec ? '正在录制' : formatShortcut(current)}`);
       }
 
       noticeHost.textContent = '';
@@ -425,21 +428,25 @@ export function openSettingsDialog({
         }));
       } else if (conflictState) {
         const snap = conflictState;
+        const replace = h('button', {
+          type: 'button',
+          class: 'settings-link-btn',
+          text: '替换',
+          'aria-label': `替换“${snap.conflictLabel}”的快捷键 ${formatShortcut(snap.binding)}`,
+          on: {
+            click: () => {
+              setShortcutBinding(snap.actionId, snap.binding, { force: true });
+              conflictState = null;
+              renderKeyboardGroup();
+              keycaps.get(snap.actionId)?.focus();
+            },
+          },
+        });
         noticeHost.appendChild(h('div', { class: 'settings-conflict-note' },
           h('span', { text: `“${formatShortcut(snap.binding)}”已分配给“${snap.conflictLabel}”。` }),
-          h('button', {
-            type: 'button',
-            class: 'settings-link-btn',
-            text: '替换',
-            on: {
-              click: () => {
-                setShortcutBinding(snap.actionId, snap.binding, { force: true });
-                conflictState = null;
-                renderKeyboardGroup();
-              },
-            },
-          }),
+          replace,
         ));
+        if (focusConflict) replace.focus();
       }
     }
 

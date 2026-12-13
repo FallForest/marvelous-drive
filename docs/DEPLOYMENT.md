@@ -45,6 +45,12 @@ docker compose up -d --build          # http://localhost:4400, data in the drive
 The compose file publishes only `4400` and keeps state in the `drive_data`
 volume; nothing else is required.
 
+Both images build from the repository root. The root `.dockerignore` admits
+only their `COPY` inputs and leaves out local environment files, data, backups,
+dependencies and temporary artifacts. This does not change how Compose reads
+`.env` or mounts the runtime volume. When changing a Dockerfile's inputs, update
+the allowlist and its synthetic BuildKit check together.
+
 ## TLS in front
 
 Caddy:
@@ -88,6 +94,7 @@ breaking the progress the client shows.
 node scripts/backup.mjs snapshot              # online: consistent database + generated JWT secret
 # Stop every process writing this local store before making a complete archive:
 node scripts/backup.mjs --offline --data /srv/mdrive/data --out /srv/backups
+node scripts/backup.mjs verify backups/drive-<stamp>.tar
 node scripts/backup.mjs restore backups/drive-<stamp>.tar --data /srv/mdrive/restored-data
 ```
 
@@ -109,12 +116,23 @@ verification over every blob referenced by current files or version history
 quarantine evidence. Temporary upload chunks and derived preview caches are not
 part of this recovery archive. Store the output outside the data directory.
 
+Before relying on a full local archive, run the `verify` command against the
+copy intended for recovery. It uses the same archive layout and checks as
+restore: it reads the archive in private OS temporary storage, validates
+SQLite and hashes referenced blobs. Have free space for the extracted
+archive in the OS temp directory. It removes staging after success or
+validation failure without restoring files, altering the archive or using
+`DRIVE_DATA_DIR`. It does not cover a separately configured JWT secret,
+a standalone metadata snapshot, or remote storage bytes.
+
 Restore validates the archive and rechecks database/blob integrity in a private
 staging directory before moving it into a new or empty destination. It refuses
 existing data, including old `drive.db-wal` files, and rejects path traversal,
 links, special entries, duplicate paths, malformed headers and trailing records.
 Point the stopped service at the verified restored directory afterwards; the
-original data is never overwritten or deleted by the restore command.
+original data is never overwritten or deleted by the restore command. Always
+pass the chosen empty destination with `--data`; restore refuses to infer it
+from the environment or the project.
 
 The restore reader accepts this version's regular-file ustar recovery layout.
 Older raw volume tarballs (including WAL/tmp files), PAX/GNU extension archives

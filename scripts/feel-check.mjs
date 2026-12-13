@@ -87,22 +87,37 @@ process.exit(await runBrowserCheck({ title: 'Marvelous Drive motion feel check' 
   check('row 13 waits 280ms, not 364', /0\.28s/.test(String(stagger.delays[13])), String(stagger.delays[13]))
 
   /* ── 2. press feedback on a real pointer press ─────────────────── */
-  const press = async (selector, hold) => {
+  const press = async (selector) => {
     const box = await page.run((sel) => {
       const element = document.querySelector(sel)
       if (!element) return null
       const rect = element.getBoundingClientRect()
-      return { x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.top + rect.height / 2) }
+      const x = Math.round(rect.left + rect.width / 2)
+      const y = Math.round(rect.top + rect.height / 2)
+      return element.contains(document.elementFromPoint(x, y)) ? { x, y } : null
     }, selector)
     if (!box) return null
-    await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: box.x, y: box.y, button: 'none', clickCount: 0 })
-    await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: box.x, y: box.y, button: 'left', clickCount: 1 })
-    await sleep(hold == null ? 90 : hold)
-    const style = await page.run((sel) => {
+    await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...box, button: 'none', clickCount: 0 })
+    await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', ...box, button: 'left', buttons: 1, clickCount: 1 })
+    // The first compositor frame can lag behind :active on a busy runner.
+    // Inspect the rendered transform while the physical pointer stays down.
+    const style = await page.run(async (sel) => {
       const element = document.querySelector(sel)
       if (!element) return null
+      const deadline = performance.now() + 1800
+      const glass = element.classList.contains('lg-pressable')
       const computed = getComputedStyle(element)
-      return { transform: computed.transform, transitionDuration: computed.transitionDuration }
+      let scale = 1
+      do {
+        await new Promise(requestAnimationFrame)
+        scale = new DOMMatrixReadOnly(computed.transform === 'none' ? '' : computed.transform).a
+      } while (performance.now() < deadline && (glass ? scale < 1.04 : scale > 0.998))
+      return {
+        active: element.matches(':active'), scale,
+        glare: Number(computed.getPropertyValue('--lg-glare')),
+        duration: computed.transitionDuration,
+        properties: computed.transitionProperty,
+      }
     }, selector)
     await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: box.x, y: box.y, button: 'left', clickCount: 1 })
     // The release completes a click, and a click on a row selects it (and may
@@ -118,17 +133,15 @@ process.exit(await runBrowserCheck({ title: 'Marvelous Drive motion feel check' 
   }
 
   const rowPress = await press('.frow[data-id]')
-  check('a file row shrinks while pressed', rowPress && /matrix\(0\.9/.test(rowPress.transform), JSON.stringify(rowPress))
-  // The first press in the run has to wait for the toolbar's entrance to finish:
-  // its rows and buttons are still under a stagger (or the page still carries
-  // .motion-enter), and a transform read mid-animation is a different matrix.
+  check('a real row press shrinks the content', rowPress?.active && rowPress.scale >= 0.99 && rowPress.scale < 1, JSON.stringify(rowPress))
+  check('content press uses the instant token (80ms)', rowPress?.duration === '0.08s', JSON.stringify(rowPress))
   await sleep(600)
-  // `button.btn`, not `.toolbar .btn`: the sort dropdown also carries .btn (so it
-  // matches the row), and it is a menu trigger — it opens a popup instead of
-  // taking a press transform. Selecting it here measured the wrong control.
-  const btnPress = await press('.toolbar button.btn')
-  check('a toolbar button shrinks while pressed', btnPress && /matrix\(0\.9/.test(btnPress.transform), JSON.stringify(btnPress))
-  check('the press runs on the instant token (80ms)', Boolean(btnPress && /0\.08s/.test(btnPress.transitionDuration)), JSON.stringify(btnPress))
+  // Liquid Glass lifts instead of shrinking. Its spring owns transform;
+  // a simultaneous CSS transform transition would lag behind the pointer.
+  const btnPress = await press('.toolbar .btn-primary.lg-pressable')
+  check('a glass press lifts the button towards 1.06x', btnPress?.active && btnPress.scale >= 1.04 && btnPress.scale < 1.09, JSON.stringify(btnPress))
+  check('glass tracks the press with light, not a second transform transition',
+    btnPress?.glare > 0 && !/transform|all/.test(btnPress.properties), JSON.stringify(btnPress))
 
   /* ── 3. the entrance class leaves (no replay on a local re-render) ─ */
   await sleep(700)
@@ -155,28 +168,45 @@ process.exit(await runBrowserCheck({ title: 'Marvelous Drive motion feel check' 
   check('a local re-render does not re-add .motion-enter', !/\.motion-enter/.test('.' + replay.rootClass.replace(/ /g, '.')), replay.rootClass)
 
   /* ── 4. dialog: spring in, faster out ─────────────────────────── */
+  // The app loads a two-axis morph engine. CSS directional keyframes are
+  // only a fallback, and must not play over this spring. Sample from the
+  // synchronous trigger frame through overshoot to the final placement.
   const dialog = await page.run(async () => {
-    const row = document.querySelector('.frow[data-id]')
-    const more = row && row.querySelector('.more')
+    const more = document.querySelector('.frow[data-id] .more')
     if (!more) return { error: 'no row menu' }
-    more.dispatchEvent(new MouseEvent('click', { bubbles: true }))
-    await new Promise((resolve) => setTimeout(resolve, 60))
+    const source = more.getBoundingClientRect()
+    more.click()
     const menu = document.querySelector('.menu')
-    const style = menu ? getComputedStyle(menu) : null
+    if (!menu) return { error: 'no menu' }
+    const first = menu.getBoundingClientRect()
+    const content = menu.querySelector('.menu-content')
+    const startedHidden = Number(getComputedStyle(content).opacity) === 0
+    let peak = 0
+    const deadline = performance.now() + 4000
+    while (menu.style.transform && performance.now() < deadline) {
+      await new Promise(requestAnimationFrame)
+      peak = Math.max(peak, menu.getBoundingClientRect().width / menu.offsetWidth)
+    }
+    const last = menu.getBoundingClientRect()
     return {
-      error: null,
-      menuName: style ? style.animationName : '',
-      menuDuration: style ? style.animationDuration : '',
-      menuEasing: style ? style.animationTimingFunction : '',
-      menuClass: menu ? menu.className : '',
+      morphing: menu.classList.contains('is-morphing') && getComputedStyle(menu).animationName === 'none',
+      fromTrigger: Math.abs(first.x - source.x) < 2 && Math.abs(first.y - source.y) < 2
+        && Math.abs(first.width - source.width) < 2,
+      origin: [source.x, source.y, source.width], first: [first.x, first.y, first.width],
+      grew: last.height > first.height * 2 && last.width > first.width * 2,
+      revealed: startedHidden && getComputedStyle(content).opacity === '1',
+      peak, settled: !menu.style.transform && getComputedStyle(menu).willChange === 'auto',
     }
   })
-  const menuAnimates = dialog.error === null && /motion-(sink|rise)-in/.test(String(dialog.menuName))
-  check('the row menu enters with a directional spring keyframe', menuAnimates, JSON.stringify(dialog))
-  check('the row menu entrance uses a spring curve, not a bezier', /linear\(|cubic-bezier\(0\.22, 1\.16/.test(String(dialog.menuEasing)), String(dialog.menuEasing))
-  check('the row menu entrance runs on the base token (220ms)', /0\.22s/.test(String(dialog.menuDuration)), String(dialog.menuDuration))
+  check('the row menu expands from its own trigger without a second entrance',
+    dialog.morphing && dialog.fromTrigger && dialog.grew, JSON.stringify(dialog))
+  check('the row menu spring overshoots, then releases its transform',
+    dialog.peak > 1 && dialog.peak < 1.15 && dialog.settled, JSON.stringify(dialog))
+  check('menu contents appear as the glass opens', dialog.revealed, JSON.stringify(dialog))
   await page.evaluate("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))")
-  await sleep(300)
+  await page.waitFor("!document.querySelector('.menu')", { label: 'the menu to finish closing' })
+  check('closing restores the trigger', await page.evaluate(
+    "document.querySelector('.frow[data-id] .more').style.pointerEvents === ''"))
 
   /* ── 5. view transition flag is released ──────────────────────── */
   await page.run(() => { history.pushState({}, '', '/trash'); window.dispatchEvent(new PopStateEvent('popstate')) })

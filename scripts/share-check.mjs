@@ -56,6 +56,12 @@ const code = await runBrowserCheck({ title: 'Public share check', network: true 
     method: 'POST', headers: json, body: JSON.stringify({ name: '共享资料😀', kind: 'folder' }),
   })).json()).node
   await upload('文件夹内说明.txt', 'text/plain', text, folder.id)
+  const nestedResponse = await fetch(server + '/api/v1/nodes', {
+    method: 'POST', headers: json, body: JSON.stringify({ name: '子目录重试', kind: 'folder', parentId: folder.id }),
+  })
+  if (!nestedResponse.ok) throw new Error('Could not create nested share fixture')
+  const { node: nested } = await nestedResponse.json()
+  await upload('继续阅读.txt', 'text/plain', text, nested.id)
   const viewer = await createShare(picture.id, 'viewer')
   const downloader = await createShare(note.id, 'downloader', { password: '中文密码' })
   const bundle = await createShare(folder.id)
@@ -179,6 +185,47 @@ const code = await runBrowserCheck({ title: 'Public share check', network: true 
   await clickDownload('ZIP')
   const archive = await waitDownload(folder.name + '.zip')
   check('Unicode folder ZIP downloads with real archive bytes', archive.subarray(0, 2).toString() === 'PK' && archive.length > 30)
+
+  // A transient children error must not make a recipient reload back to the
+  // shared root; the same nested breadcrumb remains current on retry.
+  await page.run((id) => {
+    const realFetch = window.fetch.bind(window)
+    const state = { attempts: 0 }
+    window.__nestedListing = state
+    window.fetch = (input, init) => {
+      const url = new URL(typeof input === 'string' ? input : input.url, location.href)
+      if (url.pathname.endsWith('/children') && url.searchParams.get('parentId') === id && ++state.attempts === 1) {
+        return Promise.resolve(new Response(JSON.stringify({ error: { code: 'UNAVAILABLE', message: '读取暂时失败' } }), {
+          status: 503, headers: { 'content-type': 'application/json' },
+        }))
+      }
+      return realFetch(input, init)
+    }
+  }, nested.id)
+  await page.run((name) => [...document.querySelectorAll('.public-card button.public-file')]
+    .find((el) => el.querySelector('b')?.textContent === name).click(), nested.name)
+  await page.waitFor("document.querySelector('.public-card').textContent.includes('读取暂时失败')")
+  const retryOffered = await page.evaluate(`(() => {
+    const retry = document.querySelector('.public-folder-error button')
+    return Boolean(retry && document.activeElement === retry
+      && document.querySelector('.crumbs [aria-current=page]')?.textContent === '子目录重试')
+  })()`)
+  check('the nested listing error keeps the breadcrumb and focuses Retry', retryOffered)
+  if (retryOffered) {
+    const enter = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 }
+    await page.send('Input.dispatchKeyEvent', { type: 'keyDown', ...enter, text: '\r' })
+    await page.send('Input.dispatchKeyEvent', { type: 'keyUp', ...enter })
+    await page.waitFor("window.__nestedListing.attempts === 2", { label: 'keyboard activation re-requests this folder' })
+    await page.waitFor("[...document.querySelectorAll('.public-card button.public-file b')].some(el => el.textContent === '继续阅读.txt')")
+    check('Retry loads the same nested folder without reloading the share', await page.evaluate(
+      "window.__nestedListing.attempts === 2 && document.querySelector('.crumbs [aria-current=page]')?.textContent === '子目录重试'"
+    ))
+    check('successful retry puts keyboard focus on the first recovered item', await page.evaluate(
+      "document.activeElement.matches('button.public-file') && document.activeElement.querySelector('b').textContent === '继续阅读.txt'"
+    ))
+  } else {
+    check('Retry loads the same nested folder without reloading the share', false, 'no reachable retry')
+  }
 
   await page.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true })
   await page.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 })
@@ -450,6 +497,62 @@ const code = await runBrowserCheck({ title: 'Public share check', network: true 
     await page.evaluate("Boolean(document.querySelector('.share-item'))"))
   await page.run(() => [...document.querySelectorAll('.dialog-foot .btn')].find((button) => button.textContent.trim() === '完成')?.click())
   await page.shot('share-dialog-edit-entry')
+
+  /* ── quick copy with clipboard unavailable ─────────────────── */
+  const quickFile = await upload('quick-copy-fallback.txt', 'text/plain', 'quick copy fixture')
+  const quickShare = await createShare(quickFile.id, 'downloader', { expiresInDays: 7, maxDownloads: 3 })
+  const companion = await createShare(quickFile.id, 'viewer')
+  const linksForQuickFile = async () => (await (await fetch(server + '/api/v1/nodes/' + quickFile.id + '/shares', { headers })).json()).shares
+  await page.navigate(server + '/')
+  await page.waitFor('document.querySelector(' + JSON.stringify('.frow[data-id="' + quickFile.id + '"]') + ')')
+  await page.run((id) => {
+    // Deny clipboard writes only for this fixture page, including the fallback.
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true, value: { writeText: async () => { throw new Error('Clipboard write denied') } },
+    })
+    document.execCommand = () => false
+    document.querySelector('.frow[data-id="' + id + '"] [data-action="more"]').click()
+  }, quickFile.id)
+  await page.waitFor("document.querySelector('.menu')")
+  await page.run(() => [...document.querySelectorAll('.menu-item')].find((item) => item.textContent.includes('创建并复制链接')).click())
+  const quickInput = '.dialog input[aria-label="下载链接"]'
+  await page.waitFor('document.querySelector(' + JSON.stringify(quickInput) + ')')
+  const fallback = await page.run((selector) => {
+    const input = document.querySelector(selector)
+    return { value: input.value, text: input.closest('.dialog').textContent, readOnly: input.readOnly }
+  }, quickInput)
+  const existing = await linksForQuickFile()
+  check('denied clipboard still exposes the same existing link without creating another',
+    fallback.readOnly && fallback.value.endsWith('/s/' + quickShare.token)
+    && existing.length === 2 && existing.some((link) => link.id === quickShare.id), JSON.stringify(fallback))
+  check('the manual copy dialog reports the existing cap and expiry, not permanent access',
+    fallback.text.includes('已下载 0/3 次') && /过期/.test(fallback.text) && !/永久有效|永不过期/.test(fallback.text), fallback.text)
+  const requestRevoke = () => page.run((selector) => {
+    const panel = document.querySelector(selector).closest('.dialog')
+    ;[...panel.querySelectorAll('.dialog-foot button')].find((button) => button.textContent === '撤销链接').click()
+  }, quickInput)
+  const revokeDialog = "[...document.querySelectorAll('.dialog:not(.is-closing)')].find(el => el.querySelector('h2').textContent === '撤销已有分享链接')"
+  await requestRevoke()
+  const asksBeforeRevoke = await page.evaluate('Boolean(' + revokeDialog + ')')
+  check('revoking a reused link asks before invalidating access',
+    asksBeforeRevoke && (await fetch(server + '/api/v1/shared/' + quickShare.token)).status === 200)
+  if (asksBeforeRevoke) {
+    const chooseRevoke = (label) => page.run((text) => {
+      const panel = [...document.querySelectorAll('.dialog:not(.is-closing)')].find((el) => el.querySelector('h2').textContent === '撤销已有分享链接')
+      ;[...panel.querySelectorAll('.dialog-foot button')].find((button) => button.textContent === text).click()
+    }, label)
+    await chooseRevoke('取消')
+    await page.waitFor('!(' + revokeDialog + ')')
+    check('canceling revocation leaves the reused link usable', (await fetch(server + '/api/v1/shared/' + quickShare.token)).status === 200)
+    await requestRevoke()
+    await chooseRevoke('撤销')
+    await page.waitFor('!document.querySelector(' + JSON.stringify(quickInput) + ')')
+    const remaining = await linksForQuickFile()
+    check('confirmed revocation removes exactly the reused link and leaves its sibling',
+      remaining.length === 1 && remaining[0].id === companion.id
+      && (await fetch(server + '/api/v1/shared/' + quickShare.token)).status === 404
+      && (await fetch(server + '/api/v1/shared/' + companion.token)).status === 200)
+  }
 
   /* ── filters, a real second page, and the held-refill race ─────
    *
@@ -731,6 +834,59 @@ const code = await runBrowserCheck({ title: 'Public share check', network: true 
   check('a restored source leaves the trashed filter and the reload keeps that filter',
     afterRestore.rows === 0 && afterRestore.filteredEmpty
       && afterRestore.selected === 'trashed' && afterRestore.selectedData === 'trashed', JSON.stringify(afterRestore))
+
+  // A locked folder supplies both badges. The old phone rule let an
+  // unbroken name paint right through them while the outer card clipped
+  // the evidence, so checking body.scrollWidth alone could not catch it.
+  const ownerFolder = await fetch(server + '/api/v1/nodes', {
+    method: 'POST', headers: json,
+    body: JSON.stringify({ name: 'UnbrokenOwnerNameProbe' + 'CollectionArtwork'.repeat(3), kind: 'folder' }),
+  }).then((response) => response.json())
+  await createShare(ownerFolder.node.id, 'downloader', { password: 'layout-fixture' })
+  await page.navigate(server + '/shares?q=UnbrokenOwnerNameProbe', { settle: 1000 })
+  await page.waitFor("document.querySelector('.share-row .share-lock')")
+  for (const width of [520, 390, 320]) {
+    await page.send('Emulation.setDeviceMetricsOverride', { width, height: 640, deviceScaleFactor: 1, mobile: true })
+    const geometry = await page.run(() => {
+      const row = document.querySelector('.share-row')
+      const title = row.querySelector('.share-row-title .truncate')
+      const range = document.createRange()
+      range.selectNodeContents(title)
+      const badges = [...row.querySelectorAll('.share-kind')].map((badge) => badge.getBoundingClientRect())
+      const actions = [...row.querySelectorAll('.share-row-actions button')].map((button) => button.getBoundingClientRect())
+      return {
+        fits: row.scrollWidth <= row.clientWidth && title.scrollWidth <= title.clientWidth,
+        clear: badges.length === 2 && [...range.getClientRects()].every((text) => badges.every((badge) =>
+          text.right <= badge.left || text.left >= badge.right || text.bottom <= badge.top || text.top >= badge.bottom)),
+        reachable: actions.length === 4 && actions.every((rect) =>
+          rect.width >= 44 && rect.height >= 44 && rect.top === actions[0].top && rect.left >= 0 && rect.right <= innerWidth),
+      }
+    })
+    check(width + 'px: the complete name clears both share badges', geometry.fits && geometry.clear, JSON.stringify(geometry))
+    check(width + 'px: all four actions fit one row of 44px touch targets', geometry.reachable, JSON.stringify(geometry))
+  }
+
+  await page.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 1 })
+  await page.run(() => document.querySelector('.share-edit').scrollIntoView({ block: 'center', behavior: 'instant' }))
+  await page.waitFor("document.querySelector('.main.is-scrolled')")
+  const tap = await page.run(() => {
+    const rect = document.querySelector('.share-edit').getBoundingClientRect()
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
+  })
+  await page.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [tap] })
+  await page.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+  await page.waitFor("document.querySelector('.share-edit-dialog')")
+  const usable = await page.run(() => {
+    const dialog = document.querySelector('.share-edit-dialog')
+    const controls = [...dialog.querySelectorAll('button, input')].filter((el) => el.offsetHeight)
+    return controls.length > 3 && controls.every((element) => element.offsetHeight >= 44 && element.offsetWidth >= 44)
+  })
+  check('320px: tapping Edit opens finger-sized controls', usable)
+  for (const type of ['rawKeyDown', 'keyUp']) {
+    await page.send('Input.dispatchKeyEvent', { type, key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+  }
+  await page.waitFor("!document.querySelector('.share-edit-dialog')")
+  check('Escape returns focus to the tapped Edit button', await page.evaluate("document.activeElement.matches('.share-edit')"))
 
   check('no uncaught browser errors', page.consoleErrors.length === 0, page.consoleErrors.join(' | '))
   check('no failed browser requests', page.failedRequests.length === 0, page.failedRequests.join(' | '))

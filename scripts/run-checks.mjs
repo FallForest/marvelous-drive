@@ -1,26 +1,22 @@
 #!/usr/bin/env node
 /**
- * Runs every browser-driven check against one server.
+ * One local, disposable Drive instance for the entire API / browser sweep.
+ *   node scripts/run-checks.mjs [--only smoke,browser-check] [--server URL]
  *
- *   node scripts/run-checks.mjs [--server URL] [--only a,b] [--keep-going]
- *
- * The checks each boot their own Chrome but share one Drive instance: starting
- * eleven instances would be eleven databases and eleven ports, which is both slow
- * and the reason the old hand-rolled sweep drifted. This runner owns the instance
- * instead — it probes for one already listening, and only spawns a child when
- * nothing answers.
- *
- * Exits non-zero if any check failed. `--keep-going` is the default; the flag
- * exists so a CI job can ask for "stop at the first failure" explicitly.
+ * A check creates accounts, uploads, shares and deletes files. Never infer its
+ * target from the user's CLI environment, the checkout's data/ or a port probe.
+ * --server explicitly selects a running, disposable instance; never spawn a
+ * replacement when that instance is unavailable.
  */
 
 import { spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
-import { setTimeout as sleep } from 'node:timers/promises'
-import { serverUrl, flag } from './lib/browser.mjs'
+import { fileURLToPath } from 'node:url'
+import { parseArgs } from 'node:util'
+import { startServer } from '../apps/server/test/helpers.js'
 
 /** Order matters only for readability: cheap checks first, slow ones last. */
 const CHECKS = [
+  ['smoke', 'API: registration, uploads, download, share, trash and search'],
   ['browser-check', 'the shell: login, list, preview, trash, share, mobile'],
   ['click-check', 'the click model: click opens, checkbox selects'],
   ['gallery-check', 'the picture browser: arrows, counter, cache, no upscale'],
@@ -50,75 +46,84 @@ const CHECKS = [
   ['feel-check', 'runtime motion: press, stagger cap, VT flag'],
 ]
 
-const server = serverUrl()
-const only = flag('only', '')
-const selected = only
-  ? CHECKS.filter(([name]) => only.split(',').map((value) => value.trim()).includes(name))
-  : CHECKS
-
-if (!selected.length) {
-  console.error('No check matched --only ' + only)
-  process.exit(1)
+function selection(only) {
+  if (only === undefined) return CHECKS
+  const wanted = new Set(only.split(',').map((value) => value.trim()))
+  for (const name of wanted) {
+    if (!CHECKS.some(([id]) => id === name)) throw new Error('Unknown check in --only: ' + (name || '(empty)'))
+  }
+  return CHECKS.filter(([name]) => wanted.has(name))
 }
 
-/** True when something already answers /healthz at `url`. */
-async function isUp(url) {
+async function runningServer(value) {
+  const url = new URL(value)
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || /[?#]/.test(url.href)) {
+    throw new Error('--server requires an HTTP(S) base URL without credentials, query or fragment')
+  }
+  const base = url.href.replace(/\/+$/, '')
+  const response = await fetch(base + '/healthz', { signal: AbortSignal.timeout(3000), redirect: 'error' })
+  if (!response.ok || (await response.json()).status !== 'ok') {
+    throw new Error('The explicit --server target is not healthy')
+  }
+  return base
+}
+
+async function main() {
+  const { values } = parseArgs({ options: {
+    only: { type: 'string' }, server: { type: 'string' }, 'keep-going': { type: 'boolean' },
+  } })
+  const selected = selection(values.only)
+  let temporary
   try {
-    const response = await fetch(url + '/healthz', { signal: AbortSignal.timeout(1500) })
-    return response.ok
-  } catch {
-    return false
+    let server
+    if (values.server !== undefined) {
+      server = await runningServer(values.server)
+      console.log('Running mutating checks on explicit target: ' + server)
+    } else {
+      // SQLite isolation alone would still upload fixture bytes to ambient S3
+      // or use the deployment's quotas, signing key and update agent.
+      for (const key of Object.keys(process.env)) {
+        if (/^(?:M?DRIVE_|JWT_SECRET$)/i.test(key)) delete process.env[key]
+      }
+      process.env.DRIVE_STORAGE = 'local'
+      temporary = await startServer()
+      server = 'http://127.0.0.1:' + temporary.port
+      console.log('Running checks on disposable local Drive: ' + server)
+    }
+
+    const results = []
+    for (const [name, purpose] of selected) {
+      console.log('\n--- ' + name + ': ' + purpose)
+      const code = await run(name, server)
+      results.push({ name, code })
+    }
+
+    const passed = results.filter(({ code }) => code === 0).length
+    console.log('\n--- summary')
+    for (const { name, code } of results) {
+      console.log('  ' + (code === 0 ? 'ok  ' : 'FAIL') + '  ' + name)
+    }
+    console.log('\n' + passed + ' of ' + results.length + ' checks passed')
+    return passed === results.length ? 0 : 1
+  } finally {
+    if (temporary) {
+      try { await temporary.close() } finally { temporary.cleanup() }
+    }
   }
 }
 
-let child = null
-let started = false
-
-if (!(await isUp(server))) {
-  const entry = existsSync('apps/server/src/index.js') ? 'apps/server/src/index.js' : null
-  if (!entry) {
-    console.error('No server at ' + server + ' and no apps/server/src/index.js to start.')
-    process.exit(1)
-  }
-  console.log('Starting a server for the checks…')
-  child = spawn(process.execPath, [entry], { stdio: 'ignore', env: { ...process.env, PORT: new URL(server).port || '4400' } })
-  started = true
-  for (let attempt = 0; attempt < 60; attempt += 1) {
-    if (await isUp(server)) break
-    await sleep(250)
-  }
-  if (!(await isUp(server))) {
-    console.error('The server did not come up on ' + server)
-    child.kill()
-    process.exit(1)
-  }
+function run(name, server) {
+  const script = fileURLToPath(new URL('./' + name + '.mjs', import.meta.url))
+  return new Promise((resolve, reject) => {
+    const proc = spawn(process.execPath, [script, '--server', server], { stdio: 'inherit' })
+    proc.once('error', reject)
+    proc.once('close', (code) => resolve(code ?? 1))
+  })
 }
-
-const results = []
-let failed = 0
 
 try {
-  for (const [name, purpose] of selected) {
-    console.log('\n═══ ' + name + ' — ' + purpose)
-    const code = await run('scripts/' + name + '.mjs', ['--server', server])
-    results.push({ name, code })
-    if (code !== 0) failed += 1
-  }
-} finally {
-  if (started && child) child.kill()
-}
-
-console.log('\n═══ summary')
-for (const entry of results) {
-  console.log('  ' + (entry.code === 0 ? 'ok  ' : 'FAIL') + '  ' + entry.name)
-}
-console.log('\n' + (results.length - failed) + ' of ' + results.length + ' checks passed')
-process.exit(failed ? 1 : 0)
-
-/** Streams a child's output through, and resolves to its exit code. */
-function run(script, args) {
-  return new Promise((resolvePromise) => {
-    const proc = spawn(process.execPath, [script, ...args], { stdio: 'inherit' })
-    proc.on('exit', (code) => resolvePromise(code == null ? 1 : code))
-  })
+  process.exitCode = await main()
+} catch (error) {
+  console.error('Checks aborted: ' + error.message)
+  process.exitCode = 1
 }

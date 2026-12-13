@@ -102,7 +102,9 @@ process.exit(await runBrowserCheck({ title: 'Upload panel check', network: true 
   /* ── 3. folding survives the next progress event ────────────── */
   const folded = await page.run(async () => {
     const { panel, running } = window.__queuePanel
-    panel.panel.querySelector('[aria-label="收起上传队列"]').click()
+    const collapse = panel.panel.querySelector('[aria-label="收起上传队列"]')
+    collapse.focus()
+    collapse.click()
     await new Promise((resolve) => setTimeout(resolve, 120))
     const afterClick = {
       open: !panel.panel.hasAttribute('hidden'),
@@ -124,8 +126,10 @@ process.exit(await runBrowserCheck({ title: 'Upload panel check', network: true 
       launcher: !panel.launcher.hasAttribute('hidden'),
       launcherText: panel.launcher.innerText.replace(/\s+/g, ' ').trim(),
     }
-    return { afterClick, afterEvents }
+    return { afterClick, afterEvents, focused: document.activeElement === panel.launcher,
+      expanded: panel.launcher.getAttribute('aria-expanded') }
   })
+  check('the folded launcher is focused and announced as collapsed', folded.focused && folded.expanded === 'false', JSON.stringify(folded))
   check('收起 hides the rows', folded.afterClick.open === false, JSON.stringify(folded))
   check('收起 leaves a launcher behind', folded.afterClick.launcher === true, JSON.stringify(folded))
   check('the launcher keeps the batch summary', folded.afterClick.launcherText.length > 0, JSON.stringify(folded.afterClick.launcherText))
@@ -141,11 +145,13 @@ process.exit(await runBrowserCheck({ title: 'Upload panel check', network: true 
       open: !panel.panel.hasAttribute('hidden'),
       launcher: !panel.launcher.hasAttribute('hidden'),
       rows: rows.length,
+      focused: document.activeElement === panel.panel.querySelector('[aria-label="收起上传队列"]'),
       finalizing: rows.some((row) => /服务端收尾/.test(row.innerText)),
       lied: rows.some((row) => /上传成功/.test(row.innerText)),
     }
   })
   check('clicking the launcher brings the live rows back', reopened.open === true && reopened.rows >= 2, JSON.stringify(reopened))
+  check('expanding returns focus to the collapse button', reopened.focused, JSON.stringify(reopened))
   check('the launcher hides once the panel is open', reopened.launcher === false, JSON.stringify(reopened))
   check('server finalisation is never written as success', reopened.finalizing === true && reopened.lied === false, JSON.stringify(reopened))
 
@@ -157,6 +163,42 @@ process.exit(await runBrowserCheck({ title: 'Upload panel check', network: true 
     return { open: !panel.panel.hasAttribute('hidden') }
   })
   check('after the user re-opens it, progress keeps it open', afterUserExpand.open === true, JSON.stringify(afterUserExpand))
+
+  // Real task + scheduler, with only the network failure injected. The user
+  // must be able to stop a backoff without an automatic retry undoing it.
+  const stopped = await page.run(async () => {
+    const { panel } = window.__queuePanel
+    const { createUploadTask, createUploadScheduler } = await import('/lib/upload.js')
+    const scheduler = createUploadScheduler({ limit: 1 })
+    let calls = 0
+    const task = createUploadTask({
+      file: new File(['test'], 'backoff.txt'), hash: 'cached', retryBackoff: [200],
+      api: { putRaw: async () => {
+        calls++
+        throw Object.assign(new Error('offline'), { status: 503 })
+      } },
+    })
+    const row = panel.track(task)
+    scheduler.add(task)
+    await new Promise((r) => setTimeout(r, 0))
+    row.pauseBtn.focus()
+    row.pauseBtn.click()
+    await new Promise((r) => setTimeout(r, 260))
+    const paused = task.state === 'paused' && scheduler.isParked(task)
+    const canCancel = !row.cancelBtn.hidden && row.cancelBtn.getBoundingClientRect().width > 0
+    const focusAfterPause = document.activeElement === row.resumeBtn
+    if (canCancel) row.cancelBtn.click()
+    let idle = false
+    scheduler.whenIdle().then(() => { idle = true })
+    await new Promise((r) => setTimeout(r, 0))
+    const result = { paused, canCancel, focusAfterPause, canceled: task.state === 'canceled', idle, calls }
+    scheduler.close()
+    return result
+  })
+  check('pause survives a network retry and focuses the resume control',
+    stopped.paused && stopped.focusAfterPause, JSON.stringify(stopped))
+  check('canceling the paused row drains the queue without another request',
+    stopped.canCancel && stopped.canceled && stopped.idle && stopped.calls === 1, JSON.stringify(stopped))
 
   /* ── 4. 320 CSS px: readable, clickable, no sideways scroll ─── */
   await page.send('Emulation.setDeviceMetricsOverride', { width: 320, height: 780, deviceScaleFactor: 1, mobile: false })

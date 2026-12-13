@@ -12,8 +12,8 @@ import { createMorph, menuFrame, mountGlass, reducedMotion, unmountGlass } from 
 
 /* ── overlay stack: Escape closes the topmost layer only ──────── */
 const layers = [];
-function pushLayer(close) {
-  const entry = { close };
+function pushLayer(close, routeScoped = false) {
+  const entry = { close, routeScoped };
   layers.push(entry);
   return () => {
     const index = layers.indexOf(entry);
@@ -42,9 +42,22 @@ export function closeTopLayer() {
  * Returns the number of layers it tried to close.
  */
 export function closeAllLayers() {
-  const snapshot = layers.slice();
+  return dismissLayers(layers.slice());
+}
+
+/**
+ * A read-only preview belongs to the route where it was opened. Close its
+ * layers immediately on a real navigation (including Back and Forward),
+ * before the route snapshot is taken. Editors and other dialogs keep their
+ * own lifetimes; navigating must not dismiss a draft or steal its focus.
+ */
+export function closeRouteLayers() {
+  return dismissLayers(layers.filter((entry) => entry.routeScoped), { navigation: true });
+}
+
+function dismissLayers(snapshot, options) {
   for (let index = snapshot.length - 1; index >= 0; index -= 1) {
-    try { snapshot[index].close(); } catch (error) { console.warn('[mdrive] overlay close failed', error); }
+    try { snapshot[index].close(options); } catch (error) { console.warn('[mdrive] overlay close failed', error); }
   }
   return snapshot.length;
 }
@@ -124,7 +137,7 @@ export function toast(message, options) {
 
 /* ── dialogs ──────────────────────────────────────────────────── */
 /**
- * dialog({ title, description, body, footer, wide, onClose })
+ * dialog({ title, description, body, footer, wide, routeScoped, onClose })
  * body/footer may be nodes or factories receiving the dialog handle.
  * Returns { el, scrim, body, footer, close, setBusy, closed }.
  */
@@ -150,14 +163,14 @@ export function dialog(options) {
 
   const handle = {
     el: panel, scrim, body, footer, closed: false,
-    close() {
+    close({ navigation = false } = {}) {
       if (handle.closed) return;
       handle.closed = true;
-      releaseFocus();
+      releaseFocus({ restoreFocus: !navigation });
       releaseLayer();
       // Play the exit before unmounting, but never hold the promise hostage to
       // it: onClose fires now so a confirm() resolves on the same tick.
-      dismissOverlay(panel, scrim);
+      dismissOverlay(panel, scrim, navigation);
       if (typeof opts.onClose === 'function') opts.onClose();
     },
     setBusy(busy) {
@@ -179,7 +192,7 @@ export function dialog(options) {
   if (!footer.childElementCount) footer.remove();
 
   const releaseFocus = trapFocus(panel);
-  const releaseLayer = pushLayer(() => handle.close());
+  const releaseLayer = pushLayer((options) => handle.close(options), opts.routeScoped);
   // Place the caret once the panel is laid out — but only if it is still
   // unclaimed. The frame is not guaranteed to run before the user's next
   // interaction: a dialog opened by a keyboard shortcut can be met with a Tab
@@ -204,6 +217,7 @@ export function confirmDialog(options) {
       title: opts.title || '请确认',
       description: opts.description || '',
       body: opts.body || null,
+      routeScoped: opts.routeScoped,
       onClose: () => finish(false),
       footer: (dlg) => [
         h('button', { class: 'btn', attrs: { type: 'button' }, text: opts.cancelLabel || '取消', on: { click: () => dlg.close() } }),
@@ -282,7 +296,7 @@ export function promptDialog(options) {
 
 /* ── drawer ───────────────────────────────────────────────────── */
 /**
- * drawer({ title, sub, body, footer, width, className, beforeClose, onClose })
+ * drawer({ title, sub, body, footer, width, className, routeScoped, beforeClose, onClose })
  * beforeClose(handle) may asynchronously veto with false; close resolves to
  * whether the drawer closed. Body/footer may be factories receiving the handle.
  * Slides from the right, traps focus, Escape closes it.
@@ -293,7 +307,8 @@ export function drawer(options) {
   const body = h('div', { class: 'drawer-body' });
   const footer = h('div', { class: 'drawer-foot' });
   const closeBtn = h('button', {
-    class: 'icon-btn', attrs: { type: 'button', 'aria-label': '关闭' }, html: icon('x', 15),
+    class: 'icon-btn' + (opts.closeClass ? ' ' + opts.closeClass : ''),
+    attrs: { type: 'button', 'aria-label': '关闭' }, html: icon('x', 15),
     on: { click: () => handle.close() },
   });
   const panel = h('aside', {
@@ -302,7 +317,7 @@ export function drawer(options) {
     style: opts.width ? { width: opts.width } : undefined,
   },
     h('header', { class: 'drawer-head' },
-      h('h2', { attrs: { id: titleId } },
+      h('h2', { class: opts.titleClass || null, attrs: { id: titleId } },
         h('span', { class: 'title-text', text: opts.title || '' }),
         opts.sub ? h('span', { class: 'sub', text: opts.sub }) : null,
       ),
@@ -317,27 +332,26 @@ export function drawer(options) {
     on: { mousedown: (event) => { if (event.target === scrim) handle.close(); } },
   }, panel);
   document.body.appendChild(scrim);
-  mountGlass(panel);
   const release = trapFocus(panel);
-  const pop = pushLayer(() => handle.close());
+  const pop = pushLayer((options) => handle.close(options), opts.routeScoped);
   let pendingClose = null;
-  const finishClose = () => {
+  const finishClose = (navigation) => {
     if (handle.closed) return true;
     handle.closed = true;
-    release();
+    release({ restoreFocus: !navigation });
     pop();
-    dismissOverlay(panel, scrim);
+    dismissOverlay(panel, scrim, navigation);
     if (typeof opts.onClose === 'function') opts.onClose();
     return true;
   };
   const handle = {
     el: panel, body, footer, scrim, closed: false,
-    close() {
+    close({ navigation = false } = {}) {
       if (handle.closed) return Promise.resolve(true);
       if (pendingClose) return pendingClose;
-      if (typeof opts.beforeClose !== 'function') return Promise.resolve(finishClose());
+      if (typeof opts.beforeClose !== 'function') return Promise.resolve(finishClose(navigation));
       pendingClose = Promise.resolve().then(() => opts.beforeClose(handle))
-        .then((allowed) => allowed === false ? false : finishClose())
+        .then((allowed) => allowed === false ? false : finishClose(navigation))
         .catch((error) => { console.warn('[mdrive] drawer close cancelled', error); return false; })
         .finally(() => { pendingClose = null; });
       return pendingClose;
@@ -346,6 +360,7 @@ export function drawer(options) {
   append(body, [typeof opts.body === 'function' ? opts.body(handle) : opts.body]);
   append(footer, [typeof opts.footer === 'function' ? opts.footer(handle) : opts.footer]);
   if (!footer.childElementCount) footer.remove();
+  mountGlass(panel);
   return handle;
 }
 
@@ -359,8 +374,8 @@ export function drawer(options) {
  *    fallback timer only has to cover "the animation never ran" (reduced motion,
  *    background tab, a panel that was already display:none).
  */
-function dismissOverlay(panel, scrim) {
-  if (prefersReducedMotion()) { unmountGlass(panel); scrim.remove(); return; }
+function dismissOverlay(panel, scrim, immediate = false) {
+  if (immediate || prefersReducedMotion()) { unmountGlass(panel); scrim.remove(); return; }
   let removed = false;
   const remove = () => {
     if (removed) return;

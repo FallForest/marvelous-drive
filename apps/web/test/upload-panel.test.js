@@ -95,6 +95,21 @@ describe('createQueuePanel: the collapse is the user\'s', () => {
     assert.equal(isFoldVisible(panel), false)
   })
 
+  it('returns focus to the visible toggle and exposes the actual expansion state', () => {
+    const panel = createQueuePanel({})
+    const task = taskOf({})
+    panel.track(task)
+    const collapse = panel.panel.querySelector('[aria-label="收起上传队列"]')
+    collapse.focus()
+    panel.fold()
+    task.emit('progress', { progress: 0.3 })
+    assert.equal(document.activeElement === panel.launcher, true)
+    assert.equal(panel.launcher.getAttribute('aria-expanded'), 'false')
+    panel.show()
+    assert.equal(document.activeElement === collapse, true)
+    assert.equal(collapse.getAttribute('aria-expanded'), 'true')
+  })
+
   it('keeps the batch counts on the folded launcher', () => {
     const panel = createQueuePanel({})
     panel.track(taskOf({ state: 'uploading', progress: 0.5, uploaded: 5 * 1024 * 1024, speed: 1024 * 1024 }))
@@ -164,6 +179,7 @@ describe('createQueuePanel: rows are readable', () => {
     const parkedRow = panel.panel.querySelector('.qitem[data-id="' + parked.id + '"]')
     assert.equal(action(parkedRow, '继续').hasAttribute('hidden'), false)
     assert.equal(action(parkedRow, '暂停').hasAttribute('hidden'), true)
+    assert.equal(action(parkedRow, '取消').hasAttribute('hidden'), false)
   })
 
   it('announces state changes but never byte progress', () => {

@@ -15,9 +15,11 @@
  *   4. the topbar entry re-opens the panel from any route and still lists the
  *      tasks it collected.
  *
- * Nothing is asserted about the bytes Chrome writes to disk: a page can only
- * confirm that a complete response was handed to the browser.
+ * A mixed batch also verifies all three outcomes separately. The page can
+ * report browser handoff; the harness can inspect the isolated saved file.
  */
+import { existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { runBrowserCheck, signUpInPage, serverUrl, sleep } from './lib/browser.mjs'
 
 const server = serverUrl()
@@ -53,6 +55,9 @@ process.exit(await runBrowserCheck({ title: 'Download center check', network: tr
     const slow = await upload('slow-transfer.bin', 600 * 1024)
     const huge = await upload('cancel-me.bin', 900 * 1024)
     const broken = await upload('broken.txt', 128)
+    const batchSaved = await upload('batch-saved.bin', 24)
+    const batchCanceled = await upload('batch-canceled.bin', 900 * 1024)
+    const batchMissing = await upload('batch-missing.bin', 53)
     // A folder for the ZIP flow, plus one file inside it so the archive is real.
     const folder = (await (await fetch('/api/v1/nodes', {
       method: 'POST', headers: { ...headers, 'content-type': 'application/json' },
@@ -63,7 +68,7 @@ process.exit(await runBrowserCheck({ title: 'Download center check', network: tr
       method: 'PUT', headers: { ...headers, 'content-type': 'application/json' },
       body: JSON.stringify({ parentId: folder.id }),
     })
-    return { slow: slow.id, huge: huge.id, broken: broken.id, folder: folder.id }
+    return { slow: slow.id, huge: huge.id, broken: broken.id, folder: folder.id, batch: [batchSaved.id, batchCanceled.id, batchMissing.id] }
   })
   check('fixtures uploaded', Boolean(seeded.slow && seeded.huge && seeded.broken), JSON.stringify(seeded))
   await page.navigate(server + '/', { settle: 1600 })
@@ -223,7 +228,56 @@ process.exit(await runBrowserCheck({ title: 'Download center check', network: tr
   await page.waitFor("document.querySelector('.dl-item[data-state=\"done\"]')", { timeout: 20000 })
   await page.run(() => { if (window.__restoreArchiveFetch) window.__restoreArchiveFetch() })
 
-  /* ── 5. the entry is findable again from another route ─────── */
+  /* ── 5. one batch: real save, cancel, and server failure ─────── */
+  await page.waitFor("document.querySelectorAll('.frow[data-id]').length >= 7")
+  // An independently updated Drive may recycle a file after this tab listed
+  // it. Keep the visible list as-is to provoke a real failure from the server.
+  const removed = await page.run((id) => fetch('/api/v1/nodes/' + id, {
+    method: 'DELETE', headers: { authorization: 'Bearer ' + localStorage.getItem('mdrive-token') },
+  }).then((response) => response.ok), seeded.batch[2])
+  check('stale batch fixture is moved to the recoverable trash', removed)
+  await page.send('Network.emulateNetworkConditions', {
+    offline: false, latency: 40, downloadThroughput: 40 * 1024, uploadThroughput: 1024 * 1024,
+  })
+  const batchButton = await page.run((ids) => {
+    for (const id of ids) document.querySelector('.frow[data-id="' + id + '"] .pick').click()
+    const rect = document.querySelector('.sel-bar [aria-label="下载所选项目"]').getBoundingClientRect()
+    return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 }
+  }, seeded.batch)
+  await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', ...batchButton, button: 'left', clickCount: 1 })
+  await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...batchButton, button: 'left', clickCount: 1 })
+  await page.waitFor("[...document.querySelectorAll('.dl-item[data-state=transferring] .dl-name')].some(el => el.textContent === 'batch-canceled.bin')")
+  await page.run(() => document.querySelector('button[aria-label="取消下载 batch-canceled.bin"]').click())
+  await page.waitFor("[...document.querySelectorAll('.toast .toast-text small')].some(el => el.textContent.includes('batch-missing.bin'))")
+  await page.send('Network.emulateNetworkConditions', unthrottled)
+  const mixed = await page.run(() => {
+    const rows = [...document.querySelectorAll('.dl-item')].filter((row) => row.querySelector('.dl-name').textContent.startsWith('batch-'))
+    const detail = [...document.querySelectorAll('.toast .toast-text small')].find((el) => el.textContent.includes('batch-missing.bin'))
+    return {
+      states: Object.fromEntries(rows.map((row) => [row.querySelector('.dl-name').textContent, row.dataset.state])),
+      title: detail.previousElementSibling.textContent,
+      detail: detail.textContent,
+      retry: ['batch-canceled.bin', 'batch-missing.bin'].every((name) => {
+        const button = document.querySelector('[aria-label="重试下载 ' + name + '"]')
+        return button && !button.hidden
+      }),
+    }
+  })
+  check('the mixed batch really settles to one done, one canceled and one failed',
+    mixed.states['batch-saved.bin'] === 'done' && mixed.states['batch-canceled.bin'] === 'canceled'
+    && mixed.states['batch-missing.bin'] === 'failed', JSON.stringify(mixed.states))
+  check('the batch toast counts all three outcomes and calls a handoff a handoff',
+    /1 个已交给浏览器保存/.test(mixed.title) && /1 个失败/.test(mixed.title) && /1 个已取消/.test(mixed.title), mixed.title)
+  check('failure details name the missing file; both unfinished rows can retry',
+    mixed.retry && mixed.detail.includes('batch-missing.bin：') && mixed.detail.endsWith('可在下载面板重试。'), JSON.stringify(mixed))
+  const savedFile = join(downloadPath, 'batch-saved.bin')
+  for (let attempt = 0; attempt < 50 && !existsSync(savedFile); attempt += 1) await sleep(100)
+  const saved = existsSync(savedFile) ? readFileSync(savedFile) : null
+  check('Chrome saves the real bytes of the successful batch file',
+    saved?.equals(Buffer.from(Array.from({ length: 24 }, (_, index) => (index * 31 + 7) % 251))) === true)
+  await page.run(() => document.querySelector('.sel-bar .sel-close').click())
+
+  /* ── 6. the entry is findable again from another route ─────── */
   await page.run(() => document.querySelector('.dl-head [aria-label="关闭下载面板"]').click())
   check('the panel can be closed', await page.evaluate("document.querySelector('.downloads').hasAttribute('hidden')"))
   await page.run(() => window.mdrive.navigate('/starred'))
@@ -245,7 +299,7 @@ process.exit(await runBrowserCheck({ title: 'Download center check', network: tr
   check('the entry survives a route change and re-opens the same list',
     reopened.entry && reopened.open && reopened.rows >= 2 && reopened.done >= 2, JSON.stringify(reopened))
 
-  /* ── 6. narrow screen: the two floating panels never cover each other ── */
+  /* ── 7. narrow screen: the two floating panels never cover each other ── */
   // The upload queue only appears once something is queued. A stand-in with the
   // same class and the same anchoring rules is enough to measure the layout,
   // and it avoids uploading a file just to size a box.

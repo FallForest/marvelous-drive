@@ -138,6 +138,14 @@ export function routePath(route) {
   }
 }
 
+/** A sidebar folder can still exist after leaving a filtered list. It must
+ * never stay selected for the next batch action unless its row is visible. */
+export function selectionInRows(ids, rows) {
+  if (!ids || !ids.size) return new Set();
+  const visible = new Set(rows.map((row) => row.id));
+  return new Set([...ids].filter((id) => visible.has(id)));
+}
+
 export function createStore(initial) {
   const listeners = new Set();
   const store = {
@@ -149,7 +157,7 @@ export function createStore(initial) {
       trash: [],
       searchResults: [],
       searchQuery: '',
-      /** { hasMore, limit, offset, loading } while a search page has more hits. */
+      /** { hasMore, limit, offset, loading } for the last loaded search page, even at the end. */
       searchMore: null,
       /** Directory/trashed/starred page metadata; selection covers loaded rows. */
       nodeMore: null,

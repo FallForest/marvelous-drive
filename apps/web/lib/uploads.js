@@ -1326,43 +1326,69 @@ async function claimResumables(uploader) {
 /**
  * Starts one claimed session.
  *
- * With a handle the bytes are re-read in place. Without one the picker opens;
- * the chosen file must match the session (name, size, and sha256 when both
- * sides know it), because resuming with different bytes would only fail at
- * complete time with a checksum error after the whole upload.
+ * Check the file before touching the session. A same-size file with different
+ * bytes would combine incompatible chunks; the server would then discard
+ * the whole partial upload on checksum failure.
  */
 async function resumeClaimed(uploader, item) {
   if (isRetired(uploader)) return;
   const record = item.record || {};
   const session = item.session || {};
-  const handle = record.handle || null;
-  let file = null;
+  const expected = String(session.sha256 || '').toLowerCase();
+  const signal = accountSignal(uploader);
+  const handle = item.chooseFile ? null : record.handle;
+  let file;
 
+  if (!expected && session.receivedChunks?.length) {
+    toast('这次上传未记录文件校验值，无法安全继续。', {
+      type: 'warning', detail: '请从原文件重新上传。现有分段未改动。',
+    });
+    return;
+  }
   if (handle) {
     file = await fileFromHandle(record, handle);
-    // The read is async: the account may have gone while the handle was being
-    // opened, and the row/original file it produced belong to that account.
     if (isRetired(uploader)) return;
     if (!file) {
-      toast('「' + session.name + '」所在文件已改动，无法接着上次的进度。', {
-        type: 'warning',
-        detail: '请重新选择这个文件，或点「放弃」清掉服务端的分段。',
-        timeout: 7000,
+      // Ask on a new click, since an awaited handle read may have consumed the
+      // browser gesture required to open a file picker.
+      item.chooseFile = true;
+      toast('无法读取原来的文件。', {
+        type: 'warning', detail: '请再次点「继续」，重新选择原文件。',
       });
       return;
     }
   } else {
-    const picked = await pickMatchingFile(session, accountSignal(uploader));
-    if (isRetired(uploader)) return;
-    if (!picked) return;
-    file = picked;
+    file = await pickResumeFile(signal);
+    if (isRetired(uploader) || !file) return;
   }
 
-  uploader.claimSessionRow(session.id);
-  const task = uploader.enqueueResume(file, session, record.parentId ?? session.parentId ?? null);
-  // A claimed session that cannot be queued (already resumed, or dropped while
-  // the picker was open) is simply a row with nothing to start.
+  if (Number(file.size) !== Number(session.size) || (!expected && file.name !== session.name)) {
+    if (handle) item.chooseFile = true;
+    toast('选择的文件不匹配，无法继续这个上传。', { type: 'warning' });
+    return;
+  }
+  let hash = '';
+  if (expected) {
+    try {
+      hash = await sha256(file, { signal });
+    } catch (error) {
+      if (isRetired(uploader) || isAbort(error)) return;
+      toast('无法校验本地文件，现有分段未改动。', { type: 'warning' });
+      return;
+    }
+    if (isRetired(uploader)) return;
+    if (hash !== expected) {
+      if (handle) item.chooseFile = true;
+      toast('文件内容不匹配，现有分段未改动。', {
+        type: 'warning', detail: '请再次点「继续」，选择原文件。',
+      });
+      return;
+    }
+  }
+
+  const task = uploader.enqueueResume(file, session, record.parentId ?? session.parentId ?? null, hash);
   if (!task || typeof task.on !== 'function') return;
+  uploader.claimSessionRow(session.id);
   // forgetHandle expects the PLAIN resumeKey() and scopes it with the account
   // itself: record.key is already "${userId}:${plain}", so passing it here would
   // delete a double-scoped row and leave this account's real handle retained.
@@ -1384,12 +1410,10 @@ async function resumeClaimed(uploader, item) {
  *
  * The gesture belongs to the account that asked for it: `signal` is that
  * account's lifetime. An abort (sign-out or account switch) removes the hidden
- * input and resolves null, so neither a stale element nor a "文件大小不一致"
- * toast can outlive the session that opened the dialog. Every settle path —
- * a match, a wrong size, a cancel, an abort — goes through `finish`, which is
- * also what unregisters the abort listener.
+ * input and resolves null. File identity is checked by the caller, for both a
+ * picked file and a remembered handle.
  */
-function pickMatchingFile(session, signal) {
+function pickResumeFile(signal) {
   return new Promise((resolve) => {
     const input = h('input', {
       attrs: { type: 'file', style: 'position:fixed;left:-9999px;opacity:0', 'aria-hidden': 'true', tabindex: '-1' },
@@ -1411,12 +1435,6 @@ function pickMatchingFile(session, signal) {
       // The account can be retired while the OS dialog is open: drop the input
       // and stay silent rather than toast into the page that comes next.
       if (signal && signal.aborted) { finish(null); return; }
-      if (!file) { finish(null); return; }
-      if (Number(file.size) !== Number(session.size)) {
-        finish(null);
-        toast('选择的文件大小不一致，无法继续这个上传。', { type: 'warning' });
-        return;
-      }
       finish(file);
     });
     input.addEventListener('cancel', () => finish(null));
