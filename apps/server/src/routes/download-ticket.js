@@ -199,13 +199,14 @@ export function registerDownloadTicketRoutes(router) {
     // rejected or expired ticket is never cached by a proxy or the client.
     ctx.res.setHeader?.('cache-control', 'private, no-store')
     const claims = verifyDownloadTicket(ctx.url.searchParams.get('t') ?? '')
+    const forceOctet = ctx.url.searchParams.get('octet') === '1'
     try {
       if (!claims) throw unavailable()
       if (claims.kind === 'archive') {
         const row = await openArchiveDownload(claims.userId, claims.id)
         try {
           if (row.blob_hash !== claims.hash) throw unavailable()
-          await sendTicketBlob(ctx, claims.hash, 'application/zip', row.name)
+          await sendTicketBlob(ctx, claims.hash, forceOctet ? 'application/octet-stream' : 'application/zip', row.name)
         } finally {
           // Native handoff does not release the row: the TTL reclaims it, and a
           // release here would break a resumed download. Only the reader is
@@ -224,7 +225,7 @@ export function registerDownloadTicketRoutes(router) {
       // Same read signal as /files/:id/content, so a native download counts for
       // cold/hot tiering; archives have their own access bookkeeping.
       touchBlob(row.blob_hash)
-      await sendTicketBlob(ctx, claims.hash, row.mime || 'application/octet-stream', row.name)
+      await sendTicketBlob(ctx, claims.hash, forceOctet ? 'application/octet-stream' : (row.mime || 'application/octet-stream'), row.name)
     } catch (error) {
       // Invalid, expired, revoked and replaced targets all look alike. A stream
       // that already wrote headers cannot be relabelled, so only pre-header

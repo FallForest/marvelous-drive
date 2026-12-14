@@ -66,9 +66,9 @@ describe('index.html', () => {
     assert.match(html, /<div id="app"/);
   });
 
-  it('declares the language and a dark colour scheme', () => {
+  it('declares the language and light/dark colour scheme', () => {
     const html = read('index.html');
     assert.match(html, /lang="zh-CN"/);
-    assert.match(html, /color-scheme" content="dark"/);
+    assert.match(html, /color-scheme" content="light dark"/);
   });
 });

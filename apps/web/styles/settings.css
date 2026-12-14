@@ -115,22 +115,23 @@
 .settings-pane-stack{
   display:flex;
   flex-direction:column;
-  gap:24px;
+  gap:28px;
 }
 .settings-summary{
   display:flex;
-  flex-direction:column;
+  flex-direction:row;
   align-items:center;
-  text-align:center;
-  gap:10px;
+  text-align:left;
+  gap:16px;
   padding:18px 20px;
   background:var(--surface);
   border:.5px solid var(--border-soft);
-  border-radius:22px;
+  border-radius:26px;
 }
 .settings-summary-icon{
   width:56px;
   height:56px;
+  flex:none;
   border-radius:14px;
   display:grid;
   place-items:center;
@@ -139,6 +140,7 @@
   box-shadow:inset 0 1px 0 rgba(255,255,255,.35),0 4px 12px rgba(0,0,0,.18);
 }
 .settings-summary-icon svg{width:26px;height:26px}
+.settings-summary-copy{min-width:0}
 .settings-summary-copy h3{
   font-size:var(--fs-title-2);
   font-weight:700;
@@ -189,7 +191,7 @@
 .settings-card{
   background:var(--surface);
   border:.5px solid var(--border-soft);
-  border-radius:22px;
+  border-radius:26px;
   overflow:hidden;
 }
 .settings-row{
@@ -225,8 +227,8 @@ button.settings-row:active{background:var(--active)}
 }
 .settings-chevron{width:14px;height:14px;color:var(--text-faint);flex:none}
 .settings-preview-strip{
-  position:relative;height:86px;margin:10px 10px 4px;border-radius:12px;overflow:hidden;
-  display:grid;place-items:center;
+  position:relative;height:86px;margin:10px 10px 4px;border-radius:16px;overflow:hidden;
+  display:flex;align-items:center;justify-content:center;gap:10px;
   background:
     linear-gradient(105deg,#ff3b30 0 14%,#ff9500 0 28%,#ffcc00 0 42%,#34c759 0 56%,#007aff 0 72%,#5856d6 0 86%,#af52de 0 100%);
 }
@@ -249,6 +251,11 @@ button.settings-row:active{background:var(--active)}
   position:relative;
   height:40px;padding:0 18px;display:inline-flex;align-items:center;gap:8px;
   font-size:13px;font-weight:600;border-radius:var(--radius-pill);--lg-radius:var(--radius-pill);
+}
+.settings-preview-circle{
+  position:relative;
+  width:40px;height:40px;display:grid;place-items:center;flex:none;
+  border-radius:var(--radius-pill);--lg-radius:var(--radius-pill);
 }
 .settings-preview-badge{
   position:absolute;

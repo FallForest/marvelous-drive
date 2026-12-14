@@ -95,9 +95,9 @@ const SHARES_STATE_LABEL = {
 function sharesFilterEmptyText(route) {
   const term = sharesQuery(route);
   const state = SHARES_STATE_LABEL[sharesState(route)] || '';
-  if (term && state) return '没有名称包含“' + term + '”且状态为「' + state + '」的分享链接。';
+  if (term && state) return '没有名称包含“' + term + '”且状态为“' + state + '”的分享链接。';
   if (term) return '没有名称包含“' + term + '”的分享链接。';
-  if (state) return '没有状态为「' + state + '」的分享链接。';
+  if (state) return '没有状态为“' + state + '”的分享链接。';
   return '没有匹配的分享链接。';
 }
 
@@ -494,7 +494,7 @@ export function createSharesView(initialRoute) {
   const emptyState = () => h('div', { class: 'empty share-empty' },
     raw(icon('link', 30)),
     h('b', { text: '你还没有创建分享链接' }),
-    h('p', { text: '在文件上点击「分享」，创建链接后就能在这里统一查看和管理。' }),
+    h('p', { text: '在文件上点击“分享”，创建链接后就能在这里统一查看和管理。' }),
   );
 
   /** A filtered no-match is the filter's answer, never "this account is empty". */

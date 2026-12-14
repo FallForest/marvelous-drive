@@ -90,7 +90,7 @@ export async function spoolBody(req, { limit = config.maxUploadBytes, tmpDir = c
       size += chunk.length
       if (size > limit) throw fail(413, 'FILE_TOO_LARGE', `Files are limited to ${limit} bytes.`)
       hash.update(chunk)
-      if (!out.write(chunk)) await new Promise((resolve) => out.once('drain', resolve))
+      if (!out.write(chunk)) await once(out, 'drain')
     }
     out.end()
     await finished

@@ -318,99 +318,65 @@
 
 /* Squircle continuous curvature (strictly for panels/cards/popovers/glyphs, NEVER 9999px capsules) */
 @supports (corner-shape:squircle){
-  .lg-squircle,.dialog,.auth-card,.public-card,.list-body,.gcard,.downloads,.queue,.menu,.share-rows,.settings-card,.settings-keycap,.settings-preview-strip,.ios-glyph,.preview-audio-card,.preview-progress{
+  .lg-squircle,.dialog,.auth-card,.public-card,.list-body,.gcard,.downloads,.queue,.menu,.share-rows,.settings-card,.settings-summary,.settings-summary-icon,.settings-keycap,.settings-preview-strip,.datepicker-popover,.toast,.ios-glyph,.preview-audio-card,.preview-progress{
     corner-shape:squircle;
   }
-  .lg-squircle::before,.lg-squircle::after,.dialog::before,.dialog::after,.menu::before,.menu::after,.downloads::before,.downloads::after,.queue::before,.queue::after{
+  .lg-squircle::before,.lg-squircle::after,.dialog::before,.dialog::after,.auth-card::before,.auth-card::after,.public-card::before,.public-card::after,.menu::before,.menu::after,.downloads::before,.downloads::after,.queue::before,.queue::after,.settings-card::before,.settings-card::after,.settings-summary::before,.settings-summary::after,.datepicker-popover::before,.datepicker-popover::after,.toast::before,.toast::after{
     corner-shape:inherit;
   }
 }
 
-/* WWDC26: uniform diffusion, darker contour and brighter specular detail.
-   These are Web tunings for regular navigation glass, not Apple's shader
-   constants. Leave the classic preset, media glass, and prominent fill alone. */
-:root :is(.topbar,.toolbar,.mobile-dock) .lg-glass:not([data-lg="regular-26"],[data-lg="clear"],[data-lg="prominent"]){
-  --lg-blur:calc(6px + var(--lg-opacity) * 12px);
-  --lg-refract:calc(22 - var(--lg-opacity) * 12);
-  --lg-dispersion:calc(.035 * (1 - var(--lg-opacity) * .55));
-  --lg-saturate:1.48;
-  --lg-fill-alpha:calc(.28 + var(--lg-opacity) * .70);
-  --lg-tint:rgba(var(--lg-panel-rgb),var(--lg-fill-alpha));
-  --lg-edge:rgba(0,0,0,calc(.24 + var(--lg-opacity) * .16));
-}
-:root :is(.topbar,.toolbar,.mobile-dock) .lg-glass:not([data-lg="regular-26"],[data-lg="clear"],[data-lg="prominent"])::before{
-  background:linear-gradient(151deg,
-    rgba(255,255,255,var(--lg-rim-spec)) 4%,
-    rgba(255,255,255,calc(.55 * var(--lg-rim-spec))) 25%,
-    transparent 51%,transparent 58%,
-    rgba(255,255,255,calc(.76 * var(--lg-rim-spec))) 96%);
-}
 :is(.topbar,.toolbar) .lg-glass.lg-pressable{
   /* Vendor press physics already animate transform on every frame. */
   transition:var(--transition-colors);
 }
-:root .app-shell .toolbar .lg-btn-prominent{
-  background:linear-gradient(180deg,#0870df,#0055bd);
-  color:var(--text-on-accent);
-}
 
-/* Raised controls must stay legible above scrolling file names, even
-   at the clearest slider setting. The colour follows the in-app theme. */
-:root .lg-glass.lg-popover:not([data-lg="clear"]),:root .app-shell.nav-open .sidebar.lg-glass{
-  --lg-blur:16px;
-  --lg-tint:rgba(var(--lg-panel-rgb),calc(.78 + .18 * var(--lg-opacity)));
-  --lg-lift:linear-gradient(transparent,transparent);
+/* Mobile slide-over sidebar matches calibrated .lg-popover refraction. */
+:root .app-shell.nav-open .sidebar.lg-glass{
+  --lg-blur:calc(1.2px + var(--lg-opacity) * 8.0px);
+  --lg-bezel:28;
+  --lg-refract:calc(40 - var(--lg-opacity) * 14);
   --lg-shadow:var(--shadow-pop);
 }
-:root .main .mobile-dock > .lg-glass:not([data-lg="regular-26"],[data-lg="clear"],[data-lg="prominent"]){
-  --lg-fill-alpha:calc(.39 + var(--lg-opacity) * .59);
-}
 
-/* Approximate the current HIG automatic scroll edge. Maintain separation
-   behind grouped controls and labels, then feather only BELOW the toolbar.
-   Keep this one screen-width band; the control pills remain independent. */
-:root .main .lg-scroll-edge-top{
-  --edge-stop:calc(var(--chrome-top-clearance) - 6px);
-  mask-image:linear-gradient(black var(--edge-stop), transparent);
-  background:linear-gradient(to bottom,
-    rgba(var(--lg-scroll-rgb),calc(.88 + var(--lg-opacity) * .10)) var(--edge-stop),
-    rgba(var(--lg-scroll-rgb),0) 100%);
-  -webkit-backdrop-filter:blur(12px);
-  backdrop-filter:blur(12px);
-}
-:root .main .lg-scroll-edge-top::before,
-:root .main .lg-scroll-edge-top::after{content:none}
-:root .main .lg-scroll-edge-bottom{
-  background:linear-gradient(to top,rgba(var(--lg-scroll-rgb),1) var(--chrome-inset-bottom),
-    rgba(var(--lg-scroll-rgb),.46) 62%,transparent);
-}
 @supports not ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){
   :root .lg-glass:not(.lg-btn-prominent){background:var(--surface)}
 }
 
-/* iOS 27-inspired dock: a brighter rim without turning the whole platter glossy. */
 @media (max-width:880px){
-  :root .mobile-tabbar.lg-glass,:root .mobile-search-btn.lg-glass{
-    --lg-rim-spec:.68;
-    --lg-bevel-top:rgba(255,255,255,.12);
-  }
-  :root[data-theme="light"] .mobile-tabbar.lg-glass,
-  :root[data-theme="light"] .mobile-search-btn.lg-glass{
-    --lg-rim-spec:.92;
-    --lg-bevel-top:rgba(255,255,255,.46);
-  }
   .mobile-dock :is(button, [role="button"]):focus-visible{
     outline:2px solid var(--accent);
     outline-offset:-4px;
   }
 }
-@media (max-width:880px) and (prefers-color-scheme:light){
-  :root:not([data-theme="dark"]) .mobile-tabbar.lg-glass,
-  :root:not([data-theme="dark"]) .mobile-search-btn.lg-glass{
-    --lg-rim-spec:.92;
-    --lg-bevel-top:rgba(255,255,255,.46);
-  }
+
+/* In-app Reduce Transparency toggle mirrors OS prefers-reduced-transparency. */
+:root[data-reduced-transparency="true"] .lg-glass:not(.lg-btn-prominent){
+  background:var(--surface-2);
+  -webkit-backdrop-filter:none !important;
+  backdrop-filter:none !important;
 }
+:root[data-reduced-transparency="true"] .lg-glass::before,
+:root[data-reduced-transparency="true"] .lg-glass:not(.is-busy)::after{display:none}
+:root[data-reduced-transparency="true"] .main .lg-scroll-edge-top,
+:root[data-reduced-transparency="true"] .main .lg-scroll-edge-top::before,
+:root[data-reduced-transparency="true"] .main .lg-scroll-edge-top::after,
+:root[data-reduced-transparency="true"] .main .lg-scroll-edge-bottom,
+:root[data-reduced-transparency="true"] .main .lg-scroll-edge-bottom::before,
+:root[data-reduced-transparency="true"] .main .lg-scroll-edge-bottom::after{
+  -webkit-backdrop-filter:none;backdrop-filter:none;
+}
+:root[data-reduced-transparency="true"] .main .lg-scroll-edge-top::before,
+:root[data-reduced-transparency="true"] .main .lg-scroll-edge-top::after,
+:root[data-reduced-transparency="true"] .main .lg-scroll-edge-bottom::before,
+:root[data-reduced-transparency="true"] .main .lg-scroll-edge-bottom::after{display:none}
+:root[data-reduced-transparency="true"] .main .lg-scroll-edge-top,
+:root[data-reduced-transparency="true"] .main .lg-scroll-edge-bottom{mask-image:none}
+:root[data-reduced-transparency="true"] .main.is-scrolled .lg-scroll-edge-top{
+  background:var(--surface);height:var(--chrome-top-clearance);opacity:1 !important;
+}
+:root[data-reduced-transparency="true"] .main .lg-scroll-edge-bottom{background:var(--surface)}
+
 /* Never let the OS colour scheme override an explicit in-app theme.
    Inline SVG backdrop filters require an important accessibility override. */
 @media (prefers-reduced-transparency:reduce), (prefers-contrast:more), (forced-colors:active){
@@ -421,11 +387,17 @@
   }
   :root .lg-glass::before,:root .lg-glass:not(.is-busy)::after{display:none}
   :root .main .lg-scroll-edge-top,
+  :root .main .lg-scroll-edge-top::before,
+  :root .main .lg-scroll-edge-top::after,
   :root .main .lg-scroll-edge-bottom,
   :root .main .lg-scroll-edge-bottom::before,
   :root .main .lg-scroll-edge-bottom::after{
     -webkit-backdrop-filter:none;backdrop-filter:none;
   }
+  :root .main .lg-scroll-edge-top::before,
+  :root .main .lg-scroll-edge-top::after,
+  :root .main .lg-scroll-edge-bottom::before,
+  :root .main .lg-scroll-edge-bottom::after{display:none}
   :root .main .lg-scroll-edge-top,
   :root .main .lg-scroll-edge-bottom{mask-image:none}
   :root .main.is-scrolled .lg-scroll-edge-top{

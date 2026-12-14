@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
+import { once } from 'node:events'
 import { createReadStream, createWriteStream } from 'node:fs'
-import { mkdir, readdir, stat, unlink } from 'node:fs/promises'
+import { mkdir, readdir, rename, stat, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { db, nowIso, transaction } from '../db.js'
 import { userFromRequest } from '../auth.js'
@@ -24,6 +25,18 @@ import { queueIndex } from '../ops/index-jobs.js'
  */
 
 const sessionDir = (id) => join(config.tmpDir, 'sessions', id)
+const CHUNK_IDLE_TIMEOUT_MS = 90_000
+
+/** Atomically records `index` in a session's received chunk list. */
+function markChunkReceived(sessionId, index) {
+  transaction(() => {
+    const fresh = db.prepare('SELECT received FROM upload_sessions WHERE id=?').get(sessionId)
+    const merged = new Set(JSON.parse((fresh && fresh.received) || '[]'))
+    merged.add(index)
+    db.prepare('UPDATE upload_sessions SET received=? WHERE id=?')
+      .run(JSON.stringify([...merged].sort((a, b) => a - b)), sessionId)
+  })
+}
 
 /**
  * The blob record for `hash`, or null.
@@ -126,31 +139,56 @@ export function registerUploadRoutes(router) {
     const target = join(sessionDir(session.id), String(index).padStart(6, '0'))
     const info = await stat(target).catch(() => null)
     if (info && info.size === expectedLength) {
-      // Idempotent retry: the chunk is already stored.
-      sendJson(ctx.res, 200, { upload: uploadJson(session) })
+      // Idempotent retry: drain the unread request body so HTTP/1.1 clients
+      // do not receive a TCP RST before reading the 200 response, and ensure
+      // the chunk index is recorded in SQLite.
+      try {
+        for await (const _chunk of ctx.req) { /* drain */ }
+      } catch { /* client may have closed already */ }
+      markChunkReceived(session.id, index)
+      sendJson(ctx.res, 200, { upload: uploadJson(requireSession(user.id, session.id)) })
       return
     }
+    const tmpTarget = `${target}.${randomId()}.part`
     let written = 0
-    const out = createWriteStream(target)
+    const out = createWriteStream(tmpTarget)
     const done = new Promise((resolve, reject) => { out.on('error', reject); out.on('finish', resolve) })
+    let idleTimer = null
+    const armIdleTimer = () => {
+      if (idleTimer) clearTimeout(idleTimer)
+      idleTimer = setTimeout(() => {
+        ctx.req.destroy(fail(408, 'REQUEST_TIMEOUT', 'Upload chunk timed out.'))
+      }, CHUNK_IDLE_TIMEOUT_MS)
+      idleTimer.unref?.()
+    }
     try {
+      armIdleTimer()
       for await (const chunk of ctx.req) {
+        armIdleTimer()
         written += chunk.length
         if (written > Math.max(0, expectedLength) && index !== session.total_chunks - 1) {
           throw fail(400, 'INVALID_INPUT', 'Chunk is larger than chunkSize.')
         }
-        if (!out.write(chunk)) await new Promise((resolve) => out.once('drain', resolve))
+        if (!out.write(chunk)) await once(out, 'drain')
       }
       out.end()
       await done
     } catch (error) {
       out.destroy()
-      await unlink(target).catch(() => {})
+      await unlink(tmpTarget).catch(() => {})
       throw error
+    } finally {
+      if (idleTimer) clearTimeout(idleTimer)
     }
     if (written !== expectedLength) {
-      await unlink(target).catch(() => {})
+      await unlink(tmpTarget).catch(() => {})
       ctx.fail(400, 'INVALID_INPUT', `Chunk must be ${expectedLength} bytes, received ${written}.`)
+    }
+    try {
+      await rename(tmpTarget, target)
+    } catch (error) {
+      await unlink(tmpTarget).catch(() => {})
+      throw error
     }
     // Merge against the row as it is *now*, not as it was when this request
     // started reading the body. A client that sends several chunks at once (or
@@ -159,13 +197,7 @@ export function registerUploadRoutes(router) {
     // whichever chunk finished first: the bytes were on disk, the row forgot
     // them, and complete answered 409 UPLOAD_INCOMPLETE forever.
     // The connection is one synchronous SQLite handle, so this merge is atomic.
-    transaction(() => {
-      const fresh = db.prepare('SELECT received FROM upload_sessions WHERE id=?').get(session.id)
-      const merged = new Set(JSON.parse((fresh && fresh.received) || '[]'))
-      merged.add(index)
-      db.prepare('UPDATE upload_sessions SET received=? WHERE id=?')
-        .run(JSON.stringify([...merged].sort((a, b) => a - b)), session.id)
-    })
+    markChunkReceived(session.id, index)
     sendJson(ctx.res, 200, { upload: uploadJson(requireSession(user.id, session.id)) })
   })
 
@@ -255,25 +287,28 @@ export function registerUploadRoutes(router) {
 
     const tempPath = join(config.tmpDir, `assembled-${session.id}.part`)
     const out = createWriteStream(tempPath)
-    for (let index = 0; index < session.total_chunks; index++) {
-      const chunkPath = join(sessionDir(session.id), String(index).padStart(6, '0'))
-      await new Promise((resolve, reject) => {
-        const stream = createReadStream(chunkPath)
-        stream.on('data', (buffer) => { if (!out.write(buffer)) stream.pause() })
-        out.on('drain', () => stream.resume())
-        stream.on('error', reject)
-        stream.on('end', resolve)
-      })
-      // The chunk has been copied into the assembly; drop it now instead of at
-      // cleanup. Chunks total exactly `size`, so without this the peak is two
-      // full copies of the file (chunks + assembled) and a 2 GiB upload on a
-      // drive with 3 GiB free fails at the last step. Unlinking as we go keeps
-      // the peak at roughly one file. A failure here is harmless — a leftover
-      // chunk is removed by cleanupSession / the retention sweep.
-      await unlink(chunkPath).catch(() => {})
+    const finished = new Promise((resolve, reject) => { out.on('error', reject); out.on('finish', resolve) })
+    try {
+      for (let index = 0; index < session.total_chunks; index++) {
+        const chunkPath = join(sessionDir(session.id), String(index).padStart(6, '0'))
+        for await (const buffer of createReadStream(chunkPath)) {
+          if (!out.write(buffer)) await once(out, 'drain')
+        }
+        // The chunk has been copied into the assembly; drop it now instead of at
+        // cleanup. Chunks total exactly `size`, so without this the peak is two
+        // full copies of the file (chunks + assembled) and a 2 GiB upload on a
+        // drive with 3 GiB free fails at the last step. Unlinking as we go keeps
+        // the peak at roughly one file. A failure here is harmless — a leftover
+        // chunk is removed by cleanupSession / the retention sweep.
+        await unlink(chunkPath).catch(() => {})
+      }
+      out.end()
+      await finished
+    } catch (error) {
+      out.destroy()
+      await unlink(tempPath).catch(() => {})
+      throw error
     }
-    out.end()
-    await new Promise((resolve, reject) => { out.on('error', reject); out.on('finish', resolve) })
     // A skip that is already known up front does not need the bytes at all.
     const existing = onConflict === 'skip'
       ? findFileByName(user.id, session.parent_id, session.name)

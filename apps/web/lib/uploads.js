@@ -336,7 +336,7 @@ function presentProgress(state) {
     const files = Math.max(0, Number(state.files) || 0);
     const dirs = Math.max(0, Number(state.dirs) || 0);
     patch.count = files;
-    const where = state.name ? '正在读取「' + state.name + '」' : '正在读取所选文件夹';
+    const where = state.name ? '正在读取“' + state.name + '”' : '正在读取所选文件夹';
     patch.detail = where + ' · 已找到 ' + files + ' 个文件、' + dirs + ' 个文件夹';
     patch.progress = null;
     return patch;
@@ -817,7 +817,7 @@ async function mergeFolderPlan(uploader, planOrFactory, parentId) {
     const rootDir = topLevel.length === 1 ? topLevel[0] : '';
     const rootName = rootDir ? rootDir.trim().replace(/\s+/g, ' ') : '';
     if (rootName) {
-      prep.update({ detail: '正在核对已存在的「' + rootName + '」文件夹', progress: null });
+      prep.update({ detail: '正在核对已存在的“' + rootName + '”文件夹', progress: null });
       let root = await lookupOne(parentId, rootName, 'folder');
       if (isRetired(uploader) || prep.aborted) throw abortError();
       if (root) {
@@ -982,7 +982,7 @@ async function mergeFolderPlan(uploader, planOrFactory, parentId) {
     if (failed || summary.failedFolders) {
       toast('已上传 ' + summary.uploaded + ' 个文件，' + failed + ' 个文件、' + summary.failedFolders + ' 个文件夹未完成', { type: 'warning', detail });
     } else {
-      toast('「' + label + '」已合并：上传 ' + summary.uploaded + ' 个文件，跳过 ' + summary.skipped + ' 个文件', { type: 'success', detail });
+      toast('“' + label + '”已合并：上传 ' + summary.uploaded + ' 个文件，跳过 ' + summary.skipped + ' 个文件', { type: 'success', detail });
     }
     if (plan.name) {
       // The refresh just changed the tree, so this is the only way to learn the
@@ -1057,8 +1057,8 @@ export function conflictingNames(existing, files) {
 }
 
 const CONFLICT_CHOICES = [
-  { value: 'overwrite', label: '替换（保留历史版本）', hint: '新文件成为当前版本，旧内容仍可在「历史版本」中恢复。' },
-  { value: 'rename', label: '保留两者（自动重命名）', hint: '新文件改名为「名称 (1)」这样的形式，两份都留下。' },
+  { value: 'overwrite', label: '替换（保留历史版本）', hint: '新文件成为当前版本，旧内容仍可在“历史版本”中恢复。' },
+  { value: 'rename', label: '保留两者（自动重命名）', hint: '新文件改名为“名称 (1)”这样的形式，两份都留下。' },
   { value: 'skip', label: '跳过同名', hint: '同名文件保持原样，不写入这次上传。' },
 ];
 
@@ -1229,7 +1229,7 @@ function startUpload(uploader, list, parentId, strategy, existing) {
     const renamed = settled.filter((task) => wasTaken(task) && task.node && task.node.name && task.node.name !== task.name).length;
     let detail;
     if (strategy === 'overwrite' && wasTakenCount(list, existing)) {
-      detail = '同名文件已更新为新版本，旧版本可在「历史版本」中恢复。';
+      detail = '同名文件已更新为新版本，旧版本可在“历史版本”中恢复。';
     } else if (strategy === 'rename' && renamed) {
       detail = renamed + ' 个同名文件已自动重命名，两份都保留在列表中。';
     } else if (strategy === 'skip' && skipped) {
@@ -1286,7 +1286,7 @@ export function restoreUploads(uploader) {
     }
     toast('有 ' + claimed + ' 个上传可以继续', {
       type: 'info',
-      detail: '文件已在服务器上分段保存，点队列里的「继续」即可，不必重传。',
+      detail: '文件已在服务器上分段保存，点队列里的“继续”即可，不必重传。',
       timeout: 6000,
     });
   }).catch(() => { /* recovery is best-effort: a retired or failed pass is silent */ });
@@ -1353,7 +1353,7 @@ async function resumeClaimed(uploader, item) {
       // browser gesture required to open a file picker.
       item.chooseFile = true;
       toast('无法读取原来的文件。', {
-        type: 'warning', detail: '请再次点「继续」，重新选择原文件。',
+        type: 'warning', detail: '请再次点“继续”，重新选择原文件。',
       });
       return;
     }
@@ -1380,7 +1380,7 @@ async function resumeClaimed(uploader, item) {
     if (hash !== expected) {
       if (handle) item.chooseFile = true;
       toast('文件内容不匹配，现有分段未改动。', {
-        type: 'warning', detail: '请再次点「继续」，选择原文件。',
+        type: 'warning', detail: '请再次点“继续”，选择原文件。',
       });
       return;
     }
@@ -1402,7 +1402,7 @@ async function resumeClaimed(uploader, item) {
     try { forgetHandle(key, uploader.userId); } catch { /* already gone */ }
   });
   if (isRetired(uploader)) return;
-  toast('继续上传「' + session.name + '」', { type: 'info', timeout: 2000 });
+  toast('继续上传“' + session.name + '”', { type: 'info', timeout: 2000 });
 }
 
 /**

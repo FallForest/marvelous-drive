@@ -484,4 +484,21 @@ describe('pdf preview tickets', () => {
     })()
     assert.equal((await raw('GET', ticketPath(downloadStale))).status, 404)
   })
+
+  it('overrides Content-Type to application/octet-stream when octet=1 is requested', async () => {
+    const pdf = await uploadPdf('ipad-report.pdf')
+    const ticket = await mint('file', pdf.id)
+
+    const standard = await raw('GET', ticketPath(ticket))
+    assert.equal(standard.status, 200, standard.text)
+    assert.equal(standard.headers.get('content-type'), 'application/pdf')
+    assert.match(standard.headers.get('content-disposition'), /^attachment; filename="ipad-report\.pdf"/)
+
+    const forced = await raw('GET', ticketPath(ticket) + '&octet=1')
+    assert.equal(forced.status, 200, forced.text)
+    assert.deepEqual(forced.bytes, PDF_BYTES)
+    assert.equal(forced.headers.get('content-type'), 'application/octet-stream')
+    assert.match(forced.headers.get('content-disposition'), /^attachment; filename="ipad-report\.pdf"/)
+    assert.equal(forced.headers.get('x-content-type-options'), 'nosniff')
+  })
 })

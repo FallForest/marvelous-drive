@@ -202,7 +202,7 @@ export function openTextEditor(node, options = {}) {
         .then((payload) => {
           if (payload.supersededClient && !disposed) {
             lockNote.hidden = false;
-            lockNote.textContent = '编辑状态从「' + payload.supersededClient + '」转到此窗口，保存时会核对版本。';
+            lockNote.textContent = '编辑状态从“' + payload.supersededClient + '”转到此窗口，保存时会核对版本。';
           }
           return true;
         }).catch((error) => {

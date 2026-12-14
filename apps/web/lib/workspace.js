@@ -111,7 +111,7 @@ export async function openWorkspacePanel({ onChanged, currentUserId } = {}) {
   async function remove(member) {
     const yes = await confirmDialog({
       title: '移除成员',
-      description: '「' + (member.name || member.email) + '」将无法再访问这个工作区，它自己的文件保留。',
+      description: '“' + (member.name || member.email) + '”将无法再访问这个工作区，它自己的文件保留。',
       confirmLabel: '移除',
       danger: true,
     });

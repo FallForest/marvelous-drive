@@ -12,6 +12,7 @@ import { applyGlassPreset, setGlassOpacity } from './liquid-glass.js';
 const KEY_THEME = 'mdrive-theme';
 const KEY_OPACITY = 'mdrive-lg-opacity';
 const KEY_STYLE = 'mdrive-lg-style';
+const KEY_REDUCED_TRANSPARENCY = 'mdrive-reduced-transparency';
 const DEFAULT_OPACITY = 0.6;
 
 function readStorage(key, fallback) {
@@ -64,6 +65,20 @@ export function setGlassStyle(style) {
   return next;
 }
 
+export function getReducedTransparencyPref() {
+  return readStorage(KEY_REDUCED_TRANSPARENCY, '0') === '1';
+}
+
+export function setReducedTransparencyPref(enabled) {
+  const next = Boolean(enabled);
+  writeStorage(KEY_REDUCED_TRANSPARENCY, next ? '1' : '0');
+  if (typeof document !== 'undefined' && document.documentElement) {
+    if (next) document.documentElement.setAttribute('data-reduced-transparency', 'true');
+    else document.documentElement.removeAttribute('data-reduced-transparency');
+  }
+  return next;
+}
+
 export function initAppearance() {
   if (typeof document !== 'undefined' && document.documentElement && typeof navigator !== 'undefined') {
     const plat = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.userAgent || '';
@@ -74,4 +89,5 @@ export function initAppearance() {
   setThemeMode(getThemeMode());
   setGlassOpacity(getOpacityPref());
   applyGlassPreset(getGlassStyle());
+  setReducedTransparencyPref(getReducedTransparencyPref());
 }

@@ -3,7 +3,7 @@ import { describe, it } from 'node:test'
 import { existsSync, readFileSync } from 'node:fs'
 import { installFakeDom } from './fake-dom.js'
 import { createSpring, rubberband, project, mountAllGlass, pruneDisconnectedGlass, setGlassOpacity } from '../ui/liquid-glass.js'
-import { initAppearance, setThemeMode, getThemeMode, setOpacityPref, getOpacityPref, setGlassStyle, getGlassStyle } from '../ui/appearance.js'
+import { initAppearance, setThemeMode, getThemeMode, setOpacityPref, getOpacityPref, setGlassStyle, getGlassStyle, getReducedTransparencyPref, setReducedTransparencyPref } from '../ui/appearance.js'
 import { openSettingsDialog } from '../ui/settings.js'
 import { renderMenu } from '../lib/select.js'
 import { renderBreadcrumb, renderSidebar } from '../lib/sidebar.js'
@@ -87,6 +87,13 @@ describe('liquid-glass DOM mounting & appearance preferences', () => {
       setGlassStyle('regular-26')
       assert.equal(getGlassStyle(), 'regular-26')
 
+      assert.equal(getReducedTransparencyPref(), false)
+      setReducedTransparencyPref(true)
+      assert.equal(getReducedTransparencyPref(), true)
+      assert.equal(dom.document.documentElement.getAttribute('data-reduced-transparency'), 'true')
+      setReducedTransparencyPref(false)
+      assert.equal(dom.document.documentElement.getAttribute('data-reduced-transparency'), null)
+
       setThemeMode('auto')
       assert.equal(dom.document.documentElement.getAttribute('data-theme'), null)
     })
@@ -142,6 +149,10 @@ describe('unified iOS Settings sheet', () => {
       assert.ok(dom.document.querySelector('.settings-slider-tick'))
       assert.equal(dom.document.querySelectorAll('.settings-slider-end').length, 2)
       assert.ok(dom.document.querySelector('.settings-preview-strip .lg-glass'))
+      assert.ok(dom.document.querySelector('.settings-preview-circle.lg-glass'))
+      const rtSwitch = dom.document.querySelector('.lg-switch[aria-label="降低透明度"]')
+      assert.ok(rtSwitch)
+      assert.equal(rtSwitch.getAttribute('aria-checked'), 'false')
       const badge = dom.document.querySelector('.settings-preview-badge')
       assert.ok(badge && badge.textContent.includes('60%'))
       assert.ok(dom.document.querySelector('input.lg-slider-range'))
@@ -448,6 +459,21 @@ describe('liquid-glass stylesheet architecture', () => {
     for (const file of ['../lib/shares-view.js', '../lib/trash-filter.js', '../lib/search-form.js']) {
       const src = readFileSync(new URL(file, import.meta.url), 'utf8')
       assert.ok(src.includes("'search-field'"), file + ' should render .search-field')
+    }
+  })
+  it('enforces iOS 27 optical fidelity, Windows monospace fallback, and standard Chinese quotes', () => {
+    const lgCss = readFileSync(new URL('../styles/liquid-glass.css', import.meta.url), 'utf8')
+    assert.equal(lgCss.includes('151deg'), false)
+    assert.equal(lgCss.includes('lg-scroll-edge-top::after{content:none}'), false)
+    assert.ok(lgCss.includes(':root[data-reduced-transparency="true"]'))
+
+    const tokensCss = readFileSync(new URL('../styles/tokens.css', import.meta.url), 'utf8')
+    const monoLine = tokensCss.split('\n').find((l) => l.includes('--font-mono:')) || ''
+    assert.ok(monoLine.indexOf("'SF Mono'") >= 0 && monoLine.indexOf("'SF Mono'") < monoLine.indexOf('ui-monospace'))
+
+    for (const file of ['../lib/actions.js', '../lib/duplicates.js', '../lib/shares-view.js', '../lib/text-editor.js', '../lib/uploads.js', '../lib/workspace.js']) {
+      const src = readFileSync(new URL(file, import.meta.url), 'utf8')
+      assert.equal(src.includes('「'), false, file + ' should use “” instead of 「」')
     }
   })
 })

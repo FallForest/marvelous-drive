@@ -10,7 +10,7 @@
 
 import { h, raw } from './dom.js';
 import { icon, relativeTime } from './format.js';
-import { api, request, requestArchive, getToken, clearToken, archiveDownloadUrl } from './api.js';
+import { api, request, requestArchive, getToken, clearToken, archiveDownloadUrl, isIOSOrIPadOS } from './api.js';
 import { toast, dialog, promptDialog, confirmDialog, copyText, drawer, openMenu } from './ui.js';
 import { beginInlineRename, toggleStar, renameNode, moveNode, createFolder, deleteNode, restoreNode, purgeNode } from './files.js';
 import { openPreview, showDetails } from './preview.js';
@@ -297,15 +297,15 @@ function reportArchiveFailure(archive, result) {
     toast('已取消下载压缩包。', {
       type: 'info',
       detail: temporary
-        ? '压缩包「' + archive.name + '」保留在下载面板中，可以再点一次下载。'
-        : '压缩包「' + archive.name + '」保留在列表和下载面板中，可以再点一次下载。',
+        ? '压缩包“' + archive.name + '”保留在下载面板中，可以再点一次下载。'
+        : '压缩包“' + archive.name + '”保留在列表和下载面板中，可以再点一次下载。',
     });
   } else {
     toast('打包完成，但下载没有开始。', {
       type: 'error',
       detail: temporary
-        ? '压缩包「' + archive.name + '」保留在下载面板中，可以重试：' + reason
-        : '压缩包「' + archive.name + '」保留在列表中，可以在下载面板重试：' + reason,
+        ? '压缩包“' + archive.name + '”保留在下载面板中，可以重试：' + reason
+        : '压缩包“' + archive.name + '”保留在列表中，可以在下载面板重试：' + reason,
     });
   }
   if (!temporary) runtime.refreshData();
@@ -370,7 +370,7 @@ export async function downloadFolderArchive(node) {
     return;
   }
   if (result.state !== 'done') { reportArchiveFailure(archive, result); return; }
-  toast('已生成「' + archive.name + '」并开始下载。', { type: 'success' });
+  toast('已生成“' + archive.name + '”并开始下载。', { type: 'success' });
 }
 
 export function startRename(node) {
@@ -877,6 +877,10 @@ export async function downloadSelection(nodes) {
   if (selected.some((node) => node.kind === 'folder')) return downloadSelectionArchive(selected);
   const files = selected.filter((node) => node.kind === 'file');
   if (!files.length) { toast('选择的项目中没有可下载的文件。', { type: 'warning' }); return; }
+  // iOS/iPadOS Safari blocks or drops programmatic multi-file downloads and can
+  // interrupt sibling transfers if a file opens inline; bundle multi-file
+  // selections into a single ZIP so the Files app extracts them cleanly.
+  if (files.length > 1 && isIOSOrIPadOS()) return downloadSelectionArchive(files);
   // Created synchronously, in selection order, so the panel lists the batch in
   // the order the user picked it regardless of which transfer finishes first.
   const handles = files.map((node, index) => downloadCenter().start({
@@ -1019,7 +1023,7 @@ export function startRestore(node) {
 export async function startPurge(node) {
   const yes = await confirmDialog({
     title: '永久删除',
-    description: '「' + node.name + '」将被永久删除，无法恢复。',
+    description: '“' + node.name + '”将被永久删除，无法恢复。',
     confirmLabel: '永久删除',
     danger: true,
   });

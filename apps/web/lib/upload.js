@@ -110,7 +110,7 @@ function createEmitter() {
     on(type, handler) {
       if (!listeners.has(type)) listeners.set(type, new Set());
       listeners.get(type).add(handler);
-      return () => listeners.delete(handler) && listeners.get(type).delete(handler);
+      return () => { const set = listeners.get(type); if (set) set.delete(handler); };
     },
     emit(type, payload) {
       const set = listeners.get(type);
@@ -252,7 +252,7 @@ async function tryInstantUpload(task, file, options) {
 
   let probe = null;
   try {
-    probe = await client.request('/blobs/' + encodeURIComponent(hash), { signal: opts.signal });
+    probe = await client.request('/blobs/' + encodeURIComponent(hash), { signal: opts.signal, timeoutMs: 15000 });
   } catch (error) {
     if (error && error.name === 'AbortError') throw error;
     return null; // 404 on a server without the route, or a network blip
@@ -263,6 +263,7 @@ async function tryInstantUpload(task, file, options) {
     const payload = await client.request('/uploads/instant', {
       method: 'POST',
       signal: opts.signal,
+      timeoutMs: 30000,
       body: {
         name: task.name,
         parentId: opts.parentId || undefined,
@@ -313,13 +314,18 @@ export function createUploadTask(options) {
   // Injected in tests so the backoff does not make the suite wait 13 seconds.
   const backoff = Array.isArray(opts.retryBackoff) && opts.retryBackoff.length ? opts.retryBackoff : RETRY_BACKOFF;
   const maxAttempts = Math.max(1, Number(opts.maxAttempts) || MAX_ATTEMPTS);
-  const chunkParallel = Math.max(1, Number(opts.chunkParallel) || CHUNK_PARALLEL);
+  const maxProgressRetries = Math.max(maxAttempts * 8, 32);
+  const explicitChunkParallel = opts.chunkParallel !== undefined && opts.chunkParallel !== null
+    ? Math.max(1, Number(opts.chunkParallel) || CHUNK_PARALLEL)
+    : null;
   const emitter = createEmitter();
   // Lifetime signal of the uploader that created this row. Undefined for a raw
   // task (every existing test and the headless path), which keeps its behaviour.
   const lifetime = opts.signal || null;
   let controller = new AbortController();
   let running = null;
+  let runFailures = 0;
+  let runTries = 0;
   let pauseRequested = false;
   // Set once the owning uploader is retired: this row may never start again.
   let retired = false;
@@ -532,6 +538,8 @@ export function createUploadTask(options) {
 
   async function runUpload(signal) {
     task.attempts += 1;
+    runTries += 1;
+    let settledBytesThisRun = 0;
     task.startedAt = Date.now();
     // A resumed session keeps the bytes it already delivered on screen: resetting
     // the bar to 0 and then jumping to 62% reads as a stall followed by a lie.
@@ -602,9 +610,11 @@ export function createUploadTask(options) {
         );
         task.node = node && node.node ? node.node : node;
       } else {
+        const parallel = explicitChunkParallel ?? (owner && owner.activeCount > 1 ? 1 : CHUNK_PARALLEL);
         task.node = await resumableUpload(task, file, {
           parentId, hash, client, signal, onConflict, ...conditions, setState, setProgress,
-          parallel: chunkParallel,
+          parallel,
+          onChunkSettled: (bytes) => { settledBytesThisRun += bytes; },
         });
       }
       // The request resolved, but the row may have been retired meanwhile: a
@@ -616,11 +626,15 @@ export function createUploadTask(options) {
       emitter.emit('done', { task, node: task.node });
       return task.node;
     } catch (error) {
-      // A dropped connection is not a verdict. Network errors and 5xx get three
-      // more attempts with backoff; every other failure (413, 409, CHECKSUM)
-      // would fail identically again, so it goes straight to the row.
-      if (isRetryable(error) && task.attempts < maxAttempts && !isPaused() && !isStopped()) {
-        const delay = backoff[Math.min(task.attempts - 1, backoff.length - 1)];
+      if (settledBytesThisRun > 0) runFailures = 0;
+      runFailures += 1;
+      // A dropped connection or stalled chunk is not a verdict. Network errors,
+      // 408 timeouts and 5xx retry with backoff, and forward chunk progress
+      // refreshes the consecutive-failure budget so a long file can survive
+      // spaced Wi-Fi blips. Permanent failures (413, 409, CHECKSUM) go straight
+      // to the row.
+      if (isRetryable(error) && runFailures < maxAttempts && runTries < maxProgressRetries && !isPaused() && !isStopped()) {
+        const delay = backoff[Math.min(runFailures - 1, backoff.length - 1)];
         await waitForRetry(delay, signal);
         // Stopped during the backoff (retired, signed out, or the owning
         // scheduler was closed): never issue the next request.
@@ -703,6 +717,8 @@ export function createUploadTask(options) {
     if (running) return running;
     task.error = null;
     pauseRequested = false;
+    runFailures = 0;
+    runTries = 0;
     controller = new AbortController();
     const attempt = createAttemptSignal();
     running = runUpload(attempt.signal).finally(() => {
@@ -729,7 +745,10 @@ async function resumableUpload(task, file, options) {
   let session = null;
   if (task.sessionId) {
     try {
-      const resumed = await request('/uploads/sessions/' + encodeURIComponent(task.sessionId), { signal: options.signal });
+      const resumed = await request('/uploads/sessions/' + encodeURIComponent(task.sessionId), {
+        signal: options.signal,
+        timeoutMs: 30000,
+      });
       if (resumed && resumed.upload) session = resumed.upload;
     } catch (error) {
       // A retired/aborted attempt must not fall back to opening a new session:
@@ -742,6 +761,7 @@ async function resumableUpload(task, file, options) {
     const created = await request('/uploads/sessions', {
       method: 'POST',
       signal: options.signal,
+      timeoutMs: 30000,
       body: {
         name: file.name,
         size: file.size,
@@ -789,37 +809,56 @@ async function resumableUpload(task, file, options) {
   // far below the line rate. More than two starts to compete with the other
   // files the scheduler is already running.
   let cursor = 0;
-  const worker = async () => {
-    while (cursor < missing.length) {
-      // A retirement or pause may land between two chunks: never open the next
-      // request on a dead signal.
-      if (options.signal && options.signal.aborted) throw abortError();
-      const index = missing[cursor];
-      cursor += 1;
-      const length = chunkLength(index);
-      const start = index * size;
-      inFlight.set(index, 0);
-      await (client.putRaw || putRaw)(
-        '/uploads/sessions/' + encodeURIComponent(session.id) + '/chunks/' + index,
-        file.slice(start, start + length),
-        {
-          contentType: 'application/octet-stream',
-          signal: options.signal,
-          onProgress: (loaded) => { inFlight.set(index, Math.min(loaded, length)); report(); },
-        },
-      );
-      inFlight.delete(index);
-      settled += length;
-      report();
-    }
-  };
-  const lanes = Math.min(Math.max(1, Number(options.parallel) || CHUNK_PARALLEL), missing.length);
-  // allSettled, not all: when the user pauses, one lane rejects with AbortError
-  // while its sibling is mid-chunk. Waiting for the sibling to unwind keeps the
-  // accounting honest — a chunk that finished during the abort is counted as
-  // stored, so resume does not re-send bytes the server already holds.
-  const outcomes = await Promise.allSettled(Array.from({ length: lanes }, () => worker()));
-  const failure = outcomes.find((outcome) => outcome.status === 'rejected');
+  const laneAbort = new AbortController();
+  const laneSignal = composeSignals(options.signal, laneAbort.signal);
+  let outcomes;
+  try {
+    const worker = async () => {
+      while (cursor < missing.length) {
+        // A retirement, pause or fatal sibling error may land between two
+        // chunks: never open the next request on a dead signal.
+        if (laneSignal.signal.aborted) throw abortError();
+        const index = missing[cursor];
+        cursor += 1;
+        const length = chunkLength(index);
+        const start = index * size;
+        inFlight.set(index, 0);
+        try {
+          await (client.putRaw || putRaw)(
+            '/uploads/sessions/' + encodeURIComponent(session.id) + '/chunks/' + index,
+            file.slice(start, start + length),
+            {
+              contentType: 'application/octet-stream',
+              signal: laneSignal.signal,
+              onProgress: (loaded) => { inFlight.set(index, Math.min(loaded, length)); report(); },
+            },
+          );
+        } catch (error) {
+          inFlight.delete(index);
+          // A permanent error (401/403/404/409/413) means the session cannot
+          // succeed: abort the sibling lane immediately instead of uploading
+          // remaining chunks into a dead session. Retryable errors let a
+          // healthy sibling lane finish its work.
+          if (!isRetryable(error)) laneAbort.abort();
+          throw error;
+        }
+        inFlight.delete(index);
+        settled += length;
+        if (typeof options.onChunkSettled === 'function') options.onChunkSettled(length);
+        report();
+      }
+    };
+    const lanes = Math.min(Math.max(1, Number(options.parallel) || CHUNK_PARALLEL), missing.length);
+    // allSettled, not all: when the user pauses, one lane rejects with AbortError
+    // while its sibling is mid-chunk. Waiting for the sibling to unwind keeps the
+    // accounting honest — a chunk that finished during the abort is counted as
+    // stored, so resume does not re-send bytes the server already holds.
+    outcomes = await Promise.allSettled(Array.from({ length: lanes }, () => worker()));
+  } finally {
+    laneSignal.dispose();
+  }
+  const failure = outcomes.find((outcome) => outcome.status === 'rejected' && outcome.reason?.name !== 'AbortError')
+    || outcomes.find((outcome) => outcome.status === 'rejected');
   if (failure) throw failure.reason;
   // A retirement/pause that landed after the last chunk must not be turned into
   // a complete POST: nothing may be issued on an aborted attempt, even when the

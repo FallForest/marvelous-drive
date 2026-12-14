@@ -31,13 +31,14 @@ import {
   getThemeMode, setThemeMode,
   getOpacityPref, setOpacityPref,
   getGlassStyle, setGlassStyle,
+  getReducedTransparencyPref, setReducedTransparencyPref,
 } from './appearance.js';
 import { mountAllGlass } from './liquid-glass.js';
 
 const SETTINGS_TABS = [
   { id: 'appearance', label: '外观与玻璃', shortLabel: '外观', icon: 'sun', bg: '#007AFF', description: '管理主题模式、Liquid Glass 不透明度与材质风格。' },
   { id: 'transfer', label: '传输', shortLabel: '传输', icon: 'arrow-up', bg: '#34C759', description: '调整同时上传与下载的最大并发队列数。' },
-  { id: 'keyboard', label: '键盘与快捷键', shortLabel: '快捷键', icon: 'sliders', bg: '#5856D6', description: '自定义单键开关与常用操作快捷键绑定。' },
+  { id: 'keyboard', label: '键盘与快捷键', shortLabel: '快捷键', icon: 'keyboard', bg: '#5856D6', description: '自定义单键开关与常用操作快捷键绑定。' },
   { id: 'system', label: '工作区与系统', shortLabel: '系统', icon: 'settings', bg: '#FF9500', description: '查看团队成员、操作日志、重复文件清理与更新记录。' },
 ];
 
@@ -159,7 +160,7 @@ export function openSettingsDialog({
   function buildAppearancePane() {
     const mode = getThemeMode();
     const themeBtns = [
-      { id: 'auto', label: '跟随系统' },
+      { id: 'auto', label: '自动' },
       { id: 'light', label: '浅色' },
       { id: 'dark', label: '深色' },
     ].map((opt) => h('button', {
@@ -218,6 +219,21 @@ export function openSettingsDialog({
       },
     }));
 
+    let reducedTransparency = getReducedTransparencyPref();
+    const rtSwitch = h('button', {
+      type: 'button',
+      class: 'lg-switch',
+      role: 'switch',
+      'aria-checked': reducedTransparency ? 'true' : 'false',
+      'aria-label': '降低透明度',
+      on: {
+        click: () => {
+          reducedTransparency = setReducedTransparencyPref(!reducedTransparency);
+          rtSwitch.setAttribute('aria-checked', reducedTransparency ? 'true' : 'false');
+        },
+      },
+    });
+
     return h('div', { class: 'settings-pane-stack' },
       summaryHeaderCard(SETTINGS_TABS[0]),
       h('section', { class: 'settings-group' },
@@ -237,6 +253,9 @@ export function openSettingsDialog({
             h('div', { class: 'settings-preview-pill lg-glass', 'data-lg-surface': 'control' },
               h('span', { text: 'Liquid Glass 实时预览' }),
             ),
+            h('div', { class: 'settings-preview-circle lg-glass', 'data-lg-surface': 'control' },
+              raw(icon('search', 16)),
+            ),
             previewBadge,
           ),
           h('div', { class: 'settings-slider-box' },
@@ -252,6 +271,13 @@ export function openSettingsDialog({
               ),
               h('span', { class: 'settings-slider-end', title: '色调' }, raw(GLASS_ICON_TINTED), h('span', { text: '色调' })),
             ),
+          ),
+          h('div', { class: 'settings-row no-glyph' },
+            h('span', { class: 'settings-row-label' },
+              '降低透明度',
+              h('span', { class: 'settings-row-sub', text: '关闭玻璃折射与半透明效果，改用纯色背景' }),
+            ),
+            rtSwitch,
           ),
           h('div', { class: 'settings-row no-glyph' },
             h('span', { class: 'settings-row-label', text: '材质风格' }),
@@ -487,7 +513,6 @@ export function openSettingsDialog({
     return h('div', { class: 'settings-pane-stack' },
       summaryHeaderCard(SETTINGS_TABS[3]),
       h('section', { class: 'settings-group' },
-        h('h3', { class: 'settings-group-title', text: '工作区与系统' }),
         h('div', { class: 'settings-card' },
           navRow('团队与成员', 'user', '#007AFF', onOpenTeam),
           navRow('操作日志', 'clock', '#FF9500', onOpenActivity),

@@ -114,6 +114,7 @@ const server = createServer(async (req, res) => {
 })
 
 server.requestTimeout = 0
+server.keepAliveTimeout = 65000
 server.headersTimeout = 120000
 
 // Retention runs on boot so a long-idle instance catches up after downtime, then

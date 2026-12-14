@@ -96,7 +96,7 @@ export async function openDuplicatesDrawer(options) {
     const retention = trashRetentionClause(store.state.stats);
     handle.body.replaceChildren(
       h('p', { class: 'muted', attrs: { style: 'font-size:11px;line-height:1.6;margin:0 0 2px' },
-        text: '按浪费空间从大到小排列。「只保留第一个」会把其余副本移到回收站，' + retention }),
+        text: '按浪费空间从大到小排列。“只保留第一个”会把其余副本移到回收站，' + retention }),
       list,
     );
   }

@@ -6,6 +6,25 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.32.0] - 2026-12-14
+
+### Added
+
+- **In-app Reduce Transparency setting & live circular glass preview** (`apps/web/ui/appearance.js`, `apps/web/ui/settings.js`, `apps/web/styles/liquid-glass.css`, `apps/web/lib/format.js`).
+  Added a persisted "降低透明度" (`Reduce Transparency`) toggle in Appearance settings mirroring OS `prefers-reduced-transparency` with solid-surface fallbacks, added a companion circular Liquid Glass button to the live preview strip, and added a dedicated `keyboard` icon for the Keyboard & Shortcuts tab.
+
+### Changed
+
+- **Strict iOS 27 Liquid Glass optical & HIG optimization** (`apps/web/styles/liquid-glass.css`, `apps/web/styles/tokens.css`, `apps/web/styles/settings.css`, `apps/web/styles/components.css`, `apps/web/index.html`, `apps/web/lib/*.js`).
+  Removed diagonal `151deg` specular glare and high-blur opaque overrides to restore calibrated Liquid Glass refraction, fixed vertical `180deg` top/bottom `1px` specular rims, and 3-layer progressive blur scroll edges (`2px / 6px / 14px`). Upgraded Settings to horizontal iPadOS 27 summary cards (`26px` cards, `28px` group spacing, `自动 / 浅色 / 深色`, removed duplicate group title), switched non-glass secondary buttons to `tertiarySystemFill`, kept `.menu-item.is-checked` labels in primary ink with tinted checkmarks, ensured `44×44` mobile dialog close targets, fixed Windows `--font-mono` fallback order, declared `light dark` color-scheme, and standardized user-facing Chinese quotes (`“…”`).
+
+### Fixed
+
+- **Chunked upload reliability & stall recovery** (`apps/server/src/routes/uploads.js`, `apps/server/src/http.js`, `apps/server/src/index.js`, `apps/web/lib/api.js`, `apps/web/lib/upload.js`).
+  Hardened idempotent/concurrent chunk writes without leaving `.part` files and added client-side upload stall detection and recovery, covered by `upload-chunk-reliability.test.js` and `upload-stall.test.js`.
+- **iOS / iPadOS download reliability** (`apps/server/src/routes/download-ticket.js`, `apps/web/lib/api.js`, `apps/web/lib/downloads.js`).
+  Improved iOS and iPadOS Safari download detection and ticket delivery, covered by `download-ipad.test.js` and `download-ticket.test.js`.
+
 ## [0.31.0] - 2026-12-13
 
 ### Added

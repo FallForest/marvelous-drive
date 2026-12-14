@@ -213,22 +213,62 @@ export async function request(path, options) {
     headers.set('Content-Type', 'application/json');
   }
 
+  const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : 0;
+  let controller = null;
+  let timer = null;
+  let timedOut = false;
+  let detachAbort = null;
+  let fetchSignal = opts.signal;
+  if (timeoutMs > 0) {
+    controller = new AbortController();
+    fetchSignal = controller.signal;
+    if (opts.signal) {
+      if (opts.signal.aborted) {
+        controller.abort();
+      } else if (typeof opts.signal.addEventListener === 'function') {
+        const onAbort = () => controller.abort();
+        opts.signal.addEventListener('abort', onAbort, { once: true });
+        detachAbort = () => opts.signal.removeEventListener('abort', onAbort);
+      }
+    }
+    timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+  }
+  const clearTimeoutGuard = () => {
+    if (timer) { clearTimeout(timer); timer = null; }
+    if (detachAbort) { detachAbort(); detachAbort = null; }
+  };
+
   let response;
   try {
     response = await fetch(apiUrl(path), {
       method,
       headers,
       body: body === undefined ? undefined : body,
-      signal: opts.signal,
+      signal: fetchSignal,
       credentials: 'same-origin',
     });
   } catch (error) {
+    clearTimeoutGuard();
+    if (timedOut) throw new ApiError('请求超时，请重试。', { status: 408, code: 'REQUEST_TIMEOUT' });
     if (error && error.name === 'AbortError') throw error;
     throw new ApiError('无法连接服务器，请检查网络后重试。', { code: 'NETWORK_ERROR' });
   }
 
   if (!response.ok) {
-    const text = method === 'HEAD' ? '' : await response.text();
+    let text = '';
+    try {
+      text = method === 'HEAD' ? '' : await response.text();
+    } catch (error) {
+      clearTimeoutGuard();
+      if (timedOut) throw new ApiError('请求超时，请重试。', { status: 408, code: 'REQUEST_TIMEOUT' });
+      if (error && error.name === 'AbortError') throw error;
+      throw new ApiError('无法连接服务器，请检查网络后重试。', { code: 'NETWORK_ERROR' });
+    }
+    clearTimeoutGuard();
     const payload = parseBody(text, response.headers.get('content-type') || '');
     const envelope = payload && typeof payload === 'object' ? payload.error : null;
     const code = (envelope && envelope.code) || 'HTTP_' + response.status;
@@ -242,6 +282,7 @@ export async function request(path, options) {
   // legacy JSON answer to the same POST is read below, in this same request.
   const contentType = response.headers.get('content-type') || '';
   if (typeof opts.onEvent === 'function' && contentType.toLowerCase().includes('text/event-stream')) {
+    clearTimeoutGuard();
     if (!response.body) throw new ApiError('服务器未返回进度流。', { code: 'INVALID_RESPONSE' });
     const decoder = new TextDecoder();
     const reader = response.body.getReader();
@@ -271,7 +312,16 @@ export async function request(path, options) {
     }
   }
 
-  const text = method === 'HEAD' ? '' : await response.text();
+  let text = '';
+  try {
+    text = method === 'HEAD' ? '' : await response.text();
+  } catch (error) {
+    if (timedOut) throw new ApiError('请求超时，请重试。', { status: 408, code: 'REQUEST_TIMEOUT' });
+    if (error && error.name === 'AbortError') throw error;
+    throw new ApiError('无法连接服务器，请检查网络后重试。', { code: 'NETWORK_ERROR' });
+  } finally {
+    clearTimeoutGuard();
+  }
   return parseBody(text, contentType);
 }
 
@@ -727,9 +777,31 @@ export async function saveDownloadStream(path, handle, options) {
   }
 }
 
-/** Save a Blob under a filename without leaking the object URL. */
+/**
+ * True on iOS and iPadOS, including iPadOS 13+ desktop-class Safari whose UA
+ * claims Macintosh while exposing multi-touch (`maxTouchPoints > 1`).
+ */
+export function isIOSOrIPadOS(nav = typeof navigator !== 'undefined' ? navigator : null) {
+  if (!nav) return false;
+  const ua = String(nav.userAgent || '');
+  if (/iPad|iPhone|iPod/i.test(ua)) return true;
+  const platform = String(nav.platform || '');
+  const maxTouchPoints = Number(nav.maxTouchPoints) || 0;
+  return (platform === 'MacIntel' || /Macintosh/i.test(ua)) && maxTouchPoints > 1;
+}
+
+/**
+ * Save a Blob under a filename without leaking the object URL.
+ *
+ * Forces `application/octet-stream` via zero-copy `slice()` so Safari/iPadOS
+ * WebKit does not open an inline-viewable MIME type (e.g. `application/pdf`)
+ * in the current tab and unload the app mid-batch.
+ */
 export function saveBlob(blob, filename) {
-  const url = URL.createObjectURL(blob);
+  const payload = blob instanceof Blob
+    ? (blob.type === 'application/octet-stream' ? blob : blob.slice(0, blob.size, 'application/octet-stream'))
+    : new Blob([blob], { type: 'application/octet-stream' });
+  const url = URL.createObjectURL(payload);
   const link = document.createElement('a');
   link.href = url;
   link.download = filename || 'download';
@@ -737,7 +809,8 @@ export function saveBlob(blob, filename) {
   document.body.appendChild(link);
   link.click();
   link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 20000);
+  const revokeTimer = setTimeout(() => URL.revokeObjectURL(url), 20000);
+  if (revokeTimer && typeof revokeTimer.unref === 'function') revokeTimer.unref();
 }
 
 /* The one-shot downloadNode() helper is gone: every download now goes through
@@ -747,11 +820,73 @@ export function saveBlob(blob, filename) {
 /**
  * XHR raw upload: fetch has no upload progress events, so the two PUT flows
  * (simple and resumable chunk) go through XHR with the same auth header.
+ *
+ * Guards against silent TCP stalls with an activity watchdog: resets on every
+ * advancing `xhr.upload` progress tick, switches to `responseTimeoutMs` once
+ * the upload body finishes sending, and rejects with a retryable 408
+ * `UPLOAD_TIMEOUT` so `upload.js` can recover automatically.
  */
 export function putRaw(path, blob, options) {
   const opts = options || {};
+  const makeAbortError = () => {
+    const error = new ApiError('已取消上传。', { code: 'ABORTED' });
+    error.name = 'AbortError';
+    return error;
+  };
+  const stallMs = opts.stallTimeoutMs === false
+    ? 0
+    : (opts.stallTimeoutMs !== undefined ? Math.max(0, Number(opts.stallTimeoutMs) || 0) : 30000);
+  const connectMs = opts.connectTimeoutMs !== undefined
+    ? Math.max(0, Number(opts.connectTimeoutMs) || 0)
+    : (opts.stallTimeoutMs !== undefined ? stallMs : 45000);
+  const responseMs = opts.responseTimeoutMs !== undefined
+    ? Math.max(0, Number(opts.responseTimeoutMs) || 0)
+    : (opts.stallTimeoutMs !== undefined ? stallMs : 60000);
+
   return new Promise((resolve, reject) => {
+    if (opts.signal && opts.signal.aborted) {
+      reject(makeAbortError());
+      return;
+    }
     const xhr = new XMLHttpRequest();
+    let settled = false;
+    let timer = null;
+    let lastLoaded = -1;
+    let uploadCompleted = false;
+    let onAbort = null;
+
+    const cleanup = () => {
+      if (timer) { clearTimeout(timer); timer = null; }
+      if (onAbort && opts.signal && typeof opts.signal.removeEventListener === 'function') {
+        opts.signal.removeEventListener('abort', onAbort);
+        onAbort = null;
+      }
+    };
+    const settleResolve = (value) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(value);
+    };
+    const settleReject = (error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(error);
+    };
+    const armTimer = (ms) => {
+      if (timer) { clearTimeout(timer); timer = null; }
+      if (!(ms > 0) || settled) return;
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        try { xhr.abort(); } catch { /* ignore */ }
+        reject(new ApiError('上传连接超时，请重试。', { status: 408, code: 'UPLOAD_TIMEOUT' }));
+      }, ms);
+      if (timer && typeof timer.unref === 'function') timer.unref();
+    };
+
     xhr.open('PUT', apiUrl(path), true);
     if (token) xhr.setRequestHeader('Authorization', 'Bearer ' + token);
     if (opts.contentType) xhr.setRequestHeader('Content-Type', opts.contentType);
@@ -761,30 +896,43 @@ export function putRaw(path, blob, options) {
       }
     }
     xhr.upload.addEventListener('progress', (event) => {
-      if (opts.onProgress && event.lengthComputable) opts.onProgress(event.loaded, event.total);
+      if (event.lengthComputable) {
+        if (event.loaded > lastLoaded) {
+          lastLoaded = event.loaded;
+          if (!uploadCompleted) armTimer(stallMs);
+        }
+        if (opts.onProgress) opts.onProgress(event.loaded, event.total);
+      } else if (!uploadCompleted) {
+        armTimer(stallMs);
+      }
+    });
+    xhr.upload.addEventListener('load', () => {
+      uploadCompleted = true;
+      armTimer(responseMs);
     });
     xhr.addEventListener('load', () => {
       let payload = null;
       try { payload = xhr.responseText ? JSON.parse(xhr.responseText) : null; } catch { payload = null; }
-      if (xhr.status >= 200 && xhr.status < 300) { resolve(payload); return; }
+      if (xhr.status >= 200 && xhr.status < 300) { settleResolve(payload); return; }
       const envelope = payload && payload.error;
       const error = new ApiError(
         (envelope && envelope.message) || FALLBACK_MESSAGE[xhr.status] || '上传失败（' + xhr.status + '）',
         { status: xhr.status, code: (envelope && envelope.code) || 'HTTP_' + xhr.status, payload },
       );
       if (xhr.status === 401 && token) { clearToken(); fireUnauthorized(); }
-      reject(error);
+      settleReject(error);
     });
-    xhr.addEventListener('error', () => reject(new ApiError('上传中断，请重试。', { code: 'NETWORK_ERROR' })));
-    xhr.addEventListener('abort', () => {
-      const error = new ApiError('已取消上传。', { code: 'ABORTED' });
-      error.name = 'AbortError';
-      reject(error);
-    });
-    if (opts.signal) {
-      if (opts.signal.aborted) { xhr.abort(); return; }
-      opts.signal.addEventListener('abort', () => xhr.abort(), { once: true });
+    xhr.addEventListener('error', () => settleReject(new ApiError('上传中断，请重试。', { code: 'NETWORK_ERROR' })));
+    xhr.addEventListener('timeout', () => settleReject(new ApiError('上传连接超时，请重试。', { status: 408, code: 'UPLOAD_TIMEOUT' })));
+    xhr.addEventListener('abort', () => settleReject(makeAbortError()));
+    if (opts.signal && typeof opts.signal.addEventListener === 'function') {
+      onAbort = () => {
+        try { xhr.abort(); } catch { /* ignore */ }
+        if (!settled) settleReject(makeAbortError());
+      };
+      opts.signal.addEventListener('abort', onAbort, { once: true });
     }
+    armTimer(connectMs);
     xhr.send(blob);
   });
 }

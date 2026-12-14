@@ -30,7 +30,7 @@
 import { h, raw } from './dom.js';
 import { mountGlass, unmountGlass } from '../ui/liquid-glass.js';
 import { icon, bytes } from './format.js';
-import { fetchBlob, saveBlob, contentUrl, archiveDownloadUrl, saveDownloadStream, request } from './api.js';
+import { fetchBlob, saveBlob, contentUrl, archiveDownloadUrl, saveDownloadStream, request, isIOSOrIPadOS } from './api.js';
 import { registerPopup } from './focus.js';
 import { formatSpeed } from './upload.js';
 
@@ -127,9 +127,11 @@ function clearNode(el) {
  * have to keep, and opens no URL the server supplied. The href is built here
  * from a fixed path and an encoded ticket, so nothing else can steer it.
  */
-function openNativeHandoff(ticket, filename) {
+function openNativeHandoff(ticket, filename, options) {
   const link = document.createElement('a');
-  link.href = DOWNLOAD_TICKET_PATH + '?t=' + encodeURIComponent(String(ticket));
+  const query = '?t=' + encodeURIComponent(String(ticket))
+    + (options && options.forceOctet === true ? '&octet=1' : '');
+  link.href = DOWNLOAD_TICKET_PATH + query;
   link.rel = 'noreferrer';
   link.download = String(filename || 'download');
   document.body.appendChild(link);
@@ -393,6 +395,7 @@ export function createDownloadCenter(options) {
   const opts = options || {};
   const panelId = String(opts.panelId || 'downloads-panel');
   const privateLargeDownloads = opts.privateLargeDownloads === true;
+  const preferNativeDownloads = opts.preferNativeDownloads === true;
   let limit = normalizeLimit(opts.limit);
   const saveIntervalMs = normalizeInterval(opts.saveIntervalMs);
   const deps = {
@@ -846,7 +849,8 @@ export function createDownloadCenter(options) {
       // download, so the slot is released at once and no further byte is asked
       // for on this page. No onDelivered runs: a temporary ZIP belongs to the
       // server's own TTL, not to this task's cleanup.
-      deps.openHandoff(String(ticket), filename);
+      if (preferNativeDownloads) deps.openHandoff(String(ticket), filename, { forceOctet: true });
+      else deps.openHandoff(String(ticket), filename);
       task.nativeHandoff = true;
       task.savedToDisk = false;
       task.speed = 0;
@@ -949,6 +953,7 @@ export function createDownloadCenter(options) {
       // Only the signed-in center, only for its own node/carrier routes. A direct
       // URL is the anonymous share path and keeps its own maxBytes rule.
       const bounded = privateLargeDownloads && !direct;
+      const forceNative = bounded && preferNativeDownloads;
       const targetSize = target && target.size;
       const knownLarge = bounded && knownOversize(targetSize);
       const unknownSize = bounded && !knownSize(targetSize);
@@ -986,11 +991,11 @@ export function createDownloadCenter(options) {
         });
       }
 
-      // A known-large or unknown-size private target is handed to the browser
-      // before any byte is fetched: buffering it is exactly what this switch
-      // exists to prevent. A known-small file still goes through fetchBlob below
-      // with the same cap enforced on its body.
-      if (knownLarge || unknownSize) return await deliverNative(target, false);
+      // A known-large, unknown-size, or native-preferred (iOS/iPadOS) private
+      // target is handed to the browser before any byte is fetched: buffering
+      // or clicking a Blob URL on iPadOS WebKit can open PDFs inline in the
+      // current tab and interrupt every other download.
+      if (knownLarge || unknownSize || forceNative) return await deliverNative(target, false);
 
       if (bounded) fetchOptions.maxBytes = PRIVATE_BLOB_LIMIT;
       let blob;
@@ -1694,8 +1699,12 @@ export function downloadCenter() {
   // authenticated drive, so nothing above PRIVATE_BLOB_LIMIT may be buffered and
   // a large or unknown target is handed to the browser instead.
   if (!shared) {
+    const ios = isIOSOrIPadOS();
     shared = createDownloadCenter({
-      limit: 2, saveIntervalMs: 260, privateLargeDownloads: true,
+      limit: 2,
+      saveIntervalMs: ios ? 600 : 260,
+      privateLargeDownloads: true,
+      preferNativeDownloads: ios,
       // null until the shell configures it: the gear is simply absent then.
       onOpenSettings: settingsHandler,
     });

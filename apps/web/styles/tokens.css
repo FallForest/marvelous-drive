@@ -10,7 +10,7 @@
 
   /* ── typography (SF Pro / PingFang SC / Segoe UI Variable) ───── */
   --font-ui:-apple-system,BlinkMacSystemFont,'SF Pro Text','SF Pro Display','PingFang SC','Hiragino Sans GB','Segoe UI Variable Text','Segoe UI','Microsoft YaHei UI',system-ui,sans-serif;
-  --font-mono:ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,'Liberation Mono',monospace;
+  --font-mono:'SF Mono','Cascadia Mono',Consolas,Menlo,ui-monospace,monospace;
   --fs-base:13px;
   --fs-sm:12px;
   --fs-xs:11px;
