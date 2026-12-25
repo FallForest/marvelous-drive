@@ -9,7 +9,7 @@ import { AUDIT_RETENTION_DAYS, listAudit } from '../ops/audit.js'
 import { indexCoverage, searchContents } from '../ops/search-index.js'
 import { buildSearchFilters, isSearchKind, SEARCH_KIND_NAMES } from '../ops/search-filters.js'
 import { drainIndexJobs, indexJobSummary } from '../ops/index-jobs.js'
-import { addMember, workspaceFor, workspacesFor } from '../workspaces.js'
+import { addMember, workspaceById, workspaceFor, workspacesFor } from '../workspaces.js'
 
 /** Search, storage statistics, the duplicate report and the health probe. */
 
@@ -105,6 +105,7 @@ export function registerMiscRoutes(router, { version }) {
     }
     const kind = requestedKind || null
     const folderId = String(ctx.url.searchParams.get('folderId') || '').trim() || null
+    const workspace = String(ctx.url.searchParams.get('workspace') || '').trim() || null
     const updatedAfter = updatedAfterParam(ctx.url.searchParams.get('updatedAfter'))
 
     // `requireNode` already encodes the visibility rule (owner, or a workspace
@@ -121,7 +122,7 @@ export function registerMiscRoutes(router, { version }) {
     // questions. Every user-supplied value inside it is a bound parameter, and it
     // is spliced in BEFORE each LIMIT so a filter never shrinks a page after it
     // was paginated.
-    const filters = buildSearchFilters(user.id, { folderId, updatedAfter, kind })
+    const filters = buildSearchFilters(user.id, { folderId, updatedAfter, kind, workspace })
     const filterSql = filters.sql
 
     // No search word but a filter is still a question ("every PDF in this
@@ -182,6 +183,7 @@ export function registerMiscRoutes(router, { version }) {
             AND (n.user_id=? OR EXISTS (SELECT 1 FROM memberships m WHERE m.user_id=? AND m.workspace_id=n.workspace_id))`)
           .get(hit.nodeId, user.id, user.id)
         if (!row) continue
+        if (workspace && row.workspace_id !== workspace) continue
         // `marked` uses the control characters FTS5 was told to emit; the client
         // turns them into <mark> so no markup travels in JSON.
         push(row, 'content', String(hit.snippet || '').replace(/\u0001/g, '').replace(/\u0002/g, ''))
@@ -297,11 +299,21 @@ export function registerMiscRoutes(router, { version }) {
     sendJson(ctx.res, 200, { workspaces: list })
   })
 
-  /** Who is in the caller's workspace. */
+  const resolveWorkspace = (userId, requestedId) => {
+    if (!requestedId) {
+      const ws = workspaceFor(userId)
+      if (!ws) throw fail(500, 'INTERNAL_ERROR', 'The account has no workspace.')
+      return ws
+    }
+    const ws = workspaceById(userId, requestedId)
+    if (!ws) throw fail(403, 'FORBIDDEN', 'You are not a member of this workspace.')
+    return ws
+  }
+
+  /** Who is in the caller's workspace (or a requested shared workspace). */
   router.get('/api/v1/workspace/members', async (ctx) => {
     const user = userFromRequest(ctx.req, ctx.url)
-    const workspace = workspaceFor(user.id)
-    if (!workspace) ctx.fail(500, 'INTERNAL_ERROR', 'The account has no workspace.')
+    const workspace = resolveWorkspace(user.id, ctx.url.searchParams.get('workspace'))
     const members = db.prepare(`SELECT u.id, u.email, u.name, m.role, m.created_at AS joinedAt
       FROM memberships m JOIN users u ON u.id = m.user_id
       WHERE m.workspace_id=? ORDER BY m.role, u.name`).all(workspace.id)
@@ -317,8 +329,7 @@ export function registerMiscRoutes(router, { version }) {
    */
   router.post('/api/v1/workspace/members', async (ctx) => {
     const user = userFromRequest(ctx.req, ctx.url)
-    const workspace = workspaceFor(user.id)
-    if (!workspace) ctx.fail(500, 'INTERNAL_ERROR', 'The account has no workspace.')
+    const workspace = resolveWorkspace(user.id, ctx.url.searchParams.get('workspace'))
     if (workspace.role !== 'admin') ctx.fail(403, 'ADMIN_REQUIRED', 'Only a workspace admin can add members.')
     const input = await ctx.json()
     const email = String(input.email || '').trim().toLowerCase()
@@ -336,8 +347,7 @@ export function registerMiscRoutes(router, { version }) {
   /** Removes a member (not yourself, and not the workspace owner). */
   router.delete('/api/v1/workspace/members/:id', async (ctx) => {
     const user = userFromRequest(ctx.req, ctx.url)
-    const workspace = workspaceFor(user.id)
-    if (!workspace) ctx.fail(500, 'INTERNAL_ERROR', 'The account has no workspace.')
+    const workspace = resolveWorkspace(user.id, ctx.url.searchParams.get('workspace'))
     if (workspace.role !== 'admin') ctx.fail(403, 'ADMIN_REQUIRED', 'Only a workspace admin can remove members.')
     const targetId = String(ctx.params.id || '')
     if (targetId === workspace.ownerId) ctx.fail(400, 'INVALID_INPUT', 'The workspace owner cannot be removed.')

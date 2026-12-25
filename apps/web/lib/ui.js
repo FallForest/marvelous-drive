@@ -152,7 +152,7 @@ export function dialog(options) {
   const panel = h('div', {
     class: 'dialog lg-glass lg-popover lg-squircle' + (opts.wide ? ' dialog-wide' : ''),
     attrs: { role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': titleId, tabindex: '-1' },
-  }, head, body, footer);
+  }, h('span', { class: 'dialog-grabber', attrs: { 'aria-hidden': 'true' } }), head, body, footer);
 
   const scrim = h('div', {
     class: 'scrim',
@@ -225,7 +225,7 @@ export function confirmDialog(options) {
         h('button', {
           class: 'btn ' + (opts.danger ? 'btn-danger' : 'btn-primary'),
           attrs: { type: 'button' },
-          text: opts.confirmLabel || '确认',
+          text: opts.confirmLabel || '好',
           on: { click: () => { finish(true); dlg.close(); } },
         }),
       ],
@@ -596,10 +596,10 @@ export function openMenu(options) {
     const menuRect = menu.getBoundingClientRect();
     let left = currentAlign === 'end' ? rect.right - menuRect.width : rect.left;
     left = Math.max(8, Math.min(left, window.innerWidth - menuRect.width - 8));
-    let top = rect.bottom + 4;
+    let top = rect.top;
     const up = top + menuRect.height > window.innerHeight - 8;
     if (up) {
-      top = Math.max(8, rect.top - menuRect.height - 4);
+      top = Math.max(8, rect.bottom - menuRect.height);
     }
     // Opening upward: the menu has to arrive from the bottom edge, or it looks
     // detached from the anchor it is attached to. The class flips the keyframe

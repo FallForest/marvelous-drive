@@ -13,7 +13,8 @@ const MIN_PASSWORD = 8;
 
 export function renderAuth(root, options) {
   const opts = options || {};
-  let mode = opts.mode === 'register' ? 'register' : 'login';
+  let allowRegister = opts.allowRegister !== false;
+  let mode = allowRegister && opts.mode === 'register' ? 'register' : 'login';
 
   const emailInput = h('input', {
     class: 'input', attrs: {
@@ -132,9 +133,11 @@ export function renderAuth(root, options) {
     } catch (error) {
       const message = error && error.status === 401
         ? '邮箱或密码不正确。'
-        : error && error.code === 'CONFLICT'
-          ? '该邮箱已注册，请直接登录。'
-          : (error && error.message) || '登录失败，请稍后重试。';
+        : error && error.code === 'REGISTRATION_DISABLED'
+          ? '此服务器已关闭公开注册，请联系管理员。'
+          : error && error.code === 'CONFLICT'
+            ? '该邮箱已注册，请直接登录。'
+            : (error && error.message) || '登录失败，请稍后重试。';
       setError(message);
       passwordInput.select();
     } finally {
@@ -153,7 +156,7 @@ export function renderAuth(root, options) {
 
   const heading = h('h1', { text: '' });
   const sub = h('p', { class: 'auth-sub', text: '' });
-  const card = h('div', { class: 'auth-card lg-glass' },
+  const card = h('div', { class: 'auth-card lg-glass lg-squircle' },
     h('div', { class: 'auth-brand' },
       h('span', { class: 'brand-mark', html: icon('harddrive', 14) }),
       h('span', { text: 'Marvelous Drive' }),
@@ -174,6 +177,21 @@ export function renderAuth(root, options) {
   toggleBtn.addEventListener('click', applyCopy);
 
   applyCopy();
+  let destroyed = false;
+  if (opts.allowRegister === undefined) {
+    api.get('/auth/config').then((cfg) => {
+      if (destroyed || !cfg || cfg.allowRegister !== false) return;
+      allowRegister = false;
+      toggleBtn.hidden = true;
+      if (mode === 'register') {
+        mode = 'login';
+        applyMode();
+        applyCopy();
+      }
+    }).catch(() => {});
+  } else if (!allowRegister) {
+    toggleBtn.hidden = true;
+  }
   // The card is the page root here, so it enters once through the shared class
   // (a class the motion layer can mute) rather than animating itself.
   const shell = h('div', { class: 'auth-shell' }, card);
@@ -181,5 +199,5 @@ export function renderAuth(root, options) {
   root.replaceChildren(shell);
   mountAllGlass(shell);
   emailInput.focus();
-  return { destroy() { root.replaceChildren(); } };
+  return { destroy() { destroyed = true; root.replaceChildren(); } };
 }

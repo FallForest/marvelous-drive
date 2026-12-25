@@ -70,15 +70,16 @@
 :root .lg-btn-prominent,
 :root[data-theme="dark"] .lg-btn-prominent{
   color:#ffffff;
-  background:linear-gradient(180deg,#1a8fff 0%,#0a74ec 100%);
-  box-shadow:
-    inset 0 1px 0 rgba(255,255,255,.36),
-    inset 0 -1px 1.5px rgba(0,0,0,.32),
-    0 0 0 .75px rgba(255,255,255,.18),
-    0 3px 12px rgba(10,132,255,.28);
+  background-color:rgba(26,136,255,.94);
+  -webkit-backdrop-filter:blur(8px) saturate(1.4);
+  backdrop-filter:blur(8px) saturate(1.4);
+  box-shadow:0 2px 10px rgba(0,0,0,.24);
 }
 :root .lg-btn-secondary,
-:root[data-theme="dark"] .lg-btn-secondary,
+:root[data-theme="dark"] .lg-btn-secondary{
+  background:rgba(118,118,128,.24);
+  box-shadow:inset 0 0 0 .5px rgba(255,255,255,.08);
+}
 :root .lg-stepper,
 :root[data-theme="dark"] .lg-stepper{
   background:rgba(118,118,128,.24);
@@ -124,14 +125,15 @@
 }
 :root[data-theme="light"] .lg-btn-prominent{
   color:#ffffff;
-  background:linear-gradient(180deg,#0e7eff 0%,#0066e0 100%);
-  box-shadow:
-    inset 0 1px 0 rgba(255,255,255,.42),
-    inset 0 -1px 1.5px rgba(0,0,0,.18),
-    0 0 0 .75px rgba(0,74,173,.28),
-    0 3px 10px rgba(0,122,255,.24);
+  background-color:rgba(0,122,255,.94);
+  -webkit-backdrop-filter:blur(8px) saturate(1.4);
+  backdrop-filter:blur(8px) saturate(1.4);
+  box-shadow:0 2px 8px rgba(0,0,0,.10);
 }
-:root[data-theme="light"] .lg-btn-secondary,
+:root[data-theme="light"] .lg-btn-secondary{
+  background:rgba(118,118,128,.12);
+  box-shadow:inset 0 0 0 .5px rgba(0,0,0,.06);
+}
 :root[data-theme="light"] .lg-stepper{
   background:rgba(118,118,128,.12);
   box-shadow:
@@ -176,14 +178,15 @@
   }
   :root:not([data-theme="dark"]) .lg-btn-prominent{
     color:#ffffff;
-    background:linear-gradient(180deg,#0e7eff 0%,#0066e0 100%);
-    box-shadow:
-      inset 0 1px 0 rgba(255,255,255,.42),
-      inset 0 -1px 1.5px rgba(0,0,0,.18),
-      0 0 0 .75px rgba(0,74,173,.28),
-      0 3px 10px rgba(0,122,255,.24);
+    background-color:rgba(0,122,255,.94);
+    -webkit-backdrop-filter:blur(8px) saturate(1.4);
+    backdrop-filter:blur(8px) saturate(1.4);
+    box-shadow:0 2px 8px rgba(0,0,0,.10);
   }
-  :root:not([data-theme="dark"]) .lg-btn-secondary,
+  :root:not([data-theme="dark"]) .lg-btn-secondary{
+    background:rgba(118,118,128,.12);
+    box-shadow:inset 0 0 0 .5px rgba(0,0,0,.06);
+  }
   :root:not([data-theme="dark"]) .lg-stepper{
     background:rgba(118,118,128,.12);
     box-shadow:
@@ -197,7 +200,7 @@
   filter:brightness(1.06);
 }
 
-/* Translucent selection droplet (never glass-on-glass) */
+/* Translucent selection droplet (transient lens lift via --lg-lens, never permanent glass-on-glass) */
 .lg-droplet{
   position:absolute;
   top:4px;
@@ -205,11 +208,40 @@
   height:calc(100% - 8px);
   border-radius:var(--radius-pill);
   background:var(--lg-droplet);
+  scale:1 calc(1 + .12 * var(--lg-lens,0));
+  box-shadow:
+    inset 0 0 0 .5px rgba(255,255,255,calc(.55 * var(--lg-lens,0))),
+    0 2px 10px rgba(0,0,0,calc(.24 * var(--lg-lens,0)));
   pointer-events:none;
   z-index:0;
 }
 
-/* ── iOS 27 Slider ───────────────────────────────────────────── */
+/* ── iOS 27 Slider (1:1 track-lens capsule thumb + rubberband) ─ */
+.lg-slider{position:relative;display:flex;align-items:center}
+.lg-slider.has-lens .lg-slider-range{opacity:0;z-index:2}
+.lg-slider-track{
+  position:absolute;left:0;right:0;top:50%;height:6px;margin-top:-3px;
+  border-radius:var(--radius-pill);background:var(--surface-3);pointer-events:none;z-index:0;
+}
+.lg-slider-thumb{
+  position:absolute;left:0;top:50%;width:38px;height:24px;
+  border-radius:var(--radius-pill);background:#ffffff;
+  border:.5px solid rgba(0,0,0,.14);box-shadow:0 2px 8px rgba(0,0,0,.22);
+  pointer-events:none;overflow:hidden;z-index:1;
+  transition:background-color var(--duration-fast) var(--ease-standard),box-shadow var(--duration-fast) var(--ease-standard);
+}
+.lg-slider-lens{
+  position:absolute;top:9px;height:6px;border-radius:var(--radius-pill);
+  opacity:0;pointer-events:none;
+  transition:opacity var(--duration-fast) var(--ease-standard);
+}
+.lg-slider.is-pressing .lg-slider-lens{opacity:.85}
+.lg-slider.is-pressing .lg-slider-thumb{
+  background:rgba(255,255,255,.52);
+  -webkit-backdrop-filter:blur(6px) saturate(1.7);
+  backdrop-filter:blur(6px) saturate(1.7);
+  box-shadow:0 4px 14px rgba(0,0,0,.24),inset 0 0 0 .8px rgba(255,255,255,.88);
+}
 .lg-slider-range{
   -webkit-appearance:none;
   appearance:none;

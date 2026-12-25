@@ -84,9 +84,9 @@ export function verifyToken(token) {
  * is decided by the signed kind, never by the caller.
  */
 const DOWNLOAD_TICKET_TTL_MS = 10 * 60 * 1000
-const PDF_PREVIEW_TICKET_TTL_MS = 30 * 60 * 1000
+const PREVIEW_TICKET_TTL_MS = 30 * 60 * 1000
 const DOWNLOAD_TICKET_MAX_LENGTH = 4096
-const DOWNLOAD_KINDS = new Set(['file', 'archive', 'pdf-preview'])
+const DOWNLOAD_KINDS = new Set(['file', 'archive', 'pdf-preview', 'media-preview'])
 const DOWNLOAD_TICKET_KEYS = ['exp', 'hash', 'id', 'kind', 'userId', 'v']
 const BASE64URL_SHAPE = /^[A-Za-z0-9_-]+$/
 const base64urlShape = (value) => BASE64URL_SHAPE.test(value)
@@ -108,7 +108,7 @@ export function signDownloadTicket({ userId, kind, id, hash } = {}) {
     kind,
     id: downloadTicketField(id, 'id'),
     hash: downloadTicketField(hash, 'hash'),
-    exp: Date.now() + (kind === 'pdf-preview' ? PDF_PREVIEW_TICKET_TTL_MS : DOWNLOAD_TICKET_TTL_MS),
+    exp: Date.now() + (kind === 'pdf-preview' || kind === 'media-preview' ? PREVIEW_TICKET_TTL_MS : DOWNLOAD_TICKET_TTL_MS),
   }
   const body = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url')
   const signature = createHmac('sha256', downloadKey).update(body).digest('base64url')

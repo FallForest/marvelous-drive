@@ -44,6 +44,7 @@ const PDF_FIT_FRAGMENT = '#view=FitH&navpanes=0';
 
 /** Same-origin endpoint that mints the reader's scoped URL (see download-ticket.js). */
 const PDF_PREVIEW_TICKET_URL = '/api/v1/pdf-preview-ticket';
+const MEDIA_PREVIEW_TICKET_URL = '/api/v1/media-preview-ticket';
 
 /**
  * One cache for the whole page, not one per drawer.
@@ -438,8 +439,12 @@ export function openPreview(node, options) {
       if (zoomAnnounceTimer) clearTimeout(zoomAnnounceTimer);
       zoomAnnounceTimer = 0;
       zoomable = false;
-      // Removing media nodes stops playback before their object URLs go away.
-      for (const media of body.querySelectorAll('video,audio')) media.pause();
+      // Removing media nodes stops playback and closes active Range streams.
+      for (const media of body.querySelectorAll('video,audio')) {
+        media.pause();
+        media.removeAttribute('src');
+        media.load();
+      }
       body.replaceChildren();
       for (const url of objectUrls) URL.revokeObjectURL(url);
       objectUrls.length = 0;
@@ -1475,31 +1480,64 @@ async function loadPdfStreamed(node, body, disposed, requests) {
 }
 
 async function loadMedia(node, kind, body, objectUrl, disposed, requests) {
-  // The same reason and the same lifecycle as the PDF: the bearer header makes a
-  // blob fetch unavoidable, so the wait reports real bytes and closing aborts it.
   const controller = new AbortController();
   const tracked = requests.track(controller, -1);
   const progress = createPreviewProgress({ title: '正在载入媒体…' });
   body.replaceChildren(progress.el);
+
+  const mountMedia = (src) => {
+    const onError = () => {
+      if (!disposed()) body.replaceChildren(notice('无法播放该媒体。', '浏览器可能不支持此编码，可下载后使用本地播放器打开。', 'file-audio'));
+    };
+    if (kind === 'video') {
+      body.replaceChildren(h('video', {
+        class: 'preview-media',
+        attrs: { controls: 'controls', src, playsinline: 'playsinline', preload: 'metadata' },
+        on: { error: onError },
+      }));
+      return;
+    }
+    body.replaceChildren(h('div', { class: 'preview-audio-card' },
+      h('div', { class: 'preview-audio-art ios-glyph' }, raw(icon('file-audio', 32))),
+      h('div', { class: 'preview-audio-meta' },
+        h('b', { class: 'preview-audio-title', text: node.name }),
+        h('span', { class: 'preview-audio-sub', text: bytes(node.size) }),
+      ),
+      h('audio', {
+        attrs: { controls: 'controls', src, preload: 'metadata' },
+        on: { error: onError },
+      }),
+    ));
+  };
+
   try {
+    let streamSrc = null;
+    try {
+      const payload = await request(MEDIA_PREVIEW_TICKET_URL, {
+        method: 'POST',
+        body: { id: node.id },
+        signal: controller.signal,
+      });
+      if (payload && payload.ticket) {
+        streamSrc = MEDIA_PREVIEW_TICKET_URL + '?t=' + encodeURIComponent(payload.ticket);
+      }
+    } catch (error) {
+      if (error && error.name === 'AbortError') throw error;
+      if (!error || (error.status !== 404 && error.status !== 405)) throw error;
+    }
+    if (disposed() || controller.signal.aborted) return;
+    if (streamSrc) {
+      progress.stop();
+      mountMedia(streamSrc);
+      return;
+    }
     const blob = await fetchBlob(contentUrl(node.id), {
       signal: controller.signal,
       onProgress: (loaded, total) => progress.update(loaded, total),
     });
     progress.stop();
     if (disposed() || controller.signal.aborted) return;
-    if (kind === 'video') {
-      body.replaceChildren(h('video', { class: 'preview-media', attrs: { controls: 'controls', src: objectUrl(blob), playsinline: 'playsinline' } }));
-    } else {
-      body.replaceChildren(h('div', { class: 'preview-audio-card' },
-        h('div', { class: 'preview-audio-art ios-glyph' }, raw(icon('file-audio', 32))),
-        h('div', { class: 'preview-audio-meta' },
-          h('b', { class: 'preview-audio-title', text: node.name }),
-          h('span', { class: 'preview-audio-sub', text: bytes(node.size) }),
-        ),
-        h('audio', { attrs: { controls: 'controls', src: objectUrl(blob) } }),
-      ));
-    }
+    mountMedia(objectUrl(blob));
   } catch (error) {
     if (disposed() || controller.signal.aborted) return;
     body.replaceChildren(notice('无法载入媒体。', (error && error.message) || '请重试。', 'file-audio'));

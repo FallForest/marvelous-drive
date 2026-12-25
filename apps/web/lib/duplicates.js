@@ -101,22 +101,24 @@ export async function openDuplicatesDrawer(options) {
     );
   }
 
-  function groupCard(group, report) {
+  function groupCard(group) {
     const count = group.nodes.length;
-    const detail = h('div', { attrs: { style: 'display:none;flex-direction:column;gap:2px;margin-top:8px' } });
+    const listWrap = h('div', { class: 'dup-accordion-inner' });
+    const detail = h('div', { class: 'dup-accordion', attrs: { 'data-open': 'false' } }, listWrap);
     let filled = false;
     let open = false;
     const toggle = h('button', {
-      class: 'btn btn-sm', attrs: { type: 'button', 'aria-expanded': 'false' },
-      text: '展开 ' + count + ' 个文件',
+      class: 'btn btn-sm dup-toggle', attrs: { type: 'button', 'aria-expanded': 'false' },
       on: { click: () => {
         open = !open;
-        if (open && !filled) { fill(detail, group); filled = true; }
-        detail.style.display = open ? 'flex' : 'none';
+        if (open && !filled) { fill(listWrap, group); filled = true; }
+        detail.setAttribute('data-open', open ? 'true' : 'false');
         toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
-        toggle.textContent = (open ? '收起' : '展开 ' + count + ' 个文件');
+        toggleLabel.textContent = (open ? '收起' : '展开 ' + count + ' 个文件');
       } },
     });
+    const toggleLabel = h('span', { text: '展开 ' + count + ' 个文件' });
+    toggle.append(toggleLabel, raw(icon('chevron-down', 12)));
 
     const keep = h('button', {
       class: 'btn btn-sm', attrs: { type: 'button' }, text: '只保留第一个',
@@ -163,14 +165,13 @@ export async function openDuplicatesDrawer(options) {
     });
 
     const card = h('div', {
-      class: 'dup-group',
-      attrs: { style: 'border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--surface-2);padding:9px 10px' },
+      class: 'dup-group lg-squircle',
     },
-      h('div', { attrs: { style: 'display:flex;align-items:baseline;gap:8px;flex-wrap:wrap' } },
-        h('b', { attrs: { style: 'font-size:var(--fs-sm)' }, text: bytes(group.size) }),
-        h('span', { class: 'muted', attrs: { style: 'font-size:var(--fs-xs)' }, text: '浪费 ' + bytes(group.wastedBytes) }),
-        h('span', { class: 'muted', attrs: { style: 'font-size:var(--fs-xs)' }, text: '· ' + count + ' 个文件' }),
-        h('span', { attrs: { style: 'margin-left:auto;display:flex;gap:6px' } }, toggle, keep),
+      h('div', { class: 'dup-head' },
+        h('b', { text: bytes(group.size) }),
+        h('span', { class: 'muted', text: '浪费 ' + bytes(group.wastedBytes) }),
+        h('span', { class: 'muted', text: '· ' + count + ' 个文件' }),
+        h('span', { class: 'dup-actions' }, toggle, keep),
       ),
       detail,
     );
@@ -180,15 +181,10 @@ export async function openDuplicatesDrawer(options) {
   /** One line per copy: path plus "最早" on the copy that will be kept. */
   function fill(host, group) {
     group.nodes.forEach((node, index) => {
-      host.appendChild(h('div', {
-        attrs: {
-          style: 'display:flex;align-items:baseline;gap:6px;padding:3px 0;'
-            + 'border-top:1px solid var(--border-soft);font-size:var(--fs-xs);color:var(--text-secondary)',
-        },
-      },
-        h('span', { html: icon('file', 12), attrs: { style: 'color:var(--text-muted);flex:0 0 auto' } }),
-        h('span', { attrs: { style: 'min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap', title: pathLabel(node) }, text: pathLabel(node) }),
-        h('span', { class: 'muted', attrs: { style: 'margin-left:auto;flex:0 0 auto' }, text: index === 0 ? '保留' : formatDate(node.updatedAt) }),
+      host.appendChild(h('div', { class: 'dup-item' },
+        h('span', { class: 'dup-item-icon', html: icon('file', 12) }),
+        h('span', { class: 'dup-item-path', attrs: { title: pathLabel(node) }, text: pathLabel(node) }),
+        h('span', { class: 'muted dup-item-meta', text: index === 0 ? '保留' : formatDate(node.updatedAt) }),
       ));
     });
   }

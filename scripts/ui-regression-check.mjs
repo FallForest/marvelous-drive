@@ -376,7 +376,7 @@ process.exit(await runBrowserCheck({ title: 'UI audit regression check', network
   const afterTab = await page.run(() => ({
     tag: document.activeElement.tagName,
     inDialog: Boolean(document.activeElement.closest('[role="dialog"]')),
-    menuOpen: Boolean(document.querySelector('.menu')),
+    menuOpen: Boolean(document.querySelector('.menu:not(.is-closing)')),
   }))
   check('UI11 Tab leaves the menu for the dialog, never for <body>', afterTab.tag !== 'BODY' && afterTab.inDialog && !afterTab.menuOpen, JSON.stringify(afterTab))
   await key('Escape', 'Escape', 27)

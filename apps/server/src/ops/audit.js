@@ -20,8 +20,9 @@ export const AUDIT_RETENTION_DAYS = 90
 
 const ACTIONS = new Set([
   'upload', 'instant-upload', 'overwrite', 'rename', 'move', 'copy', 'trash',
-  'restore', 'purge', 'star', 'share-create', 'share-revoke', 'version-restore',
-  'archive', 'login', 'lock-takeover',
+  'restore', 'purge', 'empty-trash', 'restore-all', 'star', 'share-create',
+  'share-revoke', 'version-restore', 'archive', 'login', 'lock-takeover',
+  'profile-update', 'password-change', 'sessions-revoke',
 ])
 
 /**

@@ -736,6 +736,8 @@ function openRowMenu(ctx, node, anchor) {
     items.push({ separator: true });
     items.push({ label: '重命名', icon: 'pencil', kbd: getShortcutBinding('rename') ? formatShortcut(getShortcutBinding('rename')) : undefined, onSelect: () => ctx.onRename(node) });
     items.push({ label: '移动到…', icon: 'move', onSelect: () => ctx.onMove(node) });
+    if (typeof ctx.onCopy === 'function') items.push({ label: '复制到…', icon: 'copy', onSelect: () => ctx.onCopy(node) });
+    if (typeof ctx.onDuplicate === 'function') items.push({ label: '创建副本', icon: 'file-plus', onSelect: () => ctx.onDuplicate(node) });
     // The label states the consequence: this entry creates a public download
     // link when none exists, it does not merely copy something.
     items.push(!isFolder
@@ -819,9 +821,30 @@ export async function toggleStar(node) {
   return starred;
 }
 
-export async function createFolder(parentId, name) {
-  const payload = await api.post('/nodes', { name, kind: 'folder', parentId: parentId || undefined });
+export async function createFolder(parentId, name, workspaceId = null) {
+  const body = { name, kind: 'folder', parentId: parentId || undefined };
+  if (!parentId && workspaceId) body.workspaceId = workspaceId;
+  const payload = await api.post('/nodes', body);
   return payload.node;
+}
+
+export async function copyNode(node, { parentId, name, workspaceId } = {}) {
+  const body = {};
+  if (parentId !== undefined) body.parentId = parentId;
+  if (name) body.name = name;
+  if (!parentId && workspaceId) body.workspaceId = workspaceId;
+  const payload = await api.post('/nodes/' + node.id + '/copy', body);
+  return payload.node;
+}
+
+export async function emptyTrash(workspaceId = null) {
+  const query = workspaceId ? '?workspace=' + encodeURIComponent(workspaceId) : '';
+  return api.del('/trash' + query);
+}
+
+export async function restoreAllTrash(workspaceId = null) {
+  const query = workspaceId ? '?workspace=' + encodeURIComponent(workspaceId) : '';
+  return api.post('/trash/restore' + query, {});
 }
 
 export async function renameNode(node, name) {

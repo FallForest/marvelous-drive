@@ -33,7 +33,7 @@
 .shares-filter{margin:0 0 10px}
 .shares-filter .field{min-width:0}
 .shares-filter .shares-filter-actions .btn{min-height:32px}
-.shares-filter :is(input,button):focus-visible{
+.shares-filter button:focus-visible{
   outline:2px solid var(--nav-tint);outline-offset:2px;
 }
 
@@ -52,7 +52,7 @@
 .share-rows{
   display:flex;flex-direction:column;gap:0;margin:0 16px;
   background:var(--surface);border:.5px solid var(--border-soft);
-  border-radius:var(--radius-lg);overflow:hidden;
+  border-radius:26px;overflow:hidden;
 }
 .share-rows[aria-busy="true"]{opacity:.72}
 
@@ -68,8 +68,11 @@
   transition:var(--transition-colors);
 }
 .share-row + .share-row::after{
-  content:"";position:absolute;top:0;left:46px;right:14px;height:.5px;
+  content:"";position:absolute;top:0;left:46px;right:14px;height:1px;
   background:var(--border);pointer-events:none;
+}
+@media (min-resolution:2dppx){
+  .share-row + .share-row::after{height:.5px}
 }
 .share-row:hover{background:var(--hover)}
 /* A link that cannot be opened is still listed and still revocable — it is just

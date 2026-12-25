@@ -151,6 +151,8 @@ export function createStore(initial) {
   const store = {
     state: Object.assign({
       user: null,
+      workspaces: [],
+      activeWorkspaceId: null,
       booted: false,
       route: { name: 'drive', folderId: null },
       nodes: [],

@@ -184,6 +184,32 @@ export function renderSidebar(ctx) {
   );
 
   const user = state.user || {};
+  const wsList = Array.isArray(state.workspaces) ? state.workspaces : [];
+  const activeWs = wsList.find((ws) => ws.id === state.activeWorkspaceId) || user.workspace || null;
+  const isSharedWs = Boolean(activeWs && user.workspace && activeWs.id !== user.workspace.id);
+  const wsLabel = activeWs ? activeWs.name : '个人云盘';
+  const wsSub = isSharedWs
+    ? ('共享空间 · ' + (activeWs.role === 'admin' ? '管理员' : '成员'))
+    : '个人空间';
+
+  const workspaceSwitcher = h('button', {
+    class: 'ws-switcher',
+    attrs: {
+      type: 'button',
+      'aria-haspopup': 'menu',
+      'aria-expanded': 'false',
+      'aria-label': '切换工作区：' + wsLabel,
+      title: wsLabel + '（' + wsSub + '）',
+    },
+    on: { click: (event) => ctx.onWorkspaceMenu && ctx.onWorkspaceMenu(event.currentTarget) },
+  },
+    h('span', { class: 'ws-switcher-copy' },
+      h('b', { class: 'truncate', text: wsLabel }),
+      h('small', { text: wsSub }),
+    ),
+    raw(icon('chevron-down', 13)),
+  );
+
   const userRow = h('button', {
     class: 'user-row',
     attrs: { type: 'button', 'aria-haspopup': 'menu', 'aria-expanded': 'false', 'aria-label': '账号菜单' },
@@ -201,7 +227,14 @@ export function renderSidebar(ctx) {
     h('div', { class: 'brand' },
       h('span', { class: 'brand-mark', html: icon('harddrive', 14) }),
       h('span', { class: 'brand-text' }, h('b', { text: 'Marvelous Drive' }), h('small', { text: '个人云盘' })),
+      h('button', {
+        class: 'icon-btn sidebar-collapse-btn',
+        attrs: { type: 'button', 'aria-label': '隐藏边栏', title: '隐藏边栏' },
+        html: icon('sidebar', 16),
+        on: { click: () => ctx.onCollapseSidebar && ctx.onCollapseSidebar() },
+      }),
     ),
+    workspaceSwitcher,
     h('div', { class: 'side-scroll' },
       h('div', { class: 'side-search' },
         h('div', { class: 'search-field' },
@@ -435,14 +468,18 @@ export function renderBreadcrumb(ctx) {
   const state = ctx.state;
   const route = state.route;
   const crumbs = [];
+  const activeWs = (Array.isArray(state.workspaces) ? state.workspaces : []).find((ws) => ws.id === state.activeWorkspaceId);
+  const rootName = activeWs && state.user?.workspace && activeWs.id !== state.user.workspace.id
+    ? activeWs.name
+    : '我的云盘';
 
   if (route.name !== 'drive') {
-    crumbs.push({ label: '我的云盘', path: '/', folderId: null });
+    crumbs.push({ label: rootName, path: '/', folderId: null });
     // Trash / starred / search are views, not folders: nothing can land there.
     crumbs.push({ label: ROUTE_TITLE[route.name] || '未命名', path: null });
   } else {
     const path = ctx.ancestors || [];
-    crumbs.push({ label: '我的云盘', path: path.length ? '/' : null, folderId: null });
+    crumbs.push({ label: rootName, path: path.length ? '/' : null, folderId: null });
     for (let i = 0; i < path.length; i += 1) {
       const node = path[i];
       crumbs.push({
@@ -565,7 +602,17 @@ export function renderToolbar(ctx) {
       on: { click: () => ctx.onNewFolder(route.name === 'drive' ? (route.folderId || null) : null) },
     }, raw(icon('folder-plus', 14)), '新建文件夹'));
   } else {
-    nodes.push(h('span', { class: 'dialog-note', text: '回收站中的文件可以还原，或永久删除。' }));
+    const hasTrashed = Boolean((state.trash && state.trash.length) || (state.stats && state.stats.trashed > 0));
+    nodes.push(h('button', {
+      class: 'btn lg-glass lg-pressable',
+      attrs: { type: 'button', disabled: hasTrashed ? undefined : 'disabled' },
+      on: { click: () => ctx.onRestoreAllTrash && ctx.onRestoreAllTrash() },
+    }, raw(icon('rotate-ccw', 13)), '全部还原'));
+    nodes.push(h('button', {
+      class: 'btn btn-danger lg-pressable',
+      attrs: { type: 'button', disabled: hasTrashed ? undefined : 'disabled' },
+      on: { click: () => ctx.onEmptyTrash && ctx.onEmptyTrash() },
+    }, raw(icon('trash', 13)), '清空回收站'));
   }
 
   // The share list has a fixed server order (newest first) and one shape, so

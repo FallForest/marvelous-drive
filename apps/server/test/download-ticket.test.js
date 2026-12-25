@@ -494,11 +494,96 @@ describe('pdf preview tickets', () => {
     assert.equal(standard.headers.get('content-type'), 'application/pdf')
     assert.match(standard.headers.get('content-disposition'), /^attachment; filename="ipad-report\.pdf"/)
 
+    assert.equal((await raw('GET', ticketPath(ticket) + '&octet=1')).status, 200)
     const forced = await raw('GET', ticketPath(ticket) + '&octet=1')
     assert.equal(forced.status, 200, forced.text)
     assert.deepEqual(forced.bytes, PDF_BYTES)
     assert.equal(forced.headers.get('content-type'), 'application/octet-stream')
     assert.match(forced.headers.get('content-disposition'), /^attachment; filename="ipad-report\.pdf"/)
     assert.equal(forced.headers.get('x-content-type-options'), 'nosniff')
+  })
+})
+
+describe('media preview tickets', () => {
+  const VIDEO_BYTES = Buffer.from('00000018667479706d703432000000006d70343269736f6d', 'hex')
+  const AUDIO_BYTES = Buffer.from('49443303000000000000fffb900000000000000000000000', 'hex')
+  const mediaPath = (ticket) => '/api/v1/media-preview-ticket?t=' + encodeURIComponent(ticket)
+
+  async function mintMedia(id, token = owner.token) {
+    const response = await api('POST', '/api/v1/media-preview-ticket', { token, body: { id } })
+    assert.equal(response.status, 200, response.text)
+    assert.equal(typeof response.json.ticket, 'string')
+    assert.equal(response.headers.get('cache-control'), 'no-store')
+    return response.json.ticket
+  }
+
+  async function uploadMedia(name, bytes, contentType) {
+    const response = await api('PUT', '/api/v1/uploads?name=' + encodeURIComponent(name), auth({
+      raw: true,
+      body: bytes,
+      headers: { 'content-type': contentType },
+    }))
+    assert.equal(response.status, 201, response.text)
+    return response.json.node
+  }
+
+  it('mints only for authenticated, readable audio/video files and serves inline with Range and HEAD', async () => {
+    const video = await uploadMedia('clip.mp4', VIDEO_BYTES, 'video/mp4')
+    const audio = await uploadMedia('track.mp3', AUDIO_BYTES, 'audio/mpeg')
+    const pdf = await uploadPdf('not-media.pdf')
+
+    const anon = await api('POST', '/api/v1/media-preview-ticket', { body: { id: video.id } })
+    assert.equal(anon.status, 401)
+
+    const foreign = await api('POST', '/api/v1/media-preview-ticket', { token: strangerToken, body: { id: video.id } })
+    assert.equal(foreign.status, 404)
+
+    const rejected = await api('POST', '/api/v1/media-preview-ticket', auth({ body: { id: pdf.id } }))
+    assert.equal(rejected.status, 415)
+
+    const vTicket = await mintMedia(video.id)
+    const full = await raw('GET', mediaPath(vTicket))
+    assert.equal(full.status, 200)
+    assert.deepEqual(full.bytes, VIDEO_BYTES)
+    assert.equal(full.headers.get('content-type'), 'video/mp4')
+    assert.match(full.headers.get('content-disposition'), /^inline;/)
+    assert.equal(full.headers.get('cache-control'), 'private, no-store')
+
+    const ranged = await raw('GET', mediaPath(vTicket), { headers: { range: 'bytes=0-3' } })
+    assert.equal(ranged.status, 206)
+    assert.deepEqual(ranged.bytes, VIDEO_BYTES.subarray(0, 4))
+
+    const head = await raw('HEAD', mediaPath(vTicket))
+    assert.equal(head.status, 200)
+    assert.equal(Number(head.headers.get('content-length')), VIDEO_BYTES.length)
+
+    const aTicket = await mintMedia(audio.id)
+    const audioRes = await raw('GET', mediaPath(aTicket))
+    assert.equal(audioRes.status, 200)
+    assert.equal(audioRes.headers.get('content-type'), 'audio/mpeg')
+
+    assert.equal((await raw('GET', '/api/v1/media-preview-ticket', { token: owner.token })).status, 404)
+  })
+
+  it('isolates media-preview tickets from download and pdf-preview tickets and invalidates on replace/delete', async () => {
+    const video = await uploadMedia('isolated.mp4', VIDEO_BYTES, 'video/mp4')
+    const mTicket = await mintMedia(video.id)
+    const dTicket = await mint('file', video.id)
+
+    assert.equal((await raw('GET', ticketPath(mTicket))).status, 404)
+    assert.equal((await raw('GET', previewPath(mTicket))).status, 404)
+    assert.equal((await raw('GET', mediaPath(dTicket))).status, 404)
+
+    await api('PUT', `/api/v1/files/${video.id}/content`, auth({
+      raw: true,
+      body: VIDEO_BYTES.subarray(0, 12),
+      headers: { 'content-type': 'video/mp4' },
+    }))
+    assert.equal((await raw('GET', mediaPath(mTicket))).status, 404)
+
+    const freshTicket = await mintMedia(video.id)
+    assert.equal((await raw('GET', mediaPath(freshTicket))).status, 200)
+    await api('DELETE', '/api/v1/nodes/' + video.id, auth())
+    assert.equal((await raw('GET', mediaPath(freshTicket))).status, 404)
   })
 })

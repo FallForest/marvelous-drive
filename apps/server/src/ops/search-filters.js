@@ -159,13 +159,15 @@ function kindCondition(kind) {
  * clauses meant to be spliced into `WHERE ...`, and `params` binds positionally
  * in exactly the same order.
  */
-export function buildSearchFilters(userId, { folderId = null, updatedAfter = null, kind = null } = {}) {
+export function buildSearchFilters(userId, { folderId = null, updatedAfter = null, kind = null, workspace = null } = {}) {
   if (kind && !isSearchKind(kind)) throw new Error(`Unknown search kind: ${kind}`)
   const clauses = [
     'n.deleted_at IS NULL',
-    '(n.user_id = ? OR EXISTS (SELECT 1 FROM memberships m WHERE m.user_id = ? AND m.workspace_id = n.workspace_id))',
+    workspace
+      ? '(n.workspace_id = ? AND EXISTS (SELECT 1 FROM memberships m WHERE m.user_id = ? AND m.workspace_id = n.workspace_id))'
+      : '(n.user_id = ? OR EXISTS (SELECT 1 FROM memberships m WHERE m.user_id = ? AND m.workspace_id = n.workspace_id))',
   ]
-  const params = [userId, userId]
+  const params = workspace ? [workspace, userId] : [userId, userId]
   if (folderId) {
     clauses.push(SEARCH_DESCENDANTS_SQL)
     params.push(folderId)

@@ -8,11 +8,14 @@ import { moveRoots, planMoves } from './drag-move.js';
 /** null is the drive root; undefined means the user cancelled. */
 export function chooseFolder(options = {}) {
   const { index } = options;
+  const mode = options.mode === 'copy' ? 'copy' : 'move';
+  const rootLabel = options.rootLabel || '我的云盘';
+  const confirmLabel = options.confirmLabel || (mode === 'copy' ? '复制' : '移动');
   const targets = options.nodes?.length ? options.nodes.filter(Boolean) : (options.node ? [options.node] : []);
   const ids = moveRoots(targets.map((node) => node.id), index);
   const parents = new Set(targets.map((node) => node.parentId || null));
   let selected = parents.size === 1 ? targets[0].parentId || null : null;
-  let moveButton;
+  let confirmButton;
   let destinationNote;
   const listHost = h('div', {
     class: 'move-list',
@@ -29,13 +32,16 @@ export function chooseFolder(options = {}) {
       rows[next].focus();
     } },
   });
-  const pathFor = (id) => ['我的云盘', ...ancestorPath(index, id).map((node) => node.name)].join(' / ');
-  const canMoveTo = (id) => {
+  const pathFor = (id) => [rootLabel, ...ancestorPath(index, id).map((node) => node.name)].join(' / ');
+  const canSelectTarget = (id) => {
     const plan = planMoves(ids, id, index);
-    return !plan.blocked.length && plan.allowed.some((nodeId) => (index.byId.get(nodeId).parentId || null) !== id);
+    if (plan.blocked.length) return false;
+    if (mode === 'copy') return plan.allowed.length > 0;
+    return plan.allowed.some((nodeId) => (index.byId.get(nodeId).parentId || null) !== id);
   };
   const makeRow = (id, name, depth) => {
-    const disabled = !canMoveTo(id);
+    const disabled = !canSelectTarget(id);
+    const sameParent = targets.length > 0 && targets.every((node) => (node.parentId || null) === id);
     return h('button', {
       class: 'menu-item', dataset: { folderId: id || '' },
       attrs: {
@@ -45,14 +51,14 @@ export function chooseFolder(options = {}) {
       },
       on: { click: () => { selected = id; markRows(); } },
     }, raw(icon(id ? 'folder' : 'harddrive', 15)), h('span', { text: name }),
-    disabled ? h('kbd', { text: targets.every((node) => (node.parentId || null) === id) ? '当前位置' : '不可选' }) : null);
+    disabled ? h('kbd', { text: sameParent ? '当前位置' : '不可选' }) : (sameParent ? h('kbd', { text: '当前位置' }) : null));
   };
   const renderLevel = (parentId, depth) => {
     const folders = (index.children.get(parentId || 'root') || []).filter((node) => node.kind === 'folder')
       .sort((a, b) => String(a.name).localeCompare(String(b.name), 'zh-CN'));
     return folders.flatMap((folder) => [makeRow(folder.id, folder.name, depth), ...renderLevel(folder.id, depth + 1)]);
   };
-  const allRows = [makeRow(null, '我的云盘（根目录）', 0), ...renderLevel(null, 1)];
+  const allRows = [makeRow(null, rootLabel + '（根目录）', 0), ...renderLevel(null, 1)];
   for (const row of allRows) listHost.appendChild(row);
 
   function markRows() {
@@ -67,25 +73,25 @@ export function chooseFolder(options = {}) {
       const first = allRows.find((row) => !row.disabled);
       if (first) first.tabIndex = 0;
     }
-    if (moveButton) moveButton.disabled = !canMoveTo(selected);
+    if (confirmButton) confirmButton.disabled = !canSelectTarget(selected);
     if (destinationNote) destinationNote.textContent = '目标：' + pathFor(selected);
   }
 
   return new Promise((resolve) => {
     let settled = false;
     dialog({
-      title: options.title || '移动到…',
+      title: options.title || (mode === 'copy' ? '复制到…' : '移动到…'),
       description: targets.length > 1 ? '已选择 ' + targets.length + ' 项 · 选择目标文件夹' : (targets[0]?.name || ''),
       body: listHost,
       onClose: () => { if (!settled) { settled = true; resolve(undefined); } },
       footer: (dlg) => {
         destinationNote = h('span', { class: 'dialog-note move-destination', attrs: { 'aria-live': 'polite' } });
-        moveButton = h('button', {
-          class: 'btn btn-primary', attrs: { type: 'button' }, text: '移动',
-          on: { click: () => { if (!canMoveTo(selected)) return; settled = true; resolve(selected); dlg.close(); } },
+        confirmButton = h('button', {
+          class: 'btn btn-primary', attrs: { type: 'button' }, text: confirmLabel,
+          on: { click: () => { if (!canSelectTarget(selected)) return; settled = true; resolve(selected); dlg.close(); } },
         });
         return [destinationNote, h('span', { class: 'push' }),
-          h('button', { class: 'btn', attrs: { type: 'button' }, text: '取消', on: { click: () => dlg.close() } }), moveButton];
+          h('button', { class: 'btn', attrs: { type: 'button' }, text: '取消', on: { click: () => dlg.close() } }), confirmButton];
       },
     });
     markRows();

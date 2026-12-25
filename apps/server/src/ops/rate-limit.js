@@ -52,6 +52,30 @@ export function resetLoginFailures(ip) {
   buckets.delete('login:' + ip)
 }
 
+/** Throws 429 with a Retry-After hint once share-unlock failures exhaust the window. */
+export function assertShareUnlockAllowed(ip, token, fail) {
+  const bucket = bucketFor('share:' + ip + ':' + token)
+  if (bucket.count >= MAX_ATTEMPTS) {
+    const retryAfter = Math.max(1, Math.ceil((bucket.resetAt - Date.now()) / 1000))
+    const error = fail(429, 'RATE_LIMITED', `Too many unlock attempts. Retry after ${retryAfter} seconds.`)
+    error.retryAfter = retryAfter
+    throw error
+  }
+  return bucket
+}
+
+/** Records a failed share password guess so subsequent guesses are throttled. */
+export function recordShareUnlockFailure(ip, token) {
+  const bucket = bucketFor('share:' + ip + ':' + token)
+  bucket.count += 1
+  sweep(Date.now())
+}
+
+/** Clears the share-unlock counter after a successful password check. */
+export function resetShareUnlockFailures(ip, token) {
+  buckets.delete('share:' + ip + ':' + token)
+}
+
 /** Test seam: forget every bucket. */
 export function resetAll() {
   buckets.clear()

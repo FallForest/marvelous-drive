@@ -59,15 +59,52 @@ export async function authenticate({ email, password }) {
   return { user: publicUser(row), token: issueToken(row) }
 }
 
+export function isRegistrationAllowed(mode = config.allowRegister) {
+  if (mode === 'closed') return false
+  if (mode === 'first') {
+    const row = db.prepare('SELECT COUNT(*) AS total FROM users').get()
+    return (row ? row.total : 0) === 0
+  }
+  return true
+}
+
 function issueToken(row) {
   const issuedAt = Math.floor(Date.now() / 1000)
   return signToken({
     sub: row.id,
     email: row.email,
     name: row.name,
+    tv: Number(row.token_version ?? 1),
     iat: issuedAt,
     exp: issuedAt + config.tokenTtlSeconds,
   })
+}
+
+export async function changePassword(userId, { currentPassword, newPassword }) {
+  const row = db.prepare('SELECT * FROM users WHERE id=?').get(userId)
+  if (!row) throw fail(401, 'UNAUTHENTICATED', 'The session no longer maps to an account.')
+  const current = String(currentPassword || '')
+  const ok = await passwordMatches(current, row.password_hash)
+  if (!ok) throw fail(401, 'INVALID_CREDENTIALS', 'Current password is incorrect.')
+  const next = String(newPassword || '')
+  if (next.length < 8 || next.length > 200) {
+    throw fail(400, 'INVALID_INPUT', 'Password must be 8 to 200 characters.')
+  }
+  if (next === current) {
+    throw fail(400, 'INVALID_INPUT', 'New password must be different from the current password.')
+  }
+  const hash = await passwordHash(next)
+  db.prepare('UPDATE users SET password_hash=?, token_version=token_version+1 WHERE id=?').run(hash, userId)
+  const updated = db.prepare('SELECT * FROM users WHERE id=?').get(userId)
+  return { user: publicUser(updated), token: issueToken(updated) }
+}
+
+export function revokeSessions(userId) {
+  const row = db.prepare('SELECT * FROM users WHERE id=?').get(userId)
+  if (!row) throw fail(401, 'UNAUTHENTICATED', 'The session no longer maps to an account.')
+  db.prepare('UPDATE users SET token_version=token_version+1 WHERE id=?').run(userId)
+  const updated = db.prepare('SELECT * FROM users WHERE id=?').get(userId)
+  return { user: publicUser(updated), token: issueToken(updated) }
 }
 
 /** Resolves the caller from the Authorization header or a `token` query. */
@@ -79,5 +116,8 @@ export function userFromRequest(req, url) {
   if (!claims) throw fail(401, 'UNAUTHENTICATED', 'A valid bearer token is required.')
   const row = db.prepare('SELECT * FROM users WHERE id=?').get(claims.sub)
   if (!row) throw fail(401, 'UNAUTHENTICATED', 'The session no longer maps to an account.')
+  if (Number(claims.tv ?? 1) !== Number(row.token_version ?? 1)) {
+    throw fail(401, 'UNAUTHENTICATED', 'The session has been revoked. Please sign in again.')
+  }
   return publicUser(row)
 }

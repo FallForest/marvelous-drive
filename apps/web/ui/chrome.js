@@ -18,8 +18,37 @@ const MOBILE_TABS = [
   { key: 'trash', label: '回收站', icon: 'trash', path: '/trash' },
 ];
 
-/** Floating glass topbar contents: sidebar toggle, breadcrumb capsule, and action capsule. */
-export function renderTopbar(ctx, { onToggleNav, onRefresh, onOpenSettings, downloadEntryEl }) {
+/** Floating glass topbar contents: sidebar toggle, breadcrumb capsule, centered collapsed-sidebar tab capsule, and action capsule. */
+export function renderTopbar(ctx, { onToggleNav, onExpandSidebar, onNavigate, sidebarCollapsed, onRefresh, onOpenSettings, downloadEntryEl }) {
+  const routeName = ctx && ctx.state && ctx.state.route ? ctx.state.route.name : 'drive';
+  const activeKey = MOBILE_TABS.some((t) => t.key === routeName) ? routeName : 'drive';
+  const topNavTabs = MOBILE_TABS.map((tab) => h('button', {
+    class: 'top-nav-tab',
+    attrs: { type: 'button', 'data-nav-tab': tab.key, 'aria-current': activeKey === tab.key ? 'page' : null },
+    text: tab.label,
+    on: { click: () => onNavigate && onNavigate(tab.path) },
+  }));
+
+  const topNavCapsule = h('nav', {
+    class: 'top-nav-capsule lg-glass',
+    attrs: {
+      'aria-label': '主导航',
+      hidden: sidebarCollapsed ? null : 'hidden',
+    },
+  },
+    h('button', {
+      class: 'icon-btn top-nav-expand',
+      attrs: { type: 'button', 'aria-label': '显示边栏', title: '显示边栏' },
+      html: icon('sidebar', 16),
+      on: { click: () => onExpandSidebar && onExpandSidebar() },
+    }),
+    h('span', { class: 'top-nav-sep', attrs: { 'aria-hidden': 'true' } }),
+    h('div', { class: 'top-nav-track' },
+      h('span', { class: 'lg-pill-indicator', attrs: { 'aria-hidden': 'true' } }),
+      ...topNavTabs,
+    ),
+  );
+
   return [
     h('button', {
       class: 'icon-btn nav-toggle lg-glass lg-pressable',
@@ -28,6 +57,7 @@ export function renderTopbar(ctx, { onToggleNav, onRefresh, onOpenSettings, down
       on: { click: onToggleNav },
     }),
     h('div', { class: 'crumbs-pill lg-glass' }, renderBreadcrumb(ctx)),
+    topNavCapsule,
     h('div', { class: 'top-actions lg-glass' },
       h('button', {
         class: 'icon-btn',
@@ -47,7 +77,7 @@ export function renderTopbar(ctx, { onToggleNav, onRefresh, onOpenSettings, down
 }
 
 /** Floating glass selection bar mounted in .selection-slot. */
-export function renderSelectionBar({ nodes, count, inTrash, onRestore, onDownload, onMove, onDelete, onClear }) {
+export function renderSelectionBar({ nodes, count, inTrash, onRestore, onDownload, onMove, onCopy, onDelete, onClear }) {
   const status = h('b', {
     text: '已选择 ' + count + ' 项',
     attrs: inTrash ? { 'aria-live': 'polite' } : {},
@@ -91,7 +121,13 @@ export function renderSelectionBar({ nodes, count, inTrash, onRestore, onDownloa
         class: 'btn btn-sm', attrs: { type: 'button', 'aria-label': '将所选项目移动到…', title: getShortcutBinding('moveSelected') ? formatShortcut(getShortcutBinding('moveSelected')) : null },
         on: { click: () => onMove(nodes) },
       }, raw(icon('move', 13)), h('span', { class: 'sel-action-label', text: '移动到…' })),
-    ];
+      typeof onCopy === 'function'
+        ? h('button', {
+          class: 'btn btn-sm', attrs: { type: 'button', 'aria-label': '将所选项目复制到…' },
+          on: { click: () => onCopy(nodes) },
+        }, raw(icon('copy', 13)), h('span', { class: 'sel-action-label', text: '复制到…' }))
+        : null,
+    ].filter(Boolean);
 
   const deleteLabel = inTrash ? '永久删除' : '删除';
   const deleteAriaLabel = inTrash ? '永久删除所选项目' : '删除所选项目';
@@ -145,6 +181,7 @@ export function createMobileDock({ onNavigate, onSearch }) {
   // the trailing edge and an interrupted change preserves their velocities.
   const left = createSpring();
   const right = createSpring();
+  const lens = createSpring({ value: 0 }, { duration: 0.2, bounce: 0.1 });
   let baseWidth = 0;
   let currentIdx = 0;
   let framePending = false;
@@ -152,10 +189,15 @@ export function createMobileDock({ onNavigate, onSearch }) {
   function paintDroplet() {
     if (!baseWidth) return;
     const scale = Math.max(0.7, (right.x - left.x) / baseWidth);
+    const l = Math.max(0, Math.min(1, lens.x));
     droplet.style.transform = 'translateX(' + (left.x - 4).toFixed(2) + 'px) scaleX(' + scale.toFixed(4) + ')';
+    if (droplet.style && typeof droplet.style.setProperty === 'function') {
+      droplet.style.setProperty('--lg-lens', l.toFixed(3));
+    }
   }
   left.on(paintDroplet);
   right.on(paintDroplet);
+  lens.on(paintDroplet);
 
   function positionDroplet(index, immediate = false) {
     if (!tabbar.isConnected || droplet.hidden) return;
@@ -175,12 +217,17 @@ export function createMobileDock({ onNavigate, onSearch }) {
     if (snap) {
       left.snap(x);
       right.snap(x + width);
+      if (!drag?.active) lens.snap(0);
     } else if (left.target !== x || right.target !== x + width) {
       const forward = x > left.x;
       const lead = { duration: 0.38, bounce: 0.24 };
       const trail = { duration: 0.47, bounce: 0.14 };
-      left.to(x, forward ? trail : lead);
-      right.to(x + width, forward ? lead : trail);
+      lens.to(1);
+      const settleLens = () => {
+        if (!drag?.active) lens.to(0, { duration: 0.22, bounce: 0 });
+      };
+      left.to(x, forward ? trail : { ...lead, onDone: settleLens });
+      right.to(x + width, forward ? { ...lead, onDone: settleLens } : trail);
     }
   }
 
@@ -216,6 +263,7 @@ export function createMobileDock({ onNavigate, onSearch }) {
       tabbar.setPointerCapture(event.pointerId);
       drag.active = true;
       tabbar.dataset.scrubbing = 'true';
+      lens.to(1);
     }
     const index = hitTab(event);
     positionDroplet(index < 0 ? currentIdx : index);
@@ -226,6 +274,7 @@ export function createMobileDock({ onNavigate, onSearch }) {
     drag = null;
     if (!active) return;
     tabbar.removeAttribute('data-scrubbing');
+    lens.to(0, { duration: 0.22, bounce: 0 });
     const index = event.type === 'pointerup' ? hitTab(event) : -1;
     positionDroplet(index < 0 ? currentIdx : index);
     if (index >= 0 && index !== currentIdx) onNavigate(MOBILE_TABS[index].path);
@@ -295,9 +344,6 @@ export function bindScrollChrome(viewEl, mainEl, dock) {
     mainEl.classList.toggle('is-scrolled', scrolled);
     if (topEdge && topEdge.style) {
       topEdge.style.opacity = String(Math.min(1, y / 24).toFixed(3));
-    }
-    for (const pill of mainEl.querySelectorAll('.topbar .lg-glass')) {
-      pill.classList.toggle('lg-scrolled', scrolled);
     }
     // Track cumulative travel, not the delta of one frame. Trackpads and
     // high-refresh touch screens often advance less than 8px per event.

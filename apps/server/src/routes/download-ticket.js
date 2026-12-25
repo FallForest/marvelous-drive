@@ -134,6 +134,28 @@ function readablePdf(userId, id) {
 const PDF_PREVIEW_MESSAGE = 'This preview link is invalid or has expired. Reopen the document.'
 const pdfUnavailable = () => fail(404, 'DOWNLOAD_TICKET_UNAVAILABLE', PDF_PREVIEW_MESSAGE)
 
+const MEDIA_PREVIEW_MESSAGE = 'This media preview link is invalid or has expired. Reopen the file.'
+const mediaUnavailable = () => fail(404, 'DOWNLOAD_TICKET_UNAVAILABLE', MEDIA_PREVIEW_MESSAGE)
+
+function readableMedia(userId, id) {
+  const row = requireFile(userId, id)
+  if (!row.blob_hash) throw fail(404, 'NOT_FOUND', 'This file has no content yet.')
+  const mime = resolveMime(row.name, row.mime)
+  if (!mime.startsWith('video/') && !mime.startsWith('audio/')) {
+    throw fail(415, 'UNSUPPORTED_MEDIA_TYPE', 'Only audio and video files can be streamed in the media player.')
+  }
+  return { row, mime }
+}
+
+async function sendMediaPreviewBlob(ctx, hash, mime, filename) {
+  await sendBlob(ctx.req, ctx.res, backend, hash, {
+    mime,
+    inline: true,
+    filename,
+    headers: { 'cache-control': 'private, no-store' },
+  })
+}
+
 export function registerDownloadTicketRoutes(router) {
   /**
    * Mints a ticket for a target the caller may read *right now*.
@@ -289,6 +311,33 @@ export function registerDownloadTicketRoutes(router) {
       // rewritten: the response must not tell a ticket holder which failure it
       // was. Only a stream that already wrote headers is left alone.
       if (error instanceof HttpError && !ctx.res.headersSent) throw pdfUnavailable()
+      throw error
+    }
+  })
+
+  router.post('/api/v1/media-preview-ticket', async (ctx) => {
+    const user = userFromRequest(ctx.req, ctx.url)
+    const input = await ctx.json(BODY_LIMIT)
+    if (input === null || typeof input !== 'object' || Array.isArray(input)) {
+      ctx.fail(400, 'INVALID_INPUT', 'Request body must be a JSON object.')
+    }
+    const id = ticketId(input.id, ctx.fail)
+    const { row } = readableMedia(user.id, id)
+    const ticket = signDownloadTicket({ userId: user.id, kind: 'media-preview', id: row.id, hash: row.blob_hash })
+    sendJson(ctx.res, 200, { ticket }, { 'cache-control': 'no-store' })
+  })
+
+  router.get('/api/v1/media-preview-ticket', async (ctx) => {
+    ctx.res.setHeader?.('cache-control', 'private, no-store')
+    const claims = verifyDownloadTicket(ctx.url.searchParams.get('t') ?? '')
+    try {
+      if (!claims || claims.kind !== 'media-preview') throw mediaUnavailable()
+      const { row, mime } = readableMedia(claims.userId, claims.id)
+      if (!row.blob_hash || row.blob_hash !== claims.hash) throw mediaUnavailable()
+      touchBlob(row.blob_hash)
+      await sendMediaPreviewBlob(ctx, claims.hash, mime, row.name)
+    } catch (error) {
+      if (error instanceof HttpError && !ctx.res.headersSent) throw mediaUnavailable()
       throw error
     }
   })

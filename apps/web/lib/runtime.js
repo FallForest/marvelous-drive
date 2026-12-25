@@ -45,6 +45,12 @@ export const runtime = {
   saveTransferSettings() { return { persisted: false, settings: null }; },
   /** Forgets the applied limits, so the next account starts from its own. */
   clearTransferSettings() {},
+  /** Switches the active workspace and reloads the drive tree. */
+  switchWorkspace() {},
+  /** Reloads the caller's workspace list. */
+  refreshWorkspaces() {},
+  /** Collapses or expands the desktop sidebar and persists the preference. */
+  setSidebarCollapsed() {},
 };
 
 /** Called once by app.js, after every module has defined its functions. */

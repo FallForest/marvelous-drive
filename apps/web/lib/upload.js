@@ -45,17 +45,46 @@ export function isRetryable(error) {
   return status === 408 || status === 429 || status >= 500;
 }
 
-// A pause or cancellation releases the slot immediately, even mid-backoff.
+// A pause or cancellation releases the slot immediately, even mid-backoff or
+// while waiting for an offline link to come back online.
 function waitForRetry(ms, signal) {
   if (signal.aborted) return Promise.resolve();
   return new Promise((resolve) => {
-    const timer = setTimeout(finish, ms);
-    function finish() {
-      clearTimeout(timer);
-      signal.removeEventListener('abort', finish);
+    let settled = false;
+    let timer = null;
+    let waitOnline = false;
+
+    const cleanup = () => {
+      if (timer) { clearTimeout(timer); timer = null; }
+      signal.removeEventListener('abort', onAbort);
+      if (waitOnline && typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('online', onOnline);
+      }
+    };
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       resolve();
+    };
+    const onAbort = () => finish();
+    const onOnline = () => {
+      if (!timer) finish();
+    };
+
+    signal.addEventListener('abort', onAbort, { once: true });
+    if (typeof navigator !== 'undefined' && navigator.onLine === false
+      && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      waitOnline = true;
+      window.addEventListener('online', onOnline, { once: true });
     }
-    signal.addEventListener('abort', finish, { once: true });
+
+    timer = setTimeout(() => {
+      timer = null;
+      if (waitOnline && typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      finish();
+    }, ms);
+    if (timer && typeof timer.unref === 'function') timer.unref();
   });
 }
 
@@ -267,6 +296,7 @@ async function tryInstantUpload(task, file, options) {
       body: {
         name: task.name,
         parentId: opts.parentId || undefined,
+        workspaceId: !opts.parentId && opts.workspaceId ? opts.workspaceId : undefined,
         sha256: hash,
         size: file.size,
         mime: task.type,
@@ -304,6 +334,7 @@ export function createUploadTask(options) {
   const opts = options || {};
   const file = opts.file;
   const parentId = opts.parentId || null;
+  const workspaceId = !parentId && opts.workspaceId ? String(opts.workspaceId) : null;
   const onConflict = opts.onConflict || null;
   const conditions = { expectedVersion: opts.expectedVersion, expectedNodeId: opts.expectedNodeId };
   const client = opts.api || { request, putRaw };
@@ -583,7 +614,7 @@ export function createUploadTask(options) {
       // session, so the shortcut is skipped for it.
       const instant = task.sessionId
         ? null
-        : await tryInstantUpload(task, file, { hash, parentId, onConflict, ...conditions, client, signal });
+        : await tryInstantUpload(task, file, { hash, parentId, workspaceId, onConflict, ...conditions, client, signal });
       if (instant) {
         assertLive(signal);
         task.node = instant.node;
@@ -599,7 +630,7 @@ export function createUploadTask(options) {
       setState('uploading');
       if (file.size <= SIMPLE_LIMIT) {
         const node = await (client.putRaw || putRaw)(
-          '/uploads' + encodeQuery({ parentId, name: file.name, onConflict, ...conditions }),
+          '/uploads' + encodeQuery({ parentId, workspaceId: !parentId && workspaceId ? workspaceId : undefined, name: file.name, onConflict, ...conditions }),
           file,
           {
             contentType: task.type,
@@ -612,7 +643,7 @@ export function createUploadTask(options) {
       } else {
         const parallel = explicitChunkParallel ?? (owner && owner.activeCount > 1 ? 1 : CHUNK_PARALLEL);
         task.node = await resumableUpload(task, file, {
-          parentId, hash, client, signal, onConflict, ...conditions, setState, setProgress,
+          parentId, workspaceId, hash, client, signal, onConflict, ...conditions, setState, setProgress,
           parallel,
           onChunkSettled: (bytes) => { settledBytesThisRun += bytes; },
         });
@@ -767,6 +798,7 @@ async function resumableUpload(task, file, options) {
         size: file.size,
         sha256: options.hash || undefined,
         parentId: options.parentId || undefined,
+        workspaceId: !options.parentId && options.workspaceId ? options.workspaceId : undefined,
         chunkSize: requestedChunkSize,
         onConflict: options.onConflict || undefined,
         expectedVersion: options.expectedVersion,

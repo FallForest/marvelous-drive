@@ -49,6 +49,8 @@ function listContext(ctx, nodes) {
     onShare: ctx.onShare,
     onRename: ctx.onRename,
     onMove: ctx.onMove,
+    onCopy: ctx.onCopy,
+    onDuplicate: ctx.onDuplicate,
     onDelete: ctx.onDelete,
     onRestore: ctx.onRestore,
     onPurge: ctx.onPurge,
@@ -251,11 +253,16 @@ function listView(ctx) {
   const nodes = visibleNodes();
   const trash = route.name === 'trash';
   const filtered = trash && isTrashFilterActive(route);
+  const state = store.state;
+  const activeWs = (Array.isArray(state.workspaces) ? state.workspaces : []).find((ws) => ws.id === state.activeWorkspaceId);
+  const sharedRootName = activeWs && state.user?.workspace && activeWs.id !== state.user.workspace.id
+    ? activeWs.name
+    : '全部文件';
   const heading = route.name === 'trash'
     ? '回收站'
     : route.name === 'starred'
       ? '星标文件'
-      : (ctx.ancestors.length ? ctx.ancestors[ctx.ancestors.length - 1].name : '全部文件');
+      : (ctx.ancestors.length ? ctx.ancestors[ctx.ancestors.length - 1].name : sharedRootName);
 
   const searchScope = route.name === 'drive'
     ? h('button', {

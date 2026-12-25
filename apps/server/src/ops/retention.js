@@ -1,4 +1,4 @@
-import { readdir, rm, unlink } from 'node:fs/promises'
+import { readdir, rm, stat, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { db, nowIso } from '../db.js'
 import { config } from '../config.js'
@@ -92,6 +92,7 @@ export async function sweepExpiredTrash(now = Date.now()) {
   // housekeeping instead of a second scheduler nobody remembers.
   const audit = pruneAudit(now)
   const sessions = await sweepExpiredSessions(now)
+  const staleTempFiles = await sweepStaleTempFiles(now)
   // Expired archive downloads are reaped on the same clock as the rest. The
   // sweep always returns { removed, failed }; the summary keeps the count and
   // the failure count as plain numbers so callers never re-derive them.
@@ -100,6 +101,7 @@ export async function sweepExpiredTrash(now = Date.now()) {
     roots: roots.length, nodes, bytes, blobs, cutoff, at: nowIso(),
     auditRemoved: audit.removed,
     sessions: sessions.sessions, orphanSessions: sessions.orphans,
+    staleTempFiles,
     archiveDownloads,
     archiveDownloadFailures: archiveDownloadErrors.length,
   }
@@ -141,4 +143,20 @@ async function sweepExpiredSessions(now = Date.now()) {
     orphans += 1
   }
   return { sessions: expired.length, orphans }
+}
+
+/** Removes abandoned `.part` temp files in `data/tmp` older than 24 hours. */
+async function sweepStaleTempFiles(now = Date.now()) {
+  const cutoffMs = now - DAY_MS
+  const entries = await readdir(config.tmpDir, { withFileTypes: true }).catch(() => [])
+  let removed = 0
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith('.part')) continue
+    const target = join(config.tmpDir, entry.name)
+    const info = await stat(target).catch(() => null)
+    if (!info || info.mtimeMs > cutoffMs) continue
+    await unlink(target).catch(() => {})
+    removed += 1
+  }
+  return removed
 }

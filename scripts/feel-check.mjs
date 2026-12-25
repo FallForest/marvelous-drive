@@ -181,13 +181,14 @@ process.exit(await runBrowserCheck({ title: 'Marvelous Drive motion feel check' 
     const first = menu.getBoundingClientRect()
     const content = menu.querySelector('.menu-content')
     const startedHidden = Number(getComputedStyle(content).opacity) === 0
-    let peak = 0
+    let peakWidth = 0
     const deadline = performance.now() + 4000
-    while (menu.style.transform && performance.now() < deadline) {
+    while ((menu.style.transform || menu.style.width) && performance.now() < deadline) {
       await new Promise(requestAnimationFrame)
-      peak = Math.max(peak, menu.getBoundingClientRect().width / menu.offsetWidth)
+      peakWidth = Math.max(peakWidth, menu.getBoundingClientRect().width)
     }
     const last = menu.getBoundingClientRect()
+    const peak = last.width > 0 ? peakWidth / last.width : 0
     return {
       morphing: menu.classList.contains('is-morphing') && getComputedStyle(menu).animationName === 'none',
       fromTrigger: Math.abs(first.x - source.x) < 2 && Math.abs(first.y - source.y) < 2
@@ -195,7 +196,7 @@ process.exit(await runBrowserCheck({ title: 'Marvelous Drive motion feel check' 
       origin: [source.x, source.y, source.width], first: [first.x, first.y, first.width],
       grew: last.height > first.height * 2 && last.width > first.width * 2,
       revealed: startedHidden && getComputedStyle(content).opacity === '1',
-      peak, settled: !menu.style.transform && getComputedStyle(menu).willChange === 'auto',
+      peak, settled: !menu.style.transform && !menu.style.width && getComputedStyle(menu).willChange === 'auto',
     }
   })
   check('the row menu expands from its own trigger without a second entrance',

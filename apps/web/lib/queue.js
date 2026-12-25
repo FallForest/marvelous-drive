@@ -92,7 +92,7 @@ export function createQueuePanel(options) {
     ? h('button', {
       class: 'icon-btn',
       attrs: { type: 'button', 'aria-label': '传输设置', title: '传输设置' },
-      html: icon('harddrive', 13),
+      html: icon('settings', 13),
       on: { click: () => opts.onOpenSettings() },
     })
     : null;

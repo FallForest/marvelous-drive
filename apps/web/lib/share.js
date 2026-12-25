@@ -20,7 +20,7 @@ import { mountAllGlass } from '../ui/liquid-glass.js';
 import { icon, fileKind, bytes, expiryLabel, kindIcon, formatDate, extension } from './format.js';
 import { dialog, drawer, toast, copyText, withBusy, confirmDialog } from './ui.js';
 import { renderSelect } from './select.js';
-import { api, request, fetchBlob, fetchTextPreview, saveDownloadStream, sharedInfoUrl } from './api.js';
+import { api, request, fetchBlob, fetchTextPreview, saveDownloadStream, sharedInfoUrl, isIOSOrIPadOS } from './api.js';
 import { renderOffice } from './office-preview.js';
 import { createDownloadCenter } from './downloads.js';
 import { openShareEditor, shareAbsoluteUrl, shareAvailability, shareSettingsLine } from './share-edit.js';
@@ -705,14 +705,13 @@ export function renderShared(root, token, ctx) {
    * server starts building it.
    */
   const downloadControl = ({ label, url, filename, size, archive, primary, iconName }) => {
-    const href = '/api/v1' + url;
+    const ios = isIOSOrIPadOS();
+    const href = '/api/v1' + url + (ios && !archive ? (url.includes('?') ? '&' : '?') + 'octet=1' : '');
     const bytesKnown = !archive && Number.isFinite(size) && size >= 0;
-    // A small pre-known file can be assembled and saved as one Blob; everything
-    // else has to reach a file the visitor picks, or the browser itself. The
-    // Blob route needs the counting stream: without it fetchBlob cannot report
-    // progress or stop a chunked body at the limit, so a legacy client keeps
-    // the native attachment instead.
-    const blobRoute = bytesKnown && size <= PUBLIC_BLOB_LIMIT && typeof TransformStream === 'function';
+    // A small pre-known file can be assembled and saved as one Blob on desktop;
+    // on iOS/iPadOS, Blob URLs for PDFs open inline and unload the page, so
+    // files route straight to the OS download manager via octet=1 attachments.
+    const blobRoute = !ios && bytesKnown && size <= PUBLIC_BLOB_LIMIT && typeof TransformStream === 'function';
     const pickerRoute = !blobRoute && canPickSaveFile();
     const nativeOnly = !blobRoute && !pickerRoute;
     const queuedName = filename || label;
@@ -724,7 +723,7 @@ export function renderShared(root, token, ctx) {
         href,
         download: filename,
         rel: 'noopener',
-        target: '_blank',
+        ...(ios ? {} : { target: '_blank' }),
         // A browser that saves this file itself is announced as such, in text
         // the screen reader gets and a title everyone else can see: the click
         // then does not look like it was ignored by this page.

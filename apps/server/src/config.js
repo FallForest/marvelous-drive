@@ -34,6 +34,13 @@ export const config = {
   trashRetentionDays: Number(process.env.DRIVE_TRASH_RETENTION_DAYS || 30),
   /** Per-account byte ceiling; 0 means unlimited. */
   quotaBytes: Number(process.env.DRIVE_QUOTA_BYTES || 0),
+  /** Public registration mode: 'open' (default), 'first' (first user only), or 'closed'. */
+  allowRegister: (() => {
+    const raw = String(process.env.DRIVE_ALLOW_REGISTER ?? '').trim().toLowerCase()
+    if (raw === '0' || raw === 'false' || raw === 'no' || raw === 'off') return 'closed'
+    if (raw === 'first' || raw === 'bootstrap') return 'first'
+    return 'open'
+  })(),
   /**
    * Self-update. All three are optional; with none of them set the API simply
    * reports "updates are not configured" and the account menu hides the entry.

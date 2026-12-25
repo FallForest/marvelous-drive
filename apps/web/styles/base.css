@@ -44,7 +44,7 @@ table{border-collapse:collapse}
 
 /* ── focus: scoped to interactive controls, never on inputs/containers ─ */
 :focus{outline:none}
-:is(button,a,input:not([type="text"]):not([type="search"]):not([type="password"]):not([type="email"]),select,textarea,[role="button"],[role="switch"],[role="slider"],[role="tab"],[role="treeitem"]):focus-visible{
+:is(button,a,input:not([type="text"]):not([type="search"]):not([type="password"]):not([type="email"]):not([type="number"]):not([type="url"]),select,textarea,[role="button"],[role="switch"],[role="slider"],[role="tab"],[role="treeitem"]):focus-visible{
   outline:2px solid color-mix(in srgb,var(--accent) 55%,transparent);
   outline-offset:1px;
 }
@@ -77,6 +77,7 @@ input,textarea,select,[contenteditable="true"]{
   grid-template-columns:var(--sidebar-w) minmax(0,1fr);
   background:var(--lg-mesh-bg),var(--bg);
   overflow:hidden;
+  transition:grid-template-columns var(--duration-slow) var(--ease-spring-snappy);
 }
 .sidebar{
   display:flex;
@@ -85,6 +86,17 @@ input,textarea,select,[contenteditable="true"]{
   margin:10px 0 10px 10px;
   border-radius:var(--radius-lg);
   --lg-radius:var(--radius-lg);
+  transition:transform var(--duration-slow) var(--ease-spring-snappy),visibility 0s var(--ease-linear) 0s;
+}
+@media (min-width:881px){
+  .app-shell.sidebar-collapsed{grid-template-columns:0 minmax(0,1fr)}
+  .app-shell.sidebar-collapsed .sidebar{
+    transform:translateX(calc(-100% - 16px));
+    box-shadow:none;
+    visibility:hidden;
+    pointer-events:none;
+    transition:transform var(--duration-slow) var(--ease-spring-snappy),visibility 0s var(--ease-linear) var(--duration-slow);
+  }
 }
 .main{
   position:relative;

@@ -14,6 +14,7 @@ import { resolveMime } from '../mime.js'
 import { assertWithinQuota } from '../ops/quota.js'
 import { backend } from '../storage/backend.js'
 import { queueIndex } from '../ops/index-jobs.js'
+import { requireWorkspaceMember } from '../workspaces.js'
 
 /**
  * Resumable uploads.
@@ -85,8 +86,8 @@ async function hashFile(path) {
 }
 
 /** Bytes an existing same-named file would be replaced by this upload. */
-function replacedBytesForUpload(userId, parentId, name) {
-  const row = findFileByName(userId, parentId, name)
+function replacedBytesForUpload(userId, parentId, name, workspaceId = null) {
+  const row = findFileByName(userId, parentId, name, workspaceId)
   return row ? row.size : 0
 }
 
@@ -94,7 +95,9 @@ export function registerUploadRoutes(router) {
   router.post('/api/v1/uploads/sessions', async (ctx) => {
     const user = userFromRequest(ctx.req, ctx.url)
     const input = await ctx.json()
-    const options = { onConflict: normalizeConflictStrategy(input.onConflict), ...uploadConditions(input) }
+    const workspaceId = !input.parentId && input.workspaceId ? String(input.workspaceId) : null
+    if (workspaceId) requireWorkspaceMember(user.id, workspaceId)
+    const options = { onConflict: normalizeConflictStrategy(input.onConflict), ...uploadConditions(input), ...(workspaceId ? { workspaceId } : {}) }
     const size = Number(input.size)
     if (!Number.isFinite(size) || size < 0) ctx.fail(400, 'INVALID_INPUT', 'size must be a non-negative number of bytes.')
     if (size > config.maxUploadBytes) ctx.fail(413, 'FILE_TOO_LARGE', `Files are limited to ${config.maxUploadBytes} bytes.`)
@@ -109,7 +112,7 @@ export function registerUploadRoutes(router) {
     // A session reserves the declared size up front: the whole point of a
     // resumable upload is that the bytes are coming, so refusing later is worse
     // than refusing now.
-    assertWithinQuota(user.id, size, replacedBytesForUpload(user.id, input.parentId ?? null, name))
+    assertWithinQuota(user.id, size, replacedBytesForUpload(user.id, input.parentId ?? null, name, workspaceId))
     const id = randomId()
     const totalChunks = Math.max(1, Math.ceil(size / chunkSize))
     const createdAt = nowIso()
@@ -215,6 +218,7 @@ export function registerUploadRoutes(router) {
     const session = requireSession(user.id, ctx.params.id)
     const input = await ctx.json().catch(() => ({}))
     const saved = JSON.parse(session.options || '{}')
+    const workspaceId = !session.parent_id && saved.workspaceId ? String(saved.workspaceId) : null
     const onConflict = normalizeConflictStrategy(ctx.url.searchParams.get('onConflict') ?? input.onConflict ?? saved.onConflict)
     const conditions = uploadConditions({ ...saved, ...input })
     const received = JSON.parse(session.received || '[]')
@@ -250,7 +254,7 @@ export function registerUploadRoutes(router) {
     // extra disk at all.
     const known = await existingBlob(digest)
     if (known && Number(known.size) === Number(session.size)) {
-      const existingNode = onConflict === 'skip' ? findFileByName(user.id, session.parent_id, session.name) : null
+      const existingNode = onConflict === 'skip' ? findFileByName(user.id, session.parent_id, session.name, workspaceId) : null
       await cleanupSession(session.id)
       if (existingNode) {
         sendJson(ctx.res, 200, { node: nodeJson(existingNode), skipped: true, upload: { id: session.id, completed: true } })
@@ -266,6 +270,7 @@ export function registerUploadRoutes(router) {
           size: session.size,
           blobHash: digest,
           onConflict,
+          workspaceId,
           ...conditions,
         })
       } catch (error) {
@@ -311,7 +316,7 @@ export function registerUploadRoutes(router) {
     }
     // A skip that is already known up front does not need the bytes at all.
     const existing = onConflict === 'skip'
-      ? findFileByName(user.id, session.parent_id, session.name)
+      ? findFileByName(user.id, session.parent_id, session.name, workspaceId)
       : null
     if (existing) {
       await unlink(tempPath).catch(() => {})
@@ -333,6 +338,7 @@ export function registerUploadRoutes(router) {
         size: session.size,
         blobHash: hashValue,
         onConflict,
+        workspaceId,
         ...conditions,
       })
     } catch (error) {

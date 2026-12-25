@@ -16,8 +16,8 @@ import { runtime } from './runtime.js';
 import { rowAction, ROW_ACTION, isSelectionClick, isRepeatClick, noteOpen } from './row-action.js';
 import {
   openPreviewFor, downloadOne, downloadFolderArchive, copyShareLink,
-  toggleStarWithToast, startRename, startMove, startDelete, startRestore, startPurge,
-  startNewFolder, openUserMenu, deleteSelection,
+  toggleStarWithToast, startRename, startMove, startCopy, startDuplicate, startDelete, startRestore, startPurge,
+  startNewFolder, startEmptyTrash, startRestoreAllTrash, openUserMenu, openWorkspaceMenu, deleteSelection,
 } from './actions.js';
 import { openShareDialog } from './share.js';
 import { visibleNodes } from './views.js';
@@ -279,12 +279,18 @@ export function buildContext(ancestors, selectionSlot) {
     onToggleStar: (node) => toggleStarWithToast(node),
     onRename: (node) => startRename(node),
     onMove: (node) => startMove(node),
+    onCopy: (node) => startCopy(node),
+    onDuplicate: (node) => startDuplicate(node),
     onDelete: (node) => startDelete(node),
     onRestore: (node) => startRestore(node),
     onPurge: (node) => startPurge(node),
     onNewFolder: (parentId) => startNewFolder(parentId),
+    onEmptyTrash: () => startEmptyTrash(),
+    onRestoreAllTrash: () => startRestoreAllTrash(),
     onUploadClick: (anchor) => runtime.pickUploadKind(anchor),
     onUserMenu: (anchor) => openUserMenu(anchor),
+    onWorkspaceMenu: (anchor) => openWorkspaceMenu(anchor),
+    onCollapseSidebar: () => runtime.setSidebarCollapsed?.(true),
 
     // Drag to move: rows are the source, folder rows / breadcrumbs the targets.
     onRowDragStart,

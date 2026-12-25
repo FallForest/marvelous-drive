@@ -4,7 +4,7 @@
  * `./spring.js` and `./controls.js`.
  */
 
-import { bindPressable as bindFallbackPressable, bindSegmented, bindSwitch } from './controls.js';
+import { bindPressable as bindFallbackPressable, bindSegmented, bindSlider, bindSwitch } from './controls.js';
 
 export { reducedMotion, createSpring, rubberband, project } from './spring.js';
 
@@ -135,5 +135,18 @@ export function mountAllGlass(root) {
   }
   for (const el of scope.querySelectorAll('.lg-switch')) {
     bindSwitch(el);
+  }
+  for (const el of scope.querySelectorAll('.lg-slider')) {
+    bindSlider(el);
+  }
+  const lg = engine();
+  if (lg && typeof lg.createPillTrack === 'function') {
+    for (const track of scope.querySelectorAll('.top-nav-track')) {
+      const pill = track.querySelector('.lg-pill-indicator');
+      if (!pill || track._lgPill) continue;
+      const btns = Array.from(track.querySelectorAll('button'));
+      const activeIdx = Math.max(0, btns.findIndex((b) => b.getAttribute('aria-current') === 'page'));
+      track._lgPill = lg.createPillTrack(track, pill, { activeIndex: activeIdx, draggable: false });
+    }
   }
 }

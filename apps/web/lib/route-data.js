@@ -5,8 +5,9 @@ export const NODE_PAGE_SIZE = 100;
 export const SEARCH_PAGE_SIZE = 50;
 const CACHE_MS = 30_000;
 
-export function nodePagePath(route, { sortKey = 'name', sortDir = 'asc', offset = 0, limit = NODE_PAGE_SIZE } = {}) {
+export function nodePagePath(route, { sortKey = 'name', sortDir = 'asc', offset = 0, limit = NODE_PAGE_SIZE, workspaceId = null } = {}) {
   const params = new URLSearchParams({ limit: String(limit), offset: String(offset), sort: sortKey, direction: sortDir });
+  if (workspaceId) params.set('workspace', workspaceId);
   if (route.name === 'trash') {
     params.set('trash', '1');
     // The recycle bin's filter is server state: sending it with every page is
@@ -24,8 +25,9 @@ export function nodePagePath(route, { sortKey = 'name', sortDir = 'asc', offset 
 }
 
 /** One page of /search, carrying the route's filters plus paging. */
-function searchPagePath(route, { limit = SEARCH_PAGE_SIZE, offset = 0 } = {}) {
+function searchPagePath(route, { limit = SEARCH_PAGE_SIZE, offset = 0, workspaceId = null } = {}) {
   const params = new URLSearchParams({ q: route.query || '' });
+  if (workspaceId) params.set('workspace', workspaceId);
   if (route.folderId) params.set('folderId', route.folderId);
   if (route.kind) params.set('kind', route.kind);
   if (route.updatedAfter) params.set('updatedAfter', route.updatedAfter);
@@ -63,6 +65,7 @@ function hasSearchFilters(route) {
 export function createRouteData(api, now = Date.now) {
   let generation = 0;
   let folders = null;
+  let foldersWorkspaceKey = '';
   let stats = null;
   const cached = (entry, fetcher, save) => {
     if (entry && (entry.pending || now() - entry.at < CACHE_MS)) return entry.value;
@@ -79,9 +82,17 @@ export function createRouteData(api, now = Date.now) {
     save(next);
     return next.value;
   };
-  const loadFolders = () => cached(folders, () => api.get('/nodes?kind=folder').then((payload) => payload.nodes || []), (value) => { folders = value; });
+  const loadFolders = (workspaceId = null) => {
+    const key = workspaceId || '';
+    if (foldersWorkspaceKey !== key) {
+      foldersWorkspaceKey = key;
+      folders = null;
+    }
+    const query = workspaceId ? '/nodes?kind=folder&workspace=' + encodeURIComponent(workspaceId) : '/nodes?kind=folder';
+    return cached(folders, () => api.get(query).then((payload) => payload.nodes || []), (value) => { folders = value; });
+  };
   const loadStats = () => cached(stats, () => api.get('/storage/stats').then((payload) => payload.stats || null), (value) => { stats = value; });
-  const clear = () => { generation += 1; folders = null; stats = null; };
+  const clear = () => { generation += 1; folders = null; foldersWorkspaceKey = ''; stats = null; };
 
   async function page(route, options = {}) {
     if (route.name === 'search') {
@@ -115,7 +126,7 @@ export function createRouteData(api, now = Date.now) {
     if (options.force) clear();
     const [payload, tree, usage] = await Promise.all([
       loadRows(route, options),
-      loadFolders(),
+      loadFolders(options.workspaceId || null),
       loadStats().catch(() => null),
     ]);
     let navigation = tree;

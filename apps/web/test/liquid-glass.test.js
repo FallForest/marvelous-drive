@@ -156,6 +156,8 @@ describe('unified iOS Settings sheet', () => {
       const badge = dom.document.querySelector('.settings-preview-badge')
       assert.ok(badge && badge.textContent.includes('60%'))
       assert.ok(dom.document.querySelector('input.lg-slider-range'))
+      assert.ok(dom.document.querySelector('.lg-slider.has-lens .lg-slider-thumb .lg-slider-lens'))
+      assert.ok(dom.document.querySelector('.dialog-grabber'))
 
       const transferTab = dom.document.querySelector('.settings-rail [data-tab="transfer"]')
       assert.ok(transferTab)
@@ -377,7 +379,9 @@ describe('liquid-glass stylesheet architecture', () => {
     assert.ok(lgAt >= 0 && navAt > lgAt && setAt > navAt && ovAt > setAt && dlAt > ovAt)
   })
   it('vendors liquid-glass assets verbatim and uses neutral pill active state in navigation', () => {
-    assert.ok(existsSync(new URL('../vendor/liquid-glass/liquid-glass.js', import.meta.url)))
+    const vendorJs = readFileSync(new URL('../vendor/liquid-glass/liquid-glass.js', import.meta.url), 'utf8')
+    assert.ok(vendorJs.includes('createPillTrack'))
+    assert.ok(vendorJs.includes('lg-popover'))
     assert.ok(existsSync(new URL('../vendor/liquid-glass/liquid-glass.css', import.meta.url)))
     const vendorCss = readFileSync(new URL('../vendor/liquid-glass/liquid-glass.css', import.meta.url), 'utf8')
     assert.ok(vendorCss.includes('isolation: isolate'))
@@ -418,7 +422,7 @@ describe('liquid-glass stylesheet architecture', () => {
       assert.equal(form.querySelectorAll('input[type="date"]').length, 0)
       const wrap = form.querySelector('.datepicker-wrap')
       const trigger = form.querySelector('.datepicker-trigger')
-      assert.ok(wrap && trigger)
+      assert.equal(trigger.querySelectorAll('svg').length, 0)
       assert.equal(wrap.value, '2026-12-01')
 
       trigger.emit('click')
@@ -475,5 +479,29 @@ describe('liquid-glass stylesheet architecture', () => {
       const src = readFileSync(new URL(file, import.meta.url), 'utf8')
       assert.equal(src.includes('「'), false, file + ' should use “” instead of 「」')
     }
+
+    const componentsCss = readFileSync(new URL('../styles/components.css', import.meta.url), 'utf8')
+    assert.equal(/linear-gradient\(180deg,#(1a8fff|0e7eff|e02e24)/i.test(lgCss), false)
+    assert.equal(/linear-gradient\(180deg,#(1a8fff|0e7eff|e02e24)/i.test(componentsCss), false)
+
+    const appCss = readFileSync(new URL('../styles/app.css', import.meta.url), 'utf8')
+    assert.ok(appCss.includes('.frow[data-selected="true"]{background:rgba(255,255,255,.11)'))
+    assert.ok(appCss.includes('border-radius:26px'))
+
+    const sharesCss = readFileSync(new URL('../styles/shares.css', import.meta.url), 'utf8')
+    assert.equal(sharesCss.includes('.shares-filter :is(input,button):focus-visible'), false)
+
+    const navCss = readFileSync(new URL('../styles/navigation.css', import.meta.url), 'utf8')
+    assert.ok(navCss.includes('.ws-switcher{') && navCss.includes('border:0'))
+    assert.ok(navCss.includes('.top-nav-capsule{') && navCss.includes('height:44px'))
+
+    const queueJs = readFileSync(new URL('../lib/queue.js', import.meta.url), 'utf8')
+    assert.ok(queueJs.includes("icon('settings', 13)"))
+
+    const authJs = readFileSync(new URL('../lib/auth.js', import.meta.url), 'utf8')
+    assert.ok(authJs.includes("'auth-card lg-glass lg-squircle'"))
+
+    const chromeJs = readFileSync(new URL('../ui/chrome.js', import.meta.url), 'utf8')
+    assert.equal(chromeJs.includes("pill.classList.toggle('lg-scrolled'"), false)
   })
 })

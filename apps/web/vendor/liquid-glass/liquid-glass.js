@@ -377,7 +377,7 @@
     }
 
     function rebuild() {
-      if (!config.refraction) {
+      if (!config.refraction || el.classList.contains("lg-popover") || el.hasAttribute("data-lg-no-refract")) {
         applyFallback();
         return;
       }
@@ -549,6 +549,7 @@
     this.listeners = [];
     this._raf = 0;
     this._last = 0;
+    this._done = null;
   }
   Spring.prototype.to = function (target, o) {
     o = o || {};
@@ -556,9 +557,13 @@
     if (o.velocity != null) this.v = o.velocity;
     if (o.duration) this.duration = o.duration;
     if (o.bounce != null) this.bounce = o.bounce;
+    this._done = typeof o.onDone === "function" ? o.onDone : null;
     if (reducedMotion) {
       this.x = target; this.v = 0;
       this._emit();
+      var rmDone = this._done;
+      this._done = null;
+      if (rmDone) rmDone();
       return this;
     }
     this._last = 0;
@@ -579,12 +584,22 @@
         if (Math.abs(self.x - self.target) < 0.0005 && Math.abs(self.v) < 0.02) {
           self.x = self.target; self.v = 0; self._emit();
           self._raf = 0; self._last = 0;
+          var cb = self._done;
+          self._done = null;
+          if (cb) cb();
         } else {
           self._raf = requestAnimationFrame(tick);
         }
       };
       this._raf = requestAnimationFrame(tick);
     }
+    return this;
+  };
+  Spring.prototype.stop = function () {
+    if (this._raf) cancelAnimationFrame(this._raf);
+    this._raf = 0;
+    this._last = 0;
+    this._done = null;
     return this;
   };
   Spring.prototype.on = function (fn) { this.listeners.push(fn); return this; };
@@ -712,7 +727,7 @@
 
   function createMorph(el, opts) {
     opts = opts || {};
-    var duration = opts.duration == null ? 0.42 : opts.duration;
+    var duration = opts.duration == null ? 0.44 : opts.duration;
     var bounce = opts.bounce == null ? 0.28 : opts.bounce;
     var content = opts.content || null;
     var trigger = opts.trigger || null;
@@ -733,9 +748,45 @@
       width: Math.max(1, rect.width),
       height: Math.max(1, rect.height)
     };
+    var computedR = parseFloat(getComputedStyle(el).borderTopLeftRadius) || 26;
+    var targetRadius = Math.min(computedR, Math.min(target.width, target.height) * 0.5);
+
+    var savedBox = {
+      width: el.style.width,
+      height: el.style.height,
+      minWidth: el.style.minWidth,
+      minHeight: el.style.minHeight,
+      maxWidth: el.style.maxWidth,
+      maxHeight: el.style.maxHeight,
+      borderRadius: el.style.borderRadius,
+      overflow: el.style.overflow,
+      contain: el.style.contain
+    };
+    var savedContent = content
+      ? { width: content.style.width, boxSizing: content.style.boxSizing }
+      : null;
+
+    var cssAnchorX = 0;
+    var cssAnchorY = 0;
+    if (target.width > 20 && target.height > 20) {
+      el.style.minWidth = "0px";
+      el.style.minHeight = "0px";
+      el.style.width = (target.width - 10).toFixed(2) + "px";
+      el.style.height = (target.height - 10).toFixed(2) + "px";
+      var probe = el.getBoundingClientRect();
+      el.style.width = savedBox.width;
+      el.style.height = savedBox.height;
+      el.style.minWidth = savedBox.minWidth;
+      el.style.minHeight = savedBox.minHeight;
+      var dx = probe.left - target.left;
+      var dy = probe.top - target.top;
+      if (Math.abs(dx) >= 1 && Math.abs(dx) <= 12) cssAnchorX = Math.min(1, Math.max(0, dx / 10));
+      if (Math.abs(dy) >= 1 && Math.abs(dy) <= 12) cssAnchorY = Math.min(1, Math.max(0, dy / 10));
+    }
+
     var SUBSTEP = 1 / 240;
-    var axisX = { v: 0, vel: 0, target: 0, duration: duration * 1.12, bounce: Math.min(0.34, bounce + 0.04) };
-    var axisY = { v: 0, vel: 0, target: 0, duration: duration * 0.94, bounce: bounce };
+    var axisX = { v: 0, vel: 0, target: 0, duration: duration * 1.26, bounce: Math.min(0.36, bounce + 0.06) };
+    var axisY = { v: 0, vel: 0, target: 0, duration: duration * 0.86, bounce: bounce };
 
     var raf = 0;
     var last = 0;
@@ -744,11 +795,39 @@
 
     var anchorX = 0.5;
     var anchorY = 0;
-    var startSx = 0.25;
-    var startSy = 0.16;
+    var origin = { left: target.left, top: target.top, w: target.width, h: target.height, r: targetRadius };
     var driftX = 0;
     var driftY = 0;
     var contentDir = -1;
+
+    function applyMorphBoxStyles() {
+      el.style.minWidth = "0px";
+      el.style.minHeight = "0px";
+      el.style.maxWidth = "none";
+      el.style.maxHeight = "none";
+      el.style.overflow = "hidden";
+      el.style.contain = "layout style";
+      if (content) {
+        content.style.width = target.width + "px";
+        content.style.boxSizing = "border-box";
+      }
+    }
+
+    function restoreBoxStyles() {
+      el.style.width = savedBox.width;
+      el.style.height = savedBox.height;
+      el.style.minWidth = savedBox.minWidth;
+      el.style.minHeight = savedBox.minHeight;
+      el.style.maxWidth = savedBox.maxWidth;
+      el.style.maxHeight = savedBox.maxHeight;
+      el.style.borderRadius = savedBox.borderRadius;
+      el.style.overflow = savedBox.overflow;
+      el.style.contain = savedBox.contain;
+      if (content && savedContent) {
+        content.style.width = savedContent.width;
+        content.style.boxSizing = savedContent.boxSizing;
+      }
+    }
 
     function tanhApprox(x) {
       if (Math.tanh) return Math.tanh(x);
@@ -773,8 +852,8 @@
     }
 
     function contentProgress() {
-      if (closing) return Math.min(1, Math.max(0, (axisX.v - 0.55) / 0.45));
-      return Math.min(1, Math.max(0, (Math.min(axisX.v, axisY.v) - 0.22) / 0.68));
+      if (closing) return Math.min(1, Math.max(0, (Math.min(axisX.v, axisY.v) - 0.58) / 0.42));
+      return Math.min(1, Math.max(0, (Math.min(axisX.v, axisY.v) - 0.32) / 0.58));
     }
 
     function clearCompositorHints() {
@@ -791,42 +870,53 @@
     function render() {
       var py = axisY.v;
       var px = axisX.v;
-      var waist = -0.055 * tanhApprox(axisY.vel * 0.22);
-      var rawSx = startSx + (1 - startSx) * px;
-      var sx = Math.max(0.06, rawSx * (1 + waist));
-      var sy = Math.max(0.06, startSy + (1 - startSy) * py);
+      var waist = closing ? 0 : -0.11 * tanhApprox(axisY.vel * 0.26);
+      var curW = Math.max(20, (origin.w + (target.width - origin.w) * px) * (1 + waist));
+      var curH = Math.max(20, origin.h + (target.height - origin.h) * py);
+      var maxR = Math.min(curW, curH) * 0.5;
+      var pClamp = Math.min(1, Math.max(0, px));
+      var baseR = origin.r + (targetRadius - origin.r) * pClamp;
+      var s = Math.sin(Math.PI * pClamp);
+      var tension = s * s;
+      var capR = Math.min(maxR, 56);
+      var curR = Math.min(maxR, baseR + Math.max(0, capR - baseR) * tension * 0.72);
 
-      var curW = target.width * sx;
-      var curH = target.height * sy;
-      var tx = anchorX * (target.width - curW) + driftX * (1 - py);
-      var ty = anchorY * (target.height - curH) + driftY * (1 - py);
+      var curLeft = target.left + anchorX * (target.width - curW) + driftX * (1 - py);
+      var curTop = target.top + anchorY * (target.height - curH) + driftY * (1 - py);
+      var layoutLeft = target.left + cssAnchorX * (target.width - curW);
+      var layoutTop = target.top + cssAnchorY * (target.height - curH);
+      var tx = curLeft - layoutLeft;
+      var ty = curTop - layoutTop;
 
-      el.style.transform = "translate3d(" + tx.toFixed(2) + "px, " + ty.toFixed(2) + "px, 0) scale(" +
-        sx.toFixed(4) + ", " + sy.toFixed(4) + ")";
+      el.style.width = curW.toFixed(2) + "px";
+      el.style.height = curH.toFixed(2) + "px";
+      el.style.borderRadius = curR.toFixed(2) + "px";
+      el.style.transform = "translate3d(" + tx.toFixed(2) + "px, " + ty.toFixed(2) + "px, 0)";
 
       if (!closing) {
-        el.style.opacity = "1";
+        var openT = Math.min(1, Math.max(0, py / 0.18));
+        el.style.opacity = openT >= 0.999 ? "1" : (openT <= 0.001 ? "0" : openT.toFixed(3));
         if (trigger) {
-          var trigA = Math.max(0, 1 - Math.max(0, py) / 0.16);
-          trigger.style.opacity = trigA <= 0.001 ? "0" : trigA.toFixed(3);
+          var trigA = 1 - openT;
+          trigger.style.opacity = trigA <= 0.001 ? "0" : (trigA >= 0.999 ? "1" : trigA.toFixed(3));
         }
       } else {
-        var dropA = py >= 0.18 ? 1 : Math.max(0, py / 0.18);
-        el.style.opacity = dropA >= 0.999 ? "1" : dropA.toFixed(3);
+        var closeT = Math.min(1, Math.max(0, (py - 0.015) / 0.165));
+        el.style.opacity = closeT >= 0.999 ? "1" : (closeT <= 0.001 ? "0" : closeT.toFixed(3));
         if (trigger) {
-          var trigAC = py >= 0.18 ? 0 : Math.min(1, 1 - Math.max(0, py) / 0.18);
-          trigger.style.opacity = trigAC <= 0.001 ? "0" : (trigAC >= 0.999 ? "1" : trigAC.toFixed(3));
+          var trigAC = 1 - closeT;
+          trigger.style.opacity = trigAC <= 0.001 ? "0" : (trigAC >= 0.999 ? "" : trigAC.toFixed(3));
         }
       }
 
       if (content) {
         var cp = contentProgress();
         content.style.opacity = cp >= 0.999 ? "1" : cp.toFixed(3);
-        var glideY = contentDir * 10 * (1 - cp);
-        var contentScale = 0.90 + 0.10 * cp;
-        content.style.transform = cp >= 0.999
+        var shiftX = -anchorX * (target.width - curW);
+        var shiftY = -anchorY * (target.height - curH) + contentDir * 12 * (1 - cp);
+        content.style.transform = cp >= 0.999 && Math.abs(shiftX) < 0.25 && Math.abs(shiftY) < 0.25
           ? ""
-          : "translate3d(0, " + glideY.toFixed(2) + "px, 0) scale(" + contentScale.toFixed(4) + ")";
+          : "translate3d(" + shiftX.toFixed(2) + "px, " + shiftY.toFixed(2) + "px, 0) scale(" + (0.92 + 0.08 * cp).toFixed(4) + ")";
       }
     }
 
@@ -843,10 +933,12 @@
       var syDone = stepAxis(axisY, dt);
       render();
 
-      if (sxDone && syDone) {
+      var doneNow = closing ? ((sxDone && syDone) || (axisX.v <= 0.012 && axisY.v <= 0.015)) : (sxDone && syDone);
+      if (doneNow) {
         raf = 0;
         last = 0;
         if (!closing) {
+          restoreBoxStyles();
           el.style.transform = "";
           el.style.opacity = "";
           if (trigger) {
@@ -858,13 +950,9 @@
             content.style.transform = "";
           }
         } else {
+          el.style.opacity = "0";
+          el.style.pointerEvents = "";
           restoreTrigger();
-          if (trigger && typeof trigger.animate === "function" && !reducedMotion) {
-            trigger.animate(
-              [{ transform: "scale(0.95)" }, { transform: "scale(1.03)", offset: 0.45 }, { transform: "scale(1)" }],
-              { duration: 240, easing: "cubic-bezier(0.22, 1, 0.36, 1)" }
-            );
-          }
         }
         clearCompositorHints();
         var cb = done;
@@ -881,23 +969,19 @@
     }
 
     function rectOf(source) {
-      return {
-        left: source.left,
-        top: source.top,
-        w: Math.max(1, source.width),
-        h: Math.max(1, source.height)
-      };
+      var w = Math.max(1, source.width);
+      var h = Math.max(1, source.height);
+      var r = source.radius != null ? Math.min(source.radius, Math.min(w, h) * 0.5) : Math.min(w, h) * 0.5;
+      return { left: source.left, top: source.top, w: w, h: h, r: r };
     }
 
     return {
       open: function (source) {
-        var origin = rectOf(source);
+        origin = rectOf(source);
         var dw = target.width - origin.w;
         var dh = target.height - origin.h;
         anchorX = Math.abs(dw) > 0.5 ? Math.min(1, Math.max(0, (origin.left - target.left) / dw)) : 0.5;
         anchorY = Math.abs(dh) > 0.5 ? Math.min(1, Math.max(0, (origin.top - target.top) / dh)) : 0;
-        startSx = Math.max(0.08, Math.min(1.5, origin.w / target.width));
-        startSy = Math.max(0.08, Math.min(1.5, origin.h / target.height));
         var pinnedLeft0 = target.left + anchorX * (target.width - origin.w);
         var pinnedTop0 = target.top + anchorY * (target.height - origin.h);
         driftX = origin.left - pinnedLeft0;
@@ -911,6 +995,7 @@
         if (reducedMotion) {
           axisX.v = 1; axisX.vel = 0; axisX.target = 1;
           axisY.v = 1; axisY.vel = 0; axisY.target = 1;
+          restoreBoxStyles();
           el.style.transform = "";
           clearCompositorHints();
           restoreTrigger();
@@ -930,6 +1015,7 @@
         el.style.pointerEvents = "";
         el.style.transformOrigin = "0 0";
         el.style.willChange = "transform, opacity";
+        applyMorphBoxStyles();
         if (content) {
           content.style.transformOrigin = (anchorX * 100).toFixed(1) + "% " + (anchorY * 100).toFixed(1) + "%";
           content.style.willChange = "transform, opacity";
@@ -937,12 +1023,12 @@
         if (trigger) trigger.style.pointerEvents = "none";
 
         axisY.v = 0; axisY.vel = 0; axisY.target = 1;
-        axisY.duration = duration * 0.94;
+        axisY.duration = duration * 0.86;
         axisY.bounce = bounce;
 
         axisX.v = 0; axisX.vel = 0; axisX.target = 1;
-        axisX.duration = duration * 1.12;
-        axisX.bounce = Math.min(0.34, bounce + 0.04);
+        axisX.duration = duration * 1.26;
+        axisX.bounce = Math.min(0.36, bounce + 0.06);
 
         render();
         startLoop();
@@ -966,6 +1052,7 @@
         };
         if (reducedMotion) {
           stopLoop();
+          restoreBoxStyles();
           restoreTrigger();
           el.style.pointerEvents = "none";
           el.style.transition = "opacity 0.2s ease-out";
@@ -974,16 +1061,17 @@
           return;
         }
         closing = true;
+        applyMorphBoxStyles();
         el.style.transformOrigin = "0 0";
         el.style.pointerEvents = "none";
         el.style.willChange = "transform, opacity";
         if (content) content.style.willChange = "transform, opacity";
         axisX.target = 0;
-        axisX.duration = duration * 0.62;
-        axisX.bounce = 0.06;
+        axisX.duration = duration * 0.52;
+        axisX.bounce = 0;
         axisY.target = 0;
-        axisY.duration = duration * 0.74;
-        axisY.bounce = 0.06;
+        axisY.duration = duration * 0.72;
+        axisY.bounce = 0;
         render();
         startLoop();
       },
@@ -991,8 +1079,10 @@
         stopLoop();
         done = null;
         closing = false;
+        restoreBoxStyles();
         el.style.transform = "";
         el.style.opacity = "";
+        el.style.transition = "";
         el.style.pointerEvents = "";
         if (content) {
           content.style.opacity = "";
@@ -1002,6 +1092,165 @@
         restoreTrigger();
       },
       contentProgress: contentProgress
+    };
+  }
+
+  /* ===================== 4 弹簧可拖拽滑动胶囊（分段控件 / 顶部居中 Tab 胶囊） ===================== */
+  function createPillTrack(trackEl, pillEl, opts) {
+    opts = opts || {};
+    var itemSelector = opts.itemSelector || "button, [role='tab']";
+    var currentIdx = opts.activeIndex == null ? 0 : opts.activeIndex;
+    var onSelect = typeof opts.onSelect === "function" ? opts.onSelect : null;
+    var draggable = opts.draggable !== false;
+    if (!trackEl || !pillEl) {
+      return { setActive: function () {}, measure: function () {}, destroy: function () {} };
+    }
+
+    var pillX = new Spring({ value: 0 }, { duration: 0.45, bounce: 0.25 });
+    var pillW = new Spring({ value: 0 }, { duration: 0.45, bounce: 0.25 });
+    var lens = new Spring({ value: 0 }, { duration: 0.25, bounce: 0.15 });
+    var pop = new Spring({ value: 0 }, { duration: 0.32, bounce: 0.3 });
+    var ready = false;
+
+    function render() {
+      var scale = 1 + 0.05 * pop.x;
+      pillEl.style.transform = "translate3d(" + pillX.x.toFixed(2) + "px, 0, 0) scale(" + scale.toFixed(4) + ")";
+      pillEl.style.width = Math.max(0, pillW.x).toFixed(2) + "px";
+      pillEl.style.setProperty("--lg-lens", Math.max(0, Math.min(1, lens.x)).toFixed(3));
+    }
+    pillX.on(render);
+    pillW.on(render);
+    lens.on(render);
+    pop.on(render);
+
+    function getItems() {
+      return Array.prototype.slice.call(trackEl.querySelectorAll(itemSelector));
+    }
+
+    function measureIndex(idx) {
+      var items = getItems();
+      var el = items[idx];
+      if (!el) return null;
+      return { x: el.offsetLeft || 0, w: el.offsetWidth || 0, idx: idx, el: el };
+    }
+
+    function setActive(indexOrEl, moveOpts) {
+      moveOpts = moveOpts || {};
+      var items = getItems();
+      var idx = typeof indexOrEl === "number" ? indexOrEl : items.indexOf(indexOrEl);
+      if (idx < 0 || idx >= items.length) return;
+      currentIdx = idx;
+      var box = measureIndex(idx);
+      if (!box || box.w <= 0) return;
+
+      if (moveOpts.jump || !ready) {
+        ready = true;
+        pillX.stop(); pillX.x = box.x; pillX.target = box.x;
+        pillW.stop(); pillW.x = box.w; pillW.target = box.w;
+        lens.stop(); lens.x = 0; lens.target = 0;
+        pop.stop(); pop.x = 0; pop.target = 0;
+        render();
+        return;
+      }
+
+      lens.to(1, { duration: 0.2, bounce: 0.1 });
+      pop.to(1, {
+        duration: 0.22,
+        bounce: 0.28,
+        onDone: function () { pop.to(0, { duration: 0.28, bounce: 0.2 }); }
+      });
+      pillX.to(box.x, {
+        velocity: moveOpts.velocity,
+        onDone: function () { lens.to(0, { duration: 0.26, bounce: 0 }); }
+      });
+      pillW.to(box.w);
+    }
+
+    function onResize() {
+      setActive(currentIdx, { jump: true });
+    }
+
+    var ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(onResize) : null;
+    if (ro) ro.observe(trackEl);
+
+    var dragPtr = null;
+    var dragStartX = 0;
+    var dragOriginX = 0;
+    var tracker = new VelocityTracker();
+
+    function onPointerDown(e) {
+      if (!draggable || e.button > 0) return;
+      var items = getItems();
+      var targetItem = e.target && e.target.closest ? e.target.closest(itemSelector) : null;
+      if (!targetItem || items.indexOf(targetItem) !== currentIdx) return;
+      dragPtr = e.pointerId;
+      dragStartX = e.clientX;
+      dragOriginX = pillX.x;
+      tracker.samples = [];
+      tracker.add(e.clientX);
+      if (trackEl.setPointerCapture) {
+        try { trackEl.setPointerCapture(e.pointerId); } catch (_) {}
+      }
+      lens.to(1, { duration: 0.2, bounce: 0.1 });
+    }
+
+    function onPointerMove(e) {
+      if (dragPtr == null || e.pointerId !== dragPtr) return;
+      tracker.add(e.clientX);
+      var items = getItems();
+      if (!items.length) return;
+      var minX = items[0].offsetLeft || 0;
+      var last = items[items.length - 1];
+      var maxX = Math.max(minX, (last.offsetLeft || 0) + (last.offsetWidth || 0) - pillW.x);
+      var raw = dragOriginX + (e.clientX - dragStartX);
+      var clamped = raw < minX
+        ? minX + rubberband(raw - minX, Math.max(24, trackEl.clientWidth || 120), 0.35)
+        : (raw > maxX
+          ? maxX + rubberband(raw - maxX, Math.max(24, trackEl.clientWidth || 120), 0.35)
+          : raw);
+      pillX.stop(); pillX.x = clamped; pillX.target = clamped;
+      render();
+    }
+
+    function onPointerUp(e) {
+      if (dragPtr == null || e.pointerId !== dragPtr) return;
+      dragPtr = null;
+      var vel = tracker.velocity();
+      var projectedCenter = project(pillX.x, vel, 0.992) + pillW.x * 0.5;
+      var items = getItems();
+      var bestIdx = currentIdx;
+      var bestDist = Infinity;
+      for (var i = 0; i < items.length; i++) {
+        var cx = (items[i].offsetLeft || 0) + (items[i].offsetWidth || 0) * 0.5;
+        var d = Math.abs(projectedCenter - cx);
+        if (d < bestDist) { bestDist = d; bestIdx = i; }
+      }
+      setActive(bestIdx, { velocity: vel });
+      if (bestIdx !== currentIdx && onSelect) onSelect(bestIdx, items[bestIdx]);
+    }
+
+    if (draggable) {
+      trackEl.addEventListener("pointerdown", onPointerDown);
+      trackEl.addEventListener("pointermove", onPointerMove);
+      trackEl.addEventListener("pointerup", onPointerUp);
+      trackEl.addEventListener("pointercancel", onPointerUp);
+    }
+
+    setActive(currentIdx, { jump: true });
+
+    return {
+      setActive: setActive,
+      measure: onResize,
+      destroy: function () {
+        if (ro) ro.disconnect();
+        if (draggable) {
+          trackEl.removeEventListener("pointerdown", onPointerDown);
+          trackEl.removeEventListener("pointermove", onPointerMove);
+          trackEl.removeEventListener("pointerup", onPointerUp);
+          trackEl.removeEventListener("pointercancel", onPointerUp);
+        }
+        pillX.stop(); pillW.stop(); lens.stop(); pop.stop();
+      }
     };
   }
 
@@ -1017,6 +1266,7 @@
     buildMaps: buildMaps,
     menuFrame: menuFrame,
     createMorph: createMorph,
+    createPillTrack: createPillTrack,
     spring: function (state, opts) { return new Spring(state, opts); },
     velocityTracker: function () { return new VelocityTracker(); },
     rubberband: rubberband,

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { describe, it, beforeEach, afterEach } from 'node:test'
 import { putRaw, request } from '../lib/api.js'
 import { createUploadTask } from '../lib/upload.js'
+import { createUploader } from '../lib/upload-queue.js'
 
 const MiB = 1024 * 1024
 
@@ -253,5 +254,82 @@ describe('createUploadTask stall recovery and retry budget', () => {
     await task.resume()
     assert.equal(task.state, 'done')
     assert.equal(seenEvents, 0, 'unsubscribed listener must not fire')
+  })
+
+  it('waits for online event when navigator.onLine is false instead of burning retries', async () => {
+    const origNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+    const origWindow = globalThis.window
+    const onlineListeners = new Set()
+    let online = false
+
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { get onLine() { return online } },
+    })
+    globalThis.window = {
+      addEventListener(type, fn) { if (type === 'online') onlineListeners.add(fn) },
+      removeEventListener(type, fn) { if (type === 'online') onlineListeners.delete(fn) },
+    }
+
+    try {
+      let puts = 0
+      const client = {
+        request: async () => { const e = new Error('404'); e.status = 404; throw e },
+        putRaw: async () => {
+          puts += 1
+          if (puts === 1) throw timeoutError()
+          return { node: { id: 'online-node', size: 3 } }
+        },
+      }
+      const task = createUploadTask({
+        file: new File([new Uint8Array(3)], 'offline.bin', { type: 'application/octet-stream' }),
+        api: client,
+        maxAttempts: 2,
+        retryBackoff: [5],
+      })
+      const run = task.start()
+      // Wait past backoff while still offline: must still be waiting, not failed.
+      await new Promise((r) => setTimeout(r, 25))
+      assert.equal(puts, 1)
+      assert.equal(onlineListeners.size, 1)
+
+      online = true
+      for (const fn of Array.from(onlineListeners)) {
+        onlineListeners.delete(fn)
+        fn()
+      }
+      await run
+      assert.equal(task.state, 'done')
+      assert.equal(puts, 2)
+    } finally {
+      if (origNavDesc) Object.defineProperty(globalThis, 'navigator', origNavDesc)
+      else delete globalThis.navigator
+      if (origWindow === undefined) delete globalThis.window
+      else globalThis.window = origWindow
+    }
+  })
+})
+
+describe('uploader hasActive', () => {
+  it('tracks active/pending uploads and clears on completion or retire', async () => {
+    let releasePut = null
+    const client = {
+      request: async () => { const e = new Error('404'); e.status = 404; throw e },
+      putRaw: () => new Promise((resolve) => { releasePut = resolve }),
+    }
+    const uploader = createUploader({ api: client, userId: 'u1' })
+    assert.equal(uploader.hasActive, false)
+
+    const task = uploader.enqueue(new File([new Uint8Array(5)], 'active.bin'), null)
+    assert.equal(uploader.hasActive, true)
+
+    while (!releasePut) await new Promise((r) => setTimeout(r, 5))
+    releasePut({ node: { id: 'n-act', size: 5 } })
+    await uploader.whenIdle()
+    assert.equal(task.state, 'done')
+    assert.equal(uploader.hasActive, false)
+
+    uploader.retire()
+    assert.equal(uploader.hasActive, false)
   })
 })

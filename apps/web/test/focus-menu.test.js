@@ -181,7 +181,7 @@ describe('openMenu focus lifecycle', () => {
     dom.window.listeners.get('scroll').forEach((handler) => handler({ type: 'scroll' }))
     assert.ok(dom.document.querySelector('.menu'), 'the menu survives a scroll')
     assert.equal(anchor.getAttribute('aria-expanded'), 'true')
-    assert.equal(menu.el.style.top, '128px')
+    assert.equal(menu.el.style.top, '100px')
     menu.close()
   })
 

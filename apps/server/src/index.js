@@ -132,6 +132,9 @@ async function runRetention() {
     if (summary.sessions || summary.orphanSessions) {
       console.log(`[retention] dropped ${summary.sessions} expired upload sessions, ${summary.orphanSessions} orphan directories`)
     }
+    if (summary.staleTempFiles > 0) {
+      console.log(`[retention] removed ${summary.staleTempFiles} stale temp file(s)`)
+    }
     // Archive downloads are reaped on the same clock. The summary carries plain
     // counts, so there is nothing to unwrap here.
     if (summary.archiveDownloads > 0) {

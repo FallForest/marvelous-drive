@@ -1,4 +1,4 @@
-import { db, nowIso } from '../db.js'
+import { db, nowIso, transaction } from '../db.js'
 import { userFromRequest } from '../auth.js'
 import { HttpError, sendBlob, sendJson } from '../http.js'
 import { backend } from '../storage/backend.js'
@@ -9,13 +9,15 @@ import {
 import { recordAudit } from '../ops/audit.js'
 import { folderCovers } from '../ops/folder-covers.js'
 import { acquireLock, activeLock, releaseLock } from '../ops/locks.js'
+import { assertWithinQuota } from '../ops/quota.js'
 import { removeFromIndex, renameInIndex } from '../ops/search-index.js'
 import { queueIndex as indexNode } from '../ops/index-jobs.js'
 import { dropVersions } from '../versions.js'
 import {
-  childrenCount, createNode, getNode, nodeJson, normalizeName, pathTo, requireNode,
+  childrenCount, createNode, getNode, isVisibleDescendant, nodeJson, normalizeName, pathTo, requireNode,
   restoreNode, subtreeIds, trashDuplicateNode, trashNode, uniqueName, updateNode, upsertFile,
 } from '../nodes.js'
+import { requireWorkspaceMember } from '../workspaces.js'
 
 /**
  * Node tree routes: listing, creation, rename/move, trash, restore, purge,
@@ -580,11 +582,99 @@ export function registerNodeRoutes(router) {
     sendJson(ctx.res, 200, payload)
   })
 
+  router.delete('/api/v1/trash', async (ctx) => {
+    const user = userFromRequest(ctx.req, ctx.url)
+    const workspace = ctx.url.searchParams.get('workspace') || null
+    let rows
+    if (workspace) {
+      const membership = requireWorkspaceMember(user.id, workspace)
+      rows = membership.role === 'admin'
+        ? db.prepare('SELECT id, blob_hash FROM nodes WHERE workspace_id=? AND deleted_at IS NOT NULL').all(workspace)
+        : db.prepare('SELECT id, blob_hash FROM nodes WHERE workspace_id=? AND user_id=? AND deleted_at IS NOT NULL').all(workspace, user.id)
+    } else {
+      rows = db.prepare('SELECT id, blob_hash FROM nodes WHERE user_id=? AND deleted_at IS NOT NULL').all(user.id)
+    }
+    if (!rows.length) {
+      sendJson(ctx.res, 200, { ok: true, purged: 0 })
+      return
+    }
+    const ids = rows.map((row) => row.id)
+    const blobHashes = rows.map((row) => row.blob_hash).filter(Boolean)
+    for (let i = 0; i < ids.length; i += 500) {
+      const chunk = ids.slice(i, i + 500)
+      const placeholders = chunk.map(() => '?').join(',')
+      await dropVersions(chunk)
+      db.prepare(`DELETE FROM nodes WHERE id IN (${placeholders})`).run(...chunk)
+    }
+    for (const hash of blobHashes) await releaseBlob(hash)
+    for (const id of ids) removeFromIndex(id)
+    recordAudit(user.id, 'empty-trash', { detail: ids.length + ' 项', ip: ctx.ip })
+    sendJson(ctx.res, 200, { ok: true, purged: ids.length })
+  })
+
+  router.post('/api/v1/trash/restore', async (ctx) => {
+    const user = userFromRequest(ctx.req, ctx.url)
+    const input = await ctx.json().catch(() => ({}))
+    const workspace = ctx.url.searchParams.get('workspace') || (input.workspaceId ? String(input.workspaceId) : null)
+    let rows
+    if (workspace) {
+      requireWorkspaceMember(user.id, workspace)
+      rows = db.prepare('SELECT id, parent_id, deleted_at, name FROM nodes WHERE workspace_id=? AND deleted_at IS NOT NULL').all(workspace)
+    } else {
+      rows = db.prepare('SELECT id, parent_id, deleted_at, name FROM nodes WHERE user_id=? AND deleted_at IS NOT NULL').all(user.id)
+    }
+    if (!rows.length) {
+      sendJson(ctx.res, 200, { ok: true, restored: 0, failed: 0, renamed: [] })
+      return
+    }
+    const byId = new Map(rows.map((row) => [row.id, row]))
+    const depthOf = (row) => {
+      let depth = 0
+      let cur = row.parent_id ? byId.get(row.parent_id) : null
+      const seen = new Set([row.id])
+      while (cur && !seen.has(cur.id) && depth < 256) {
+        seen.add(cur.id)
+        depth += 1
+        cur = cur.parent_id ? byId.get(cur.parent_id) : null
+      }
+      return depth
+    }
+    const ordered = rows
+      .map((row) => ({ row, depth: depthOf(row) }))
+      .sort((a, b) => (a.depth - b.depth) || String(a.row.deleted_at).localeCompare(String(b.row.deleted_at)) || a.row.id.localeCompare(b.row.id))
+      .map((entry) => entry.row)
+
+    let restored = 0
+    let failed = 0
+    const renamed = []
+    for (const row of ordered) {
+      const current = getNode(user.id, row.id)
+      if (!current || !current.deleted_at) continue
+      try {
+        const res = restoreNode(user.id, row.id)
+        for (const file of res.files) await indexNode(file)
+        restored += Number(res.restoredCount) || 1
+        if (res.root && res.root.name !== row.name) {
+          renamed.push({ from: row.name, to: res.root.name })
+        }
+      } catch {
+        failed += 1
+      }
+    }
+    if (restored > 0) recordAudit(user.id, 'restore-all', { detail: restored + ' 项', ip: ctx.ip })
+    sendJson(ctx.res, 200, { ok: true, restored, failed, renamed })
+  })
+
   router.post('/api/v1/nodes', async (ctx) => {
     const user = userFromRequest(ctx.req, ctx.url)
     const input = await ctx.json()
     const kind = input.kind === 'folder' ? 'folder' : 'file'
-    const row = createNode(user.id, { name: input.name, kind, parentId: input.parentId ?? null })
+    const row = createNode(user.id, {
+      name: input.name,
+      kind,
+      parentId: input.parentId ?? null,
+      workspaceId: input.workspaceId ? String(input.workspaceId) : null,
+    })
     sendJson(ctx.res, 201, { node: nodeJson(row) })
   })
 
@@ -677,23 +767,68 @@ export function registerNodeRoutes(router) {
   router.post('/api/v1/nodes/:id/copy', async (ctx) => {
     const user = userFromRequest(ctx.req, ctx.url)
     const source = requireNode(user.id, ctx.params.id)
+    if (source.deleted_at) ctx.fail(404, 'NOT_FOUND', 'File or folder was not found.')
     const input = await ctx.json().catch(() => ({}))
-    const targetParent = input.parentId !== undefined ? input.parentId : source.parent_id
-    const copyOne = (row, parentId, forcedName) => {
-      const name = forcedName ?? uniqueName(user.id, parentId, row.name)
-      const copy = createNode(user.id, {
-        name, kind: row.kind, parentId, mime: row.mime, size: row.size, blobHash: row.blob_hash,
-      })
-      if (row.blob_hash) retainBlob(row.blob_hash)
-      if (row.kind === 'folder') {
-        // Children keep their own names; only the copied root may be renamed.
-        for (const child of db.prepare('SELECT * FROM nodes WHERE parent_id=? AND deleted_at IS NULL ORDER BY name').all(row.id)) {
-          copyOne(child, copy.id)
+    const targetParent = input.parentId !== undefined ? (input.parentId || null) : source.parent_id
+    if (targetParent) {
+      const parent = requireNode(user.id, targetParent)
+      if (parent.deleted_at) ctx.fail(404, 'NOT_FOUND', 'Folder was not found.')
+      if (parent.kind !== 'folder') ctx.fail(400, 'NOT_FOLDER', 'The parent must be a folder.')
+      if (source.kind === 'folder') {
+        if (targetParent === source.id) ctx.fail(400, 'INVALID_PARENT', 'A folder cannot be copied into itself.')
+        if (isVisibleDescendant(user.id, targetParent, source.id)) {
+          ctx.fail(400, 'INVALID_PARENT', 'A folder cannot be copied inside one of its descendants.')
         }
       }
-      return copy
     }
-    const copy = copyOne(source, targetParent ?? null, input.name ? String(input.name) : undefined)
+    const targetWorkspace = targetParent
+      ? null
+      : (input.workspaceId ? String(input.workspaceId) : source.workspace_id)
+    if (targetWorkspace) requireWorkspaceMember(user.id, targetWorkspace)
+
+    const totalBytes = source.kind === 'file'
+      ? (source.size || 0)
+      : (db.prepare(`WITH RECURSIVE sub(id) AS (
+          SELECT id FROM nodes WHERE id=?
+          UNION ALL
+          SELECT n.id FROM nodes n JOIN sub s ON n.parent_id=s.id
+            WHERE n.workspace_id IS ? AND n.deleted_at IS NULL
+        ) SELECT COALESCE(SUM(n.size), 0) AS total FROM sub JOIN nodes n ON n.id=sub.id WHERE n.kind='file'`)
+          .get(source.id, source.workspace_id)?.total || 0)
+    assertWithinQuota(user.id, totalBytes)
+
+    const copiedFiles = []
+    const copy = transaction(() => {
+      const copyOne = (row, parentId, forcedName) => {
+        const ws = parentId ? null : targetWorkspace
+        const name = forcedName ?? uniqueName(user.id, parentId, row.name, {
+          keepExtension: row.kind === 'file',
+          workspaceId: ws,
+        })
+        const created = createNode(user.id, {
+          name,
+          kind: row.kind,
+          parentId,
+          mime: row.mime,
+          size: row.size,
+          blobHash: row.blob_hash,
+          workspaceId: ws,
+        })
+        if (row.blob_hash) retainBlob(row.blob_hash)
+        if (created.kind === 'file') copiedFiles.push(created)
+        if (row.kind === 'folder') {
+          // Children keep their own names; only the copied root may be renamed.
+          for (const child of db.prepare('SELECT * FROM nodes WHERE parent_id=? AND deleted_at IS NULL ORDER BY name').all(row.id)) {
+            copyOne(child, created.id)
+          }
+        }
+        return created
+      }
+      return copyOne(source, targetParent, input.name ? String(input.name) : undefined)
+    })
+
+    for (const file of copiedFiles) await indexNode(file)
+    recordAudit(user.id, 'copy', { nodeId: copy.id, detail: copy.name, ip: ctx.ip })
     sendJson(ctx.res, 201, { node: nodeJson(copy) })
   })
 

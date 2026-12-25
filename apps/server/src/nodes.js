@@ -3,6 +3,7 @@ import { fail } from './http.js'
 import { randomId } from './security.js'
 import { recordVersion } from './versions.js'
 import { resolveMime } from './mime.js'
+import { requireWorkspaceMember, workspaceFor } from './workspaces.js'
 
 /**
  * The node tree: folders and files, one tree per account.
@@ -89,15 +90,21 @@ export function requireFile(userId, id) {
  * own namespace, which is why restore passes the row's owner when a member
  * restores someone else's root node.
  */
-function nameClash(userId, parentId, name, exceptId) {
+function nameClash(userId, parentId, name, exceptId, workspaceId = null) {
+  if (!parentId && workspaceId) {
+    return db.prepare(`SELECT id FROM nodes n
+      WHERE parent_id IS NULL AND workspace_id=? AND name=? AND deleted_at IS NULL AND id<>?
+        AND EXISTS (SELECT 1 FROM memberships m WHERE m.user_id=? AND m.workspace_id=n.workspace_id)`)
+      .get(workspaceId, name, exceptId || '', userId) || null
+  }
   return db.prepare(`SELECT id FROM nodes n
     WHERE IFNULL(parent_id,'')=IFNULL(?,'') AND name=? AND deleted_at IS NULL AND id<>?
       AND (user_id=? OR (? IS NOT NULL AND EXISTS (SELECT 1 FROM memberships m WHERE m.user_id=? AND m.workspace_id=n.workspace_id)))`)
     .get(parentId ?? null, name, exceptId || '', userId, parentId ?? null, userId) || null
 }
 
-function assertNameFree(userId, parentId, name, exceptId) {
-  if (nameClash(userId, parentId, name, exceptId)) {
+function assertNameFree(userId, parentId, name, exceptId, workspaceId = null) {
+  if (nameClash(userId, parentId, name, exceptId, workspaceId)) {
     throw fail(409, 'CONFLICT', `"${name}" already exists in this folder.`)
   }
 }
@@ -112,27 +119,39 @@ export function subtreeIds(userId, id) {
   return rows.map((row) => row.id)
 }
 
-export function isDescendant(userId, candidateId, ancestorId) {
-  if (!candidateId) return false
-  return subtreeIds(userId, ancestorId).includes(candidateId)
+/** Checks if `candidateId` is inside `ancestorId`'s subtree across shared workspace visibility. */
+export function isVisibleDescendant(userId, candidateId, ancestorId) {
+  if (!candidateId || !ancestorId) return false
+  const rows = db.prepare(`WITH RECURSIVE sub(id) AS (
+      SELECT n.id FROM nodes n
+        WHERE n.id=? AND (n.user_id=? OR EXISTS (SELECT 1 FROM memberships m WHERE m.user_id=? AND m.workspace_id=n.workspace_id))
+      UNION
+      SELECT n.id FROM nodes n JOIN sub s ON n.parent_id=s.id
+        WHERE n.user_id=? OR EXISTS (SELECT 1 FROM memberships m WHERE m.user_id=? AND m.workspace_id=n.workspace_id)
+    ) SELECT id FROM sub`).all(ancestorId, userId, userId, userId, userId)
+  return rows.some((row) => row.id === candidateId)
 }
 
-export function createNode(userId, { name, kind = 'file', parentId = null, mime = null, size = 0, blobHash = null }) {
+export function createNode(userId, { name, kind = 'file', parentId = null, mime = null, size = 0, blobHash = null, workspaceId = null }) {
   const cleanName = normalizeName(name)
   if (kind !== 'file' && kind !== 'folder') throw fail(400, 'INVALID_INPUT', 'kind must be "file" or "folder".')
   if (parentId) requireFolder(userId, parentId)
-  assertNameFree(userId, parentId ?? null, cleanName)
+  let targetWorkspaceId
+  if (parentId) {
+    targetWorkspaceId = (getNode(userId, parentId) || {}).workspace_id
+  } else if (workspaceId) {
+    requireWorkspaceMember(userId, workspaceId)
+    targetWorkspaceId = workspaceId
+  } else {
+    targetWorkspaceId = (workspaceFor(userId) || {}).id
+  }
+  if (!targetWorkspaceId) throw fail(500, 'INTERNAL_ERROR', 'The account has no workspace.')
+  assertNameFree(userId, parentId ?? null, cleanName, '', parentId ? null : targetWorkspaceId)
   const timestamp = nowIso()
   const id = randomId()
-  // The workspace comes from the parent when there is one (so a member writing
-  // into a shared folder stays in that workspace), otherwise from the caller.
-  const workspaceId = parentId
-    ? (getNode(userId, parentId) || {}).workspace_id
-    : (db.prepare('SELECT workspace_id FROM memberships WHERE user_id=? LIMIT 1').get(userId) || {}).workspace_id
-  if (!workspaceId) throw fail(500, 'INTERNAL_ERROR', 'The account has no workspace.')
   db.prepare(`INSERT INTO nodes(id,user_id,workspace_id,parent_id,name,kind,size,mime,version,starred,blob_hash,created_at,updated_at)
               VALUES (?,?,?,?,?,?,?,?,1,0,?,?,?)`)
-    .run(id, userId, workspaceId, parentId ?? null, cleanName, kind, kind === 'folder' ? 0 : size, kind === 'folder' ? null : (mime || 'application/octet-stream'), blobHash, timestamp, timestamp)
+    .run(id, userId, targetWorkspaceId, parentId ?? null, cleanName, kind, kind === 'folder' ? 0 : size, kind === 'folder' ? null : (mime || 'application/octet-stream'), blobHash, timestamp, timestamp)
   return getNode(userId, id)
 }
 
@@ -159,7 +178,13 @@ export function normalizeConflictStrategy(value) {
  * find the owner's file of the same name, or the tree would grow two entries that
  * look identical in the UI.
  */
-export function findFileByName(userId, parentId, name) {
+export function findFileByName(userId, parentId, name, workspaceId = null) {
+  if (!parentId && workspaceId) {
+    return db.prepare(`SELECT n.* FROM nodes n
+      WHERE n.parent_id IS NULL AND n.workspace_id=? AND n.name=? AND n.kind='file' AND n.deleted_at IS NULL
+        AND EXISTS (SELECT 1 FROM memberships m WHERE m.user_id=? AND m.workspace_id=n.workspace_id)`)
+      .get(workspaceId, name, userId) || null
+  }
   return db.prepare(`SELECT n.* FROM nodes n
     WHERE IFNULL(n.parent_id,'')=IFNULL(?,'') AND n.name=? AND n.kind='file' AND n.deleted_at IS NULL
       AND (n.user_id=? OR (? IS NOT NULL AND EXISTS (SELECT 1 FROM memberships m WHERE m.user_id=? AND m.workspace_id=n.workspace_id)))`)
@@ -190,26 +215,27 @@ export function uploadConditions(input) {
  * A `skip` result carries no `previousBlob`: the caller still owns whatever
  * blob it prepared for this request and has to release it itself.
  */
-export function upsertFile(userId, { name, parentId = null, mime, size, blobHash, onConflict = 'overwrite', expectedVersion, expectedNodeId }) {
+export function upsertFile(userId, { name, parentId = null, mime, size, blobHash, onConflict = 'overwrite', expectedVersion, expectedNodeId, workspaceId = null }) {
   const strategy = normalizeConflictStrategy(onConflict)
   const cleanName = normalizeName(name)
   if (parentId) requireFolder(userId, parentId)
-  const existing = findFileByName(userId, parentId ?? null, cleanName)
+  const effectiveWs = parentId ? null : workspaceId
+  const existing = findFileByName(userId, parentId ?? null, cleanName, effectiveWs)
   if (strategy === 'overwrite' && expectedVersion !== undefined && (
     (existing ? existing.version : 0) !== expectedVersion || (expectedNodeId && existing?.id !== expectedNodeId)
   )) {
     throw fail(409, 'VERSION_CONFLICT', 'This file has changed since the upload was checked. Reload before uploading again.')
   }
   if (!existing) {
-    const row = createNode(userId, { name: cleanName, kind: 'file', parentId, mime, size, blobHash })
+    const row = createNode(userId, { name: cleanName, kind: 'file', parentId, mime, size, blobHash, workspaceId: effectiveWs })
     return { node: row, created: true, onConflict: strategy }
   }
   if (strategy === 'skip') {
     return { node: getNode(userId, existing.id), created: false, skipped: true, onConflict: strategy }
   }
   if (strategy === 'rename') {
-    const renamedName = uniqueName(userId, parentId ?? null, cleanName, { keepExtension: true })
-    const row = createNode(userId, { name: renamedName, kind: 'file', parentId, mime, size, blobHash })
+    const renamedName = uniqueName(userId, parentId ?? null, cleanName, { keepExtension: true, workspaceId: effectiveWs })
+    const row = createNode(userId, { name: renamedName, kind: 'file', parentId, mime, size, blobHash, workspaceId: effectiveWs })
     return { node: row, created: true, renamedFrom: cleanName, onConflict: strategy }
   }
   // Re-sending identical content is a no-op, not another history version.
@@ -236,7 +262,7 @@ export function updateNode(userId, id, { name, parentId, expectedVersion }) {
     if (nextParent === id) throw fail(400, 'INVALID_PARENT', 'A folder cannot be moved into itself.')
     if (nextParent) {
       requireFolder(userId, nextParent)
-      if (isDescendant(userId, nextParent, id)) throw fail(400, 'INVALID_PARENT', 'A folder cannot be moved inside one of its descendants.')
+      if (isVisibleDescendant(userId, nextParent, id)) throw fail(400, 'INVALID_PARENT', 'A folder cannot be moved inside one of its descendants.')
     }
   }
   if (nextName !== row.name || nextParent !== row.parent_id) {
@@ -352,7 +378,7 @@ export function restoreNode(userId, id) {
       RETURNING *`).all(id, row.workspace_id, groupValue, row.workspace_id, groupValue, timestamp)
     const root = db.prepare('UPDATE nodes SET deleted_at=NULL, trash_batch_id=NULL, name=?, version=version+1, updated_at=? WHERE id=? RETURNING *')
       .get(name, timestamp, id)
-    return { root, files: [root, ...descendants].filter((restored) => restored.kind === 'file') }
+    return { root, files: [root, ...descendants].filter((restored) => restored.kind === 'file'), restoredCount: 1 + descendants.length }
   })
 }
 
@@ -372,7 +398,7 @@ function splitExtension(name) {
  * instead of `x.txt (1)` — which is what a rename-on-conflict upload should
  * produce; the default form is kept for restore/copy callers.
  */
-export function uniqueName(userId, parentId, candidate, { keepExtension = false } = {}) {
+export function uniqueName(userId, parentId, candidate, { keepExtension = false, workspaceId = null } = {}) {
   const { stem, ext } = keepExtension ? splitExtension(candidate) : { stem: candidate, ext: '' }
   const base = stem.replace(/ \(\d+\)$/, '')
   let name = candidate
@@ -381,7 +407,7 @@ export function uniqueName(userId, parentId, candidate, { keepExtension = false 
   while (true) {
     // Same namespace as assertNameFree (and restore): a shared folder must not
     // grow two "x.txt".
-    if (!nameClash(userId, parentId, name)) return name
+    if (!nameClash(userId, parentId, name, '', parentId ? null : workspaceId)) return name
     const suffix = ` (${counter++})`
     name = base.slice(0, NAME_LIMIT - suffix.length - ext.length) + suffix + ext
   }

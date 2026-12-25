@@ -3,7 +3,7 @@
  * sliding capsule thumb, and tactile lens toggle switch.
  */
 
-import { Spring, rubberband, reducedMotion } from './spring.js';
+import { Spring, project, rubberband, reducedMotion } from './spring.js';
 
 export function bindPressable(el) {
   if (!el || typeof document === 'undefined' || !el.dataset || el.dataset.lgPress) return;
@@ -102,15 +102,23 @@ export function bindSegmented(el) {
   const prevIdx = key && segmentedState.has(key) ? segmentedState.get(key) : localIdx;
   if (key) segmentedState.set(key, localIdx);
 
-  const xSpring = new Spring({ value: 0 }, { duration: 0.36, bounce: 0.22 });
-  const wSpring = new Spring({ value: 32 }, { duration: 0.36, bounce: 0.18 });
+  const xSpring = new Spring({ value: 0 }, { duration: 0.45, bounce: 0.25 });
+  const wSpring = new Spring({ value: 32 }, { duration: 0.45, bounce: 0.25 });
+  const lensSpring = new Spring({ value: 0 }, { duration: 0.22, bounce: 0.1 });
+  const popSpring = new Spring({ value: 0 }, { duration: 0.22, bounce: 0.25 });
   const syncThumb = () => {
     if (!Number.isFinite(xSpring.x) || !Number.isFinite(wSpring.x)) return;
-    thumb.style.transform = 'translateX(' + (xSpring.x - 3).toFixed(2) + 'px)';
+    const popScale = 1 + 0.06 * popSpring.x;
+    thumb.style.transform = popSpring.x > 0.001
+      ? 'translateX(' + (xSpring.x - 3).toFixed(2) + 'px) scale(' + popScale.toFixed(4) + ')'
+      : 'translateX(' + (xSpring.x - 3).toFixed(2) + 'px)';
     thumb.style.width = Math.max(24, wSpring.x).toFixed(2) + 'px';
+    thumb.style.setProperty('--lg-lens', Math.max(0, Math.min(1, lensSpring.x)).toFixed(3));
   };
   xSpring.on(syncThumb);
   wSpring.on(syncThumb);
+  lensSpring.on(syncThumb);
+  popSpring.on(syncThumb);
 
   let mo = null;
   let ro = null;
@@ -130,7 +138,8 @@ export function bindSegmented(el) {
     if (prevIdx !== localIdx && !reducedMotion && from) {
       xSpring.snap(from.x);
       wSpring.snap(from.w);
-      xSpring.to(to.x);
+      lensSpring.to(1);
+      xSpring.to(to.x, { onDone: () => lensSpring.to(0, { duration: 0.26, bounce: 0 }) });
       wSpring.to(to.w);
     } else {
       xSpring.snap(to.x);
@@ -140,6 +149,18 @@ export function bindSegmented(el) {
   if (typeof requestAnimationFrame === 'function') requestAnimationFrame(mount);
   else mount();
 
+  const animateToIndex = (nextIdx, velocity) => {
+    const to = measure(nextIdx);
+    if (!to) return;
+    lensSpring.to(1);
+    popSpring.to(1, { onDone: () => popSpring.to(0, { duration: 0.28, bounce: 0.2 }) });
+    xSpring.to(to.x, {
+      velocity,
+      onDone: () => lensSpring.to(0, { duration: 0.26, bounce: 0 }),
+    });
+    wSpring.to(to.w);
+  };
+
   // Lifecycle 2: In-place selection change (aria-pressed mutation or click)
   const syncSelection = () => {
     if (!el.isConnected) { disconnect(); return; }
@@ -147,10 +168,7 @@ export function bindSegmented(el) {
     if (nextIdx === localIdx) return;
     localIdx = nextIdx;
     if (key) segmentedState.set(key, nextIdx);
-    const to = measure(nextIdx);
-    if (!to) return;
-    xSpring.to(to.x);
-    wSpring.to(to.w);
+    animateToIndex(nextIdx);
   };
   if (typeof MutationObserver === 'function') {
     mo = new MutationObserver(syncSelection);
@@ -186,11 +204,84 @@ export function bindSegmented(el) {
     ro.observe(el);
   }
 
-  el.addEventListener('pointerdown', () => el.classList.add('is-pressing'));
-  const clearPress = () => el.classList.remove('is-pressing');
+  let drag = null;
+  let suppressClick = false;
+  const samples = [];
+  const addSample = (x) => {
+    const t = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    samples.push({ t, x });
+    while (samples.length > 6 || (samples.length > 2 && t - samples[0].t > 100)) samples.shift();
+  };
+  const readVelocity = () => {
+    if (samples.length < 2) return 0;
+    const dt = (samples[samples.length - 1].t - samples[0].t) / 1000;
+    return dt > 0.004 ? (samples[samples.length - 1].x - samples[0].x) / dt : 0;
+  };
+  el.addEventListener('pointerdown', (e) => {
+    el.classList.add('is-pressing');
+    const activeBtn = buttons[localIdx];
+    if (e.button === 0 && activeBtn && (e.target === activeBtn || activeBtn.contains(e.target))) {
+      drag = { id: e.pointerId, startX: e.clientX, originX: xSpring.x, active: false };
+      samples.length = 0;
+      addSample(e.clientX);
+    }
+  });
+  el.addEventListener('pointermove', (e) => {
+    if (!drag || e.pointerId !== drag.id) return;
+    addSample(e.clientX);
+    if (!drag.active && Math.abs(e.clientX - drag.startX) < 5) return;
+    if (!drag.active) {
+      drag.active = true;
+      suppressClick = true;
+      try { el.setPointerCapture?.(e.pointerId); } catch { /* noop */ }
+      lensSpring.to(1);
+    }
+    const first = measure(0);
+    const last = measure(buttons.length - 1);
+    if (!first || !last) return;
+    const minX = first.x;
+    const maxX = Math.max(minX, last.x + last.w - wSpring.x);
+    const raw = drag.originX + (e.clientX - drag.startX);
+    const span = Math.max(24, el.clientWidth || 120);
+    const clamped = raw < minX
+      ? minX + rubberband(raw - minX, span, 0.35)
+      : (raw > maxX ? maxX + rubberband(raw - maxX, span, 0.35) : raw);
+    xSpring.snap(clamped);
+  });
+  const clearPress = (e) => {
+    el.classList.remove('is-pressing');
+    if (!drag || (e && e.pointerId !== drag.id)) return;
+    const wasActive = drag.active;
+    drag = null;
+    if (!wasActive) return;
+    const vel = readVelocity();
+    const projectedCenter = project(xSpring.x, vel, 0.992) + wSpring.x * 0.5;
+    let bestIdx = localIdx;
+    let bestDist = Infinity;
+    for (let i = 0; i < buttons.length; i += 1) {
+      const box = measure(i);
+      if (!box) continue;
+      const d = Math.abs(projectedCenter - (box.x + box.w * 0.5));
+      if (d < bestDist) { bestDist = d; bestIdx = i; }
+    }
+    if (bestIdx !== localIdx && buttons[bestIdx]) {
+      buttons[bestIdx].click();
+      animateToIndex(bestIdx, vel);
+    } else {
+      animateToIndex(localIdx, vel);
+    }
+    setTimeout(() => { suppressClick = false; }, 0);
+  };
+  el.addEventListener('click', (e) => {
+    if (suppressClick) { e.stopPropagation(); e.preventDefault(); }
+  }, true);
   el.addEventListener('pointerup', clearPress);
   el.addEventListener('pointercancel', clearPress);
-  el.addEventListener('pointerleave', clearPress);
+  el.addEventListener('pointerleave', (e) => {
+    el.classList.remove('is-pressing');
+    if (drag && !drag.active) drag = null;
+    else if (drag && drag.active) clearPress(e);
+  });
 }
 
 export function bindSwitch(el) {
@@ -260,4 +351,118 @@ export function bindSwitch(el) {
   el.addEventListener('pointerup', release);
   el.addEventListener('pointercancel', release);
   el.addEventListener('pointerleave', release);
+}
+
+/**
+ * Attaches an iOS 27 1:1 track-lens capsule thumb + rubberband stretch to
+ * `.lg-slider` wrapping `input.lg-slider-range`.
+ */
+export function bindSlider(wrap) {
+  if (!wrap || typeof document === 'undefined' || !wrap.dataset || wrap.dataset.lgSlider) return;
+  const input = wrap.querySelector('input.lg-slider-range');
+  if (!input) return;
+  wrap.dataset.lgSlider = '1';
+  wrap.classList.add('has-lens');
+
+  const track = document.createElement('span');
+  track.className = 'lg-slider-track';
+  track.setAttribute('aria-hidden', 'true');
+  const thumb = document.createElement('span');
+  thumb.className = 'lg-slider-thumb';
+  thumb.setAttribute('aria-hidden', 'true');
+  const lens = document.createElement('span');
+  lens.className = 'lg-slider-lens';
+  lens.setAttribute('aria-hidden', 'true');
+  thumb.appendChild(lens);
+
+  if (typeof wrap.insertBefore === 'function') {
+    wrap.insertBefore(track, input);
+    wrap.insertBefore(thumb, input);
+  } else {
+    wrap.appendChild(track);
+    wrap.appendChild(thumb);
+  }
+
+  const THUMB_W = 38;
+  const readRatio = () => {
+    const min = Number(input.min || 0);
+    const max = Number(input.max || 100);
+    const val = Number(input.value || 0);
+    return max > min ? Math.max(0, Math.min(1, (val - min) / (max - min))) : 0;
+  };
+
+  const posSpring = new Spring({ value: readRatio() }, { duration: 0.24, bounce: 0 });
+  const pressSpring = new Spring({ value: 0 }, { duration: 0.25, bounce: 0.2 });
+  const stretchSpring = new Spring({ value: 0 }, { duration: 0.35, bounce: 0.22 });
+
+  const sync = () => {
+    const fieldW = Math.max(THUMB_W + 4, wrap.offsetWidth || 200);
+    const r = Math.max(0, Math.min(1, posSpring.x));
+    const stretch = stretchSpring.x;
+    const travel = Math.max(1, fieldW - THUMB_W);
+    const thumbX = r * travel + stretch;
+    const centrePx = thumbX + THUMB_W / 2;
+    const pct = Math.min(100, Math.max(0, (centrePx / fieldW) * 100));
+    const fillBg = 'linear-gradient(to right,var(--accent) 0%,var(--accent) ' + pct.toFixed(2)
+      + '%,var(--surface-3) ' + pct.toFixed(2) + '%,var(--surface-3) 100%)';
+
+    track.style.background = fillBg;
+    if (Math.abs(stretch) > 0.1) {
+      track.style.transformOrigin = stretch < 0 ? '100% 50%' : '0% 50%';
+      track.style.transform = 'scaleX(' + (1 + Math.abs(stretch) / fieldW).toFixed(4) + ')';
+    } else {
+      track.style.transform = '';
+    }
+
+    const scale = 1 + pressSpring.x * 0.30;
+    thumb.style.transformOrigin = (r * 100).toFixed(1) + '% 50%';
+    thumb.style.transform = 'translate3d(' + thumbX.toFixed(2) + 'px,-50%,0) scale(' + scale.toFixed(4) + ')';
+    lens.style.width = fieldW.toFixed(0) + 'px';
+    lens.style.background = fillBg;
+    lens.style.left = (-thumbX + (THUMB_W / 2 - r * THUMB_W) * (1 - scale)).toFixed(2) + 'px';
+  };
+
+  posSpring.on(sync);
+  pressSpring.on(sync);
+  stretchSpring.on(sync);
+  sync();
+
+  if (typeof ResizeObserver === 'function') {
+    const ro = new ResizeObserver(() => {
+      if (!wrap.isConnected) { ro.disconnect(); return; }
+      sync();
+    });
+    ro.observe(wrap);
+  }
+
+  let pointer = null;
+  input.addEventListener('input', () => {
+    const next = readRatio();
+    if (pointer != null) posSpring.snap(next);
+    else posSpring.to(next);
+  });
+  input.addEventListener('pointerdown', (e) => {
+    pointer = e.pointerId;
+    wrap.classList.add('is-pressing');
+    pressSpring.to(1);
+  });
+  input.addEventListener('pointermove', (e) => {
+    if (e.pointerId !== pointer || !wrap.getBoundingClientRect) return;
+    const rect = wrap.getBoundingClientRect();
+    if (!rect.width) return;
+    const overLeft = rect.left - e.clientX;
+    const overRight = e.clientX - rect.right;
+    if (overLeft > 0) stretchSpring.snap(-rubberband(overLeft, 10, 0.55));
+    else if (overRight > 0) stretchSpring.snap(rubberband(overRight, 10, 0.55));
+    else if (stretchSpring.x !== 0) stretchSpring.snap(0);
+  });
+  const release = (e) => {
+    if (pointer == null || (e && e.pointerId != null && e.pointerId !== pointer)) return;
+    pointer = null;
+    wrap.classList.remove('is-pressing');
+    pressSpring.to(0);
+    stretchSpring.to(0);
+  };
+  input.addEventListener('pointerup', release);
+  input.addEventListener('pointercancel', release);
 }

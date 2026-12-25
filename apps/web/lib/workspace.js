@@ -18,7 +18,8 @@ import { request } from './api.js';
  * `onChanged` fires after a membership change so the shell can reload: adding a
  * member changes what the file list contains when a workspace scope is active.
  */
-export async function openWorkspacePanel({ onChanged, currentUserId } = {}) {
+export async function openWorkspacePanel({ onChanged, currentUserId, workspaceId } = {}) {
+  const wsQuery = workspaceId ? '?workspace=' + encodeURIComponent(workspaceId) : '';
   const body = h('div', { class: 'member-list', attrs: { 'aria-live': 'polite' } });
   const handle = drawer({
     title: '团队成员',
@@ -42,7 +43,7 @@ export async function openWorkspacePanel({ onChanged, currentUserId } = {}) {
   async function load() {
     let payload;
     try {
-      payload = await request('/workspace/members');
+      payload = await request('/workspace/members' + wsQuery);
     } catch (error) {
       body.replaceChildren(h('div', { class: 'empty' },
         raw(icon('user', 26)),
@@ -99,7 +100,7 @@ export async function openWorkspacePanel({ onChanged, currentUserId } = {}) {
     });
     if (!email) return;
     try {
-      await request('/workspace/members', { method: 'POST', body: { email } });
+      await request('/workspace/members' + wsQuery, { method: 'POST', body: { email } });
       toast('已添加 ' + email, { type: 'success' });
       await load();
       if (onChanged) onChanged();
@@ -117,7 +118,7 @@ export async function openWorkspacePanel({ onChanged, currentUserId } = {}) {
     });
     if (!yes) return;
     try {
-      await request('/workspace/members/' + member.id, { method: 'DELETE' });
+      await request('/workspace/members/' + member.id + wsQuery, { method: 'DELETE' });
       toast('已移除 ' + (member.name || member.email), { type: 'success' });
       await load();
       if (onChanged) onChanged();

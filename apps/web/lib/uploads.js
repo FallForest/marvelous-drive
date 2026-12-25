@@ -8,10 +8,11 @@
  * toasts around a batch.
  */
 
-import { h } from './dom.js';
+import { h, raw } from './dom.js';
 import { request } from './api.js';
 import { toast, openMenu, dialog } from './ui.js';
-import { bytes } from './format.js';
+import { bytes, icon } from './format.js';
+import { mountAllGlass } from '../ui/liquid-glass.js';
 import { pickDirectoryPlan, prepareFolderFiles, uploadPlan } from './folder-upload.js';
 import { sha256 } from './upload.js';
 import { store, session } from './session.js';
@@ -136,6 +137,12 @@ export function currentParentId() {
     return undefined;
   }
   return route.folderId || null;
+}
+
+function activeSharedWorkspaceId() {
+  const active = store.state.activeWorkspaceId || null;
+  const own = store.state.user?.workspace?.id || null;
+  return active && active !== own ? active : null;
 }
 
 /** The one cancellation shape every stage of a folder walk throws. */
@@ -876,7 +883,12 @@ async function mergeFolderPlan(uploader, planOrFactory, parentId) {
           // tree, and only a response naming the created node is accepted.
           const payload = await request('/nodes', {
             method: 'POST',
-            body: { name: cleanName, kind: 'folder', parentId: targetParent || undefined },
+            body: {
+              name: cleanName,
+              kind: 'folder',
+              parentId: targetParent || undefined,
+              ...(!targetParent && activeSharedWorkspaceId() ? { workspaceId: activeSharedWorkspaceId() } : {}),
+            },
             signal: prep.signal,
           });
           const created = payload && payload.node;
@@ -957,7 +969,8 @@ async function mergeFolderPlan(uploader, planOrFactory, parentId) {
         // fifth argument so this one file's abort is isolated — enqueueAndWait
         // implements that — while the row and its cancel keep owning the batch
         // until the finally below settles it.
-        return uploader.enqueueAndWait(file, targetParent, options.onConflict, options, prep.signal);
+        const wsId = !targetParent ? activeSharedWorkspaceId() : null;
+        return uploader.enqueueAndWait(file, targetParent, options.onConflict, { ...options, ...(wsId ? { workspaceId: wsId } : {}) }, prep.signal);
       },
     });
     if (isRetired(uploader)) {
@@ -1094,24 +1107,50 @@ function askConflictStrategy(count, folderMerge = false, options = {}) {
     };
     const name = 'mdrive-upload-conflict';
     const radios = CONFLICT_CHOICES.map((choice, index) => h('input', {
+      class: 'visually-hidden',
       attrs: { type: 'radio', name, value: choice.value, id: name + '-' + choice.value },
       checked: index === 0,
     }));
+    const choiceRows = CONFLICT_CHOICES.map((choice, index) => {
+      const row = h('label', {
+        class: 'ios-choice-row' + (index === 0 ? ' is-selected' : ''),
+        attrs: { for: name + '-' + choice.value },
+      },
+      radios[index],
+      h('span', { class: 'ios-choice-copy' },
+        h('b', { text: choice.label }),
+        h('small', { text: choice.hint }),
+      ),
+      h('span', { class: 'ios-choice-check', 'aria-hidden': 'true' }, raw(icon('check', 15))));
+      radios[index].addEventListener('change', () => {
+        choiceRows.forEach((r, idx) => r.classList.toggle('is-selected', idx === index));
+      });
+      return row;
+    });
     const body = h('div', { class: 'field' },
       h('p', { class: 'muted', text: folderMerge
         ? '文件夹中有 ' + count + ' 个同名文件内容不同或无法核对，请选择处理方式。内容未变的文件会自动跳过，云端独有文件会保留。'
         : '当前文件夹里已有 ' + count + ' 个同名的文件，请选择这次上传的处理方式。' }),
-      ...CONFLICT_CHOICES.map((choice, index) => h('label', { attrs: { for: name + '-' + choice.value, style: 'display:flex;gap:8px;align-items:flex-start;padding:4px 0' } },
-        radios[index],
-        h('span', {},
-          h('b', { text: choice.label }),
-          h('span', { class: 'muted', attrs: { style: 'display:block;font-size:11px' }, text: choice.hint })),
-      )),
+      h('div', { class: 'ios-choice-group', attrs: { role: 'radiogroup', 'aria-label': '同名文件处理方式' } }, ...choiceRows),
     );
-    const forAll = h('input', { attrs: { type: 'checkbox' }, checked: true });
-    body.appendChild(h('label', { attrs: { style: 'display:flex;gap:8px;align-items:center;margin-top:6px' } },
+    const forAll = h('input', { class: 'visually-hidden', attrs: { type: 'checkbox' }, checked: true });
+    const forAllSwitch = h('button', {
+      type: 'button',
+      class: 'lg-switch',
+      role: 'switch',
+      'aria-checked': 'true',
+      'aria-label': '对本批全部 ' + count + ' 个文件使用此选择',
+      on: {
+        click: () => {
+          forAll.checked = !forAll.checked;
+          forAllSwitch.setAttribute('aria-checked', forAll.checked ? 'true' : 'false');
+        },
+      },
+    });
+    body.appendChild(h('div', { class: 'ios-toggle-row' },
       forAll,
       h('span', { text: '对本批全部 ' + count + ' 个文件使用此选择' }),
+      forAllSwitch,
     ));
     const chosen = () => {
       // Read the option, not the reflection: a radio built with `attrs.value`
@@ -1138,6 +1177,7 @@ function askConflictStrategy(count, folderMerge = false, options = {}) {
         }),
       ],
     });
+    mountAllGlass(body);
     closeDialog = () => dlg.close();
     // An already-cancelled walk never gets to ask: resolve null and leave the
     // dialog unopened rather than flashing a question nobody is waiting for.
@@ -1201,7 +1241,8 @@ function startUpload(uploader, list, parentId, strategy, existing) {
   // Hand the whole list to the scheduler: it keeps UPLOAD_CONCURRENCY transfers
   // in flight and refills a slot as soon as one settles, so dropping 200 files
   // no longer means 200 parallel requests.
-  const tasks = uploader.enqueueAll(list, parentId, strategy);
+  const wsId = !parentId ? activeSharedWorkspaceId() : null;
+  const tasks = uploader.enqueueAll(list, parentId, strategy, wsId ? { workspaceId: wsId } : {});
   // A finished upload has no reason to keep a filesystem handle alive: the
   // entry is what the next page would offer to resume.
   for (const task of tasks) {

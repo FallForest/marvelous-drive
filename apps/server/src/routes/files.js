@@ -137,8 +137,8 @@ async function storeBody(req, limit) {
 }
 
 /** Bytes a same-named live file in the target folder already occupies. */
-function replacedBytesFor(userId, parentId, name) {
-  const row = findFileByName(userId, parentId, name)
+function replacedBytesFor(userId, parentId, name, workspaceId = null) {
+  const row = findFileByName(userId, parentId, name, workspaceId)
   return row ? row.size : 0
 }
 
@@ -173,6 +173,7 @@ export function registerFileRoutes(router) {
     const onConflict = normalizeConflictStrategy(input.onConflict)
     const name = normalizeName(input.name)
     const parentId = input.parentId ?? null
+    const workspaceId = !parentId && input.workspaceId ? String(input.workspaceId) : null
     if (input.size === undefined || input.size === null) ctx.fail(400, 'INVALID_INPUT', 'size is required for an instant upload.')
     const size = Number(input.size)
     if (!Number.isFinite(size) || size < 0) ctx.fail(400, 'INVALID_INPUT', 'size must be a non-negative number of bytes.')
@@ -184,7 +185,7 @@ export function registerFileRoutes(router) {
     const mime = resolveMime(name, input.mime)
     // `skip` must not touch the refcount at all: no node is created, so the
     // reference that retainBlob would add would never be released.
-    const existing = onConflict === 'skip' ? findFileByName(user.id, parentId, name) : null
+    const existing = onConflict === 'skip' ? findFileByName(user.id, parentId, name, workspaceId) : null
     if (existing) {
       sendJson(ctx.res, 200, { node: nodeJson(existing), skipped: true, deduplicated: true })
       return
@@ -194,10 +195,10 @@ export function registerFileRoutes(router) {
     if (!visibleStoredBlob(user.id, sha256)) {
       ctx.fail(404, 'BLOB_NOT_FOUND', 'These bytes are not stored yet; upload them normally.')
     }
-    assertWithinQuota(user.id, size, replacedBytesFor(user.id, parentId, name))
+    assertWithinQuota(user.id, size, replacedBytesFor(user.id, parentId, name, workspaceId))
     retainBlob(sha256)
     try {
-      const result = upsertFile(user.id, { name, parentId, mime, size, blobHash: sha256, onConflict, ...conditions })
+      const result = upsertFile(user.id, { name, parentId, mime, size, blobHash: sha256, onConflict, workspaceId, ...conditions })
       if (result.skipped) await releaseBlob(sha256)
       if (result.previousBlob) await releaseBlob(result.previousBlob)
       recordAudit(user.id, 'instant-upload', { nodeId: result.node.id, detail: name + ' · ' + size + 'B dedup', ip: ctx.ip })
@@ -221,6 +222,7 @@ export function registerFileRoutes(router) {
     const conditions = uploadConditions(Object.fromEntries(ctx.url.searchParams))
     const name = normalizeName(nameFromRequest(ctx.url, ctx.req))
     const parentId = ctx.url.searchParams.get('parentId') || null
+    const workspaceId = !parentId ? (ctx.url.searchParams.get('workspaceId') || null) : null
     // The name decides the type where the table knows it: a .heic from a phone
     // arrives with a generic content-type, and storing it as octet-stream costs
     // the file its icon and its chance of any preview.
@@ -229,7 +231,7 @@ export function registerFileRoutes(router) {
     // costs no disk I/O, and once against the bytes actually stored because a
     // chunked request has no Content-Length at all.
     const declared = Number(ctx.req.headers['content-length'] || 0)
-    if (declared > 0) assertWithinQuota(user.id, declared, replacedBytesFor(user.id, parentId, name))
+    if (declared > 0) assertWithinQuota(user.id, declared, replacedBytesFor(user.id, parentId, name, workspaceId))
     const blob = await storeBody(ctx.req, config.maxUploadBytes)
     const expected = String(ctx.req.headers['x-checksum-sha256'] || '').toLowerCase()
     if (expected && expected !== blob.sha256) {
@@ -237,14 +239,14 @@ export function registerFileRoutes(router) {
       ctx.fail(409, 'CHECKSUM_MISMATCH', 'The uploaded bytes do not match X-Checksum-Sha256.')
     }
     try {
-      assertWithinQuota(user.id, blob.size, replacedBytesFor(user.id, parentId, name))
+      assertWithinQuota(user.id, blob.size, replacedBytesFor(user.id, parentId, name, workspaceId))
     } catch (error) {
       await releaseBlob(blob.hash)
       throw error
     }
     let result
     try {
-      result = upsertFile(user.id, { name, parentId, mime, size: blob.size, blobHash: blob.hash, onConflict, ...conditions })
+      result = upsertFile(user.id, { name, parentId, mime, size: blob.size, blobHash: blob.hash, onConflict, workspaceId, ...conditions })
     } catch (error) {
       await releaseBlob(blob.hash)
       throw error

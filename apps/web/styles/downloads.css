@@ -30,7 +30,7 @@
   position:fixed;top:calc(var(--topbar-h) + 6px);right:16px;z-index:calc(var(--z-modal) + 1);
   width:min(432px,calc(100vw - 32px));max-height:min(62vh,460px);
   display:flex;flex-direction:column;
-  border-radius:var(--radius-lg);--lg-radius:var(--radius-lg);
+  border-radius:26px;--lg-radius:26px;
   overflow:hidden;
   animation:motion-rise-in var(--duration-base) var(--ease-spring-snappy) backwards;
 }

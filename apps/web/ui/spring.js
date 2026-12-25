@@ -24,6 +24,7 @@ export class Spring {
     this.listeners = [];
     this._raf = 0;
     this._last = 0;
+    this._done = null;
   }
 
   isRunning() {
@@ -40,12 +41,16 @@ export class Spring {
     this.v = 0;
     this.target = target;
     this._emit();
+    const cb = this._done;
+    this._done = null;
+    if (cb) cb();
     return this;
   }
 
   to(target, opts = {}) {
     this.target = target;
     if (opts.velocity != null) this.v = opts.velocity;
+    this._done = typeof opts.onDone === 'function' ? opts.onDone : null;
     if (opts.duration != null && opts.duration < 0.08) {
       return this.snap(target);
     }
@@ -64,6 +69,9 @@ export class Spring {
           this._emit();
           this._raf = 0;
           this._last = 0;
+          const cb = this._done;
+          this._done = null;
+          if (cb) cb();
           return;
         }
         inTick = true;
@@ -83,6 +91,9 @@ export class Spring {
           this._emit();
           this._raf = 0;
           this._last = 0;
+          const cb = this._done;
+          this._done = null;
+          if (cb) cb();
         } else {
           this._raf = requestAnimationFrame(tick);
         }

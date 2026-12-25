@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { LIMITS, assertLoginAllowed, recordLoginFailure, resetAll } from '../src/ops/rate-limit.js'
+import {
+  LIMITS,
+  assertLoginAllowed, recordLoginFailure, resetAll,
+  assertShareUnlockAllowed, recordShareUnlockFailure, resetShareUnlockFailures,
+} from '../src/ops/rate-limit.js'
 
 /** The throttling budget itself, exercised without HTTP. */
 
@@ -68,5 +72,23 @@ describe('login throttling', () => {
       await app.close()
       app.cleanup()
     }
+  })
+})
+
+describe('share unlock throttling', () => {
+  it('throttles per (ip, token) after ten wrong guesses and resets on success', () => {
+    resetAll()
+    for (let attempt = 1; attempt <= LIMITS.maxAttempts; attempt++) {
+      assert.doesNotThrow(() => assertShareUnlockAllowed('10.0.0.9', 'tok-a', fail))
+      recordShareUnlockFailure('10.0.0.9', 'tok-a')
+    }
+    let thrown = null
+    try { assertShareUnlockAllowed('10.0.0.9', 'tok-a', fail) } catch (error) { thrown = error }
+    assert.ok(thrown)
+    assert.equal(thrown.status, 429)
+    assert.equal(thrown.code, 'RATE_LIMITED')
+    assert.doesNotThrow(() => assertShareUnlockAllowed('10.0.0.9', 'tok-b', fail))
+    resetShareUnlockFailures('10.0.0.9', 'tok-a')
+    assert.doesNotThrow(() => assertShareUnlockAllowed('10.0.0.9', 'tok-a', fail))
   })
 })

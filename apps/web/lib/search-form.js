@@ -96,7 +96,7 @@ function renderDatePicker({ name, value, label }) {
     'aria-haspopup': 'dialog',
     'aria-expanded': 'false',
     'aria-label': label || '选择日期',
-  }, valSpan, raw(icon('clock', 14)));
+  }, valSpan);
 
   const wrap = h('div', { class: 'datepicker-wrap' }, hidden, trigger);
   Object.defineProperty(wrap, 'value', {
@@ -249,7 +249,7 @@ function renderDatePicker({ name, value, label }) {
     const winW = typeof window !== 'undefined' && window.innerWidth ? window.innerWidth : 1024;
     const winH = typeof window !== 'undefined' && window.innerHeight ? window.innerHeight : 768;
     const left = Math.max(8, Math.min(rect.left, winW - 280));
-    const top = rect.bottom + 290 > winH ? Math.max(8, rect.top - 290) : rect.bottom + 4;
+    const top = rect.top + 290 > winH ? Math.max(8, rect.bottom - 290) : Math.max(8, rect.top);
     if (popover.style) {
       popover.style.left = Math.round(left) + 'px';
       popover.style.top = Math.round(top) + 'px';

@@ -35,6 +35,22 @@ export function workspacesFor(userId) {
     WHERE m.user_id=? ORDER BY w.name`).all(userId)
 }
 
+/** Verifies that `userId` is a member of `workspaceId`, returning the membership row. */
+export function requireWorkspaceMember(userId, workspaceId) {
+  const row = db.prepare('SELECT workspace_id, user_id, role FROM memberships WHERE workspace_id=? AND user_id=?')
+    .get(workspaceId, userId)
+  if (!row) throw fail(403, 'FORBIDDEN', 'You are not a member of this workspace.')
+  return row
+}
+
+/** Returns `{ id, name, ownerId, role }` for `workspaceId` if `userId` is a member, else null. */
+export function workspaceById(userId, workspaceId) {
+  if (!workspaceId) return null
+  return db.prepare(`SELECT w.id, w.name, w.owner_id AS ownerId, m.role
+    FROM memberships m JOIN workspaces w ON w.id = m.workspace_id
+    WHERE m.workspace_id=? AND m.user_id=?`).get(workspaceId, userId) || null
+}
+
 /** Creates a workspace and makes `ownerId` its admin. */
 export function createWorkspace(ownerId, name) {
   const id = randomId()

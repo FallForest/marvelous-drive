@@ -10,9 +10,12 @@
 
 import { h, raw } from './dom.js';
 import { icon, relativeTime } from './format.js';
-import { api, request, requestArchive, getToken, clearToken, archiveDownloadUrl, isIOSOrIPadOS } from './api.js';
+import { api, request, requestArchive, getToken, setToken, clearToken, archiveDownloadUrl, isIOSOrIPadOS } from './api.js';
 import { toast, dialog, promptDialog, confirmDialog, copyText, drawer, openMenu } from './ui.js';
-import { beginInlineRename, toggleStar, renameNode, moveNode, createFolder, deleteNode, restoreNode, purgeNode } from './files.js';
+import {
+  beginInlineRename, toggleStar, renameNode, moveNode, createFolder, deleteNode, restoreNode, purgeNode,
+  copyNode, emptyTrash, restoreAllTrash,
+} from './files.js';
 import { openPreview, showDetails } from './preview.js';
 import { openShareDialog } from './share.js';
 import { shareAbsoluteUrl, shareAvailability, shareSettingsLine } from './share-edit.js';
@@ -34,6 +37,18 @@ export function lookupNode(id) {
   if (session.index.byId.has(id)) return session.index.byId.get(id);
   const found = (store.state.searchResults || []).find((node) => node.id === id);
   return found || null;
+}
+
+function activeWorkspace() {
+  const list = Array.isArray(store.state.workspaces) ? store.state.workspaces : [];
+  const activeId = store.state.activeWorkspaceId;
+  return list.find((ws) => ws.id === activeId) || store.state.user?.workspace || null;
+}
+
+function activeSharedWorkspaceId() {
+  const active = store.state.activeWorkspaceId || null;
+  const own = store.state.user?.workspace?.id || null;
+  return active && active !== own ? active : null;
 }
 
 /** Escapes an id for use inside a querySelector attribute match. */
@@ -499,6 +514,70 @@ export async function moveItems(ids, target) {
 
 export async function startMove(node) {
   return moveSelection([node]);
+}
+
+export async function copySelection(nodes) {
+  const list = (nodes && nodes.length ? nodes : Array.from(store.state.selection).map(lookupNode).filter(Boolean))
+    .filter((node) => node.kind);
+  if (!list.length) return;
+  const rootLabel = activeWorkspace()?.name || '我的云盘';
+  const target = await chooseFolder({
+    index: session.index,
+    nodes: list,
+    mode: 'copy',
+    title: list.length > 1 ? '复制 ' + list.length + ' 项到…' : '复制到…',
+    confirmLabel: '复制',
+    rootLabel,
+  });
+  if (target === undefined) return;
+  const destination = target || null;
+  const roots = moveRoots(list.map((node) => node.id), session.index)
+    .map(lookupNode)
+    .filter(Boolean);
+  const wsId = destination ? null : activeSharedWorkspaceId();
+  let copied = 0;
+  let failed = 0;
+  const errors = [];
+  for (const node of roots) {
+    try {
+      await copyNode(node, { parentId: destination, workspaceId: wsId });
+      copied += 1;
+    } catch (error) {
+      failed += 1;
+      errors.push(node.name + '：' + ((error && error.message) || '复制失败'));
+    }
+  }
+  const folder = destination ? session.index.byId.get(destination) : null;
+  const where = folder ? folder.name : rootLabel;
+  if (copied && !failed) {
+    toast(copied === 1 ? '已复制到“' + where + '”。' : '已复制 ' + copied + ' 项到“' + where + '”。', { type: 'success' });
+  } else {
+    toast((copied ? '已复制 ' + copied + ' 项，' + failed + ' 项失败' : '复制失败 ' + failed + ' 项') + '。', {
+      type: 'warning',
+      detail: errors.length ? errors.slice(0, 3).join('；') : undefined,
+    });
+  }
+  if (copied) {
+    if (folder) store.state.expanded.add(folder.id);
+    await runtime.refreshData();
+  }
+}
+
+export async function startCopy(node) {
+  return copySelection([node]);
+}
+
+export async function startDuplicate(node) {
+  if (!node) return;
+  const parentId = node.parentId ?? null;
+  const workspaceId = parentId ? null : activeSharedWorkspaceId();
+  try {
+    const copy = await copyNode(node, { parentId, workspaceId });
+    toast('已创建副本：' + copy.name, { type: 'success' });
+    await runtime.refreshData();
+  } catch (error) {
+    toast((error && error.message) || '创建副本失败。', { type: 'error' });
+  }
 }
 
 export async function startDelete(node) {
@@ -1041,12 +1120,59 @@ export async function startNewFolder(parentId) {
   const name = await promptDialog({ title: '新建文件夹', label: '文件夹名', value: '新建文件夹', confirmLabel: '创建' });
   if (!name) return;
   try {
-    await createFolder(parentId, name);
+    await createFolder(parentId, name, parentId ? null : activeSharedWorkspaceId());
     toast('已创建文件夹 ' + name, { type: 'success' });
     if (parentId) store.state.expanded.add(parentId);
     await runtime.refreshData();
   } catch (error) {
     toast((error && error.message) || '创建文件夹失败。', { type: 'error' });
+  }
+}
+
+export async function startEmptyTrash() {
+  const yes = await confirmDialog({
+    title: '清空回收站',
+    description: '回收站中的所有文件和文件夹都将被永久删除，无法恢复。',
+    confirmLabel: '清空回收站',
+    danger: true,
+  });
+  if (!yes) return;
+  try {
+    const res = await emptyTrash(activeSharedWorkspaceId());
+    store.state.selection = new Set();
+    store.state.anchorId = null;
+    runtime.paintSelection();
+    toast(res && res.purged ? '已清空回收站（共 ' + res.purged + ' 项）。' : '回收站已是空的。', { type: 'success' });
+    await runtime.refreshData();
+  } catch (error) {
+    toast((error && error.message) || '清空回收站失败。', { type: 'error' });
+  }
+}
+
+export async function startRestoreAllTrash() {
+  const yes = await confirmDialog({
+    title: '全部还原',
+    description: '将回收站中的所有项目还原到原位置（如有同名项目将自动重命名）。',
+    confirmLabel: '全部还原',
+  });
+  if (!yes) return;
+  try {
+    const res = await restoreAllTrash(activeSharedWorkspaceId());
+    store.state.selection = new Set();
+    store.state.anchorId = null;
+    runtime.paintSelection();
+    const restored = Number(res && res.restored) || 0;
+    const failed = Number(res && res.failed) || 0;
+    if (!restored && !failed) {
+      toast('回收站中没有可还原的项目。', { type: 'info' });
+    } else if (failed) {
+      toast('已还原 ' + restored + ' 项，' + failed + ' 项还原失败。', { type: 'warning' });
+    } else {
+      toast('已还原全部 ' + restored + ' 项。', { type: 'success' });
+    }
+    await runtime.refreshData();
+  } catch (error) {
+    toast((error && error.message) || '全部还原失败。', { type: 'error' });
   }
 }
 
@@ -1258,6 +1384,8 @@ async function openActivityLog() {
   const LABEL = {
     upload: '上传', 'instant-upload': '秒传', overwrite: '覆盖', rename: '重命名',
     move: '移动', copy: '复制', trash: '移到回收站', restore: '还原', purge: '永久删除',
+    'empty-trash': '清空回收站', 'restore-all': '全部还原',
+    'password-change': '修改密码', 'profile-update': '更新资料', 'sessions-revoke': '退出其他设备',
     star: '星标', 'share-create': '创建分享', 'share-revoke': '撤销分享',
     'version-restore': '恢复版本', archive: '打包下载',
   };
@@ -1284,8 +1412,152 @@ async function openActivityLog() {
 function openTeam() {
   openWorkspacePanel({
     currentUserId: store.state.user ? store.state.user.id : null,
-    onChanged: () => runtime.refreshData(),
+    workspaceId: activeSharedWorkspaceId(),
+    onChanged: async () => {
+      await runtime.refreshWorkspaces();
+      await runtime.refreshData();
+    },
   });
+}
+
+export function openWorkspaceMenu(anchor) {
+  const list = Array.isArray(store.state.workspaces) && store.state.workspaces.length
+    ? store.state.workspaces
+    : (store.state.user?.workspace ? [store.state.user.workspace] : []);
+  const currentId = store.state.activeWorkspaceId || list[0]?.id || null;
+  const items = list.map((ws) => {
+    const isActive = ws.id === currentId;
+    const roleLabel = ws.ownerId === store.state.user?.id ? '个人空间' : (ws.role === 'admin' ? '共享 · 管理员' : '共享 · 成员');
+    return {
+      label: ws.name + '（' + roleLabel + '）',
+      icon: isActive ? 'check' : 'blank',
+      onSelect: () => {
+        if (ws.id !== currentId) runtime.switchWorkspace(ws.id);
+      },
+    };
+  });
+  if (items.length) items.push({ separator: true });
+  items.push({ label: '团队与成员…', icon: 'user', onSelect: () => openTeam() });
+  openMenu({ anchor, align: 'start', items });
+}
+
+async function openEditProfileDialog() {
+  const current = store.state.user?.name || '';
+  const name = await promptDialog({
+    title: '修改显示名称',
+    label: '显示名称',
+    value: current,
+    confirmLabel: '保存',
+  });
+  if (!name || name === current) return;
+  try {
+    const payload = await api.patch('/me', { name });
+    if (payload && payload.user) store.state.user = payload.user;
+    await runtime.refreshWorkspaces();
+    runtime.renderShell();
+    toast('显示名称已更新。', { type: 'success' });
+  } catch (error) {
+    toast((error && error.message) || '更新失败。', { type: 'error' });
+  }
+}
+
+function openChangePasswordDialog() {
+  const currentInput = h('input', {
+    class: 'input',
+    attrs: { id: 'pw-current', type: 'password', autocomplete: 'current-password', placeholder: '输入当前密码' },
+  });
+  const nextInput = h('input', {
+    class: 'input',
+    attrs: { id: 'pw-next', type: 'password', autocomplete: 'new-password', placeholder: '至少 8 位新密码' },
+  });
+  const confirmInput = h('input', {
+    class: 'input',
+    attrs: { id: 'pw-confirm', type: 'password', autocomplete: 'new-password', placeholder: '再次输入新密码' },
+  });
+  const errorEl = h('p', { class: 'field-error', attrs: { role: 'alert', hidden: 'hidden' } });
+  const setErr = (msg) => {
+    if (!msg) { errorEl.setAttribute('hidden', 'hidden'); errorEl.textContent = ''; return; }
+    errorEl.textContent = msg;
+    errorEl.removeAttribute('hidden');
+  };
+  let submitBtn = null;
+  let busy = false;
+  const body = h('form', {
+    class: 'stack',
+    attrs: { novalidate: 'novalidate' },
+    on: { submit: (e) => { e.preventDefault(); submitBtn?.click(); } },
+  },
+    errorEl,
+    h('div', { class: 'field' }, h('label', { attrs: { for: 'pw-current' }, text: '当前密码' }), currentInput),
+    h('div', { class: 'field' }, h('label', { attrs: { for: 'pw-next' }, text: '新密码（至少 8 位）' }), nextInput),
+    h('div', { class: 'field' }, h('label', { attrs: { for: 'pw-confirm' }, text: '确认新密码' }), confirmInput),
+  );
+  dialog({
+    title: '修改密码',
+    description: '修改密码后，其他设备上的登录会话将自动失效。',
+    body,
+    footer: (dlg) => {
+      submitBtn = h('button', {
+        class: 'btn btn-primary',
+        attrs: { type: 'button' },
+        text: '保存新密码',
+        on: {
+          click: async () => {
+            if (busy) return;
+            const currentPassword = currentInput.value;
+            const newPassword = nextInput.value;
+            const confirmPassword = confirmInput.value;
+            setErr('');
+            if (!currentPassword) { setErr('请输入当前密码。'); currentInput.focus(); return; }
+            if (newPassword.length < 8 || newPassword.length > 200) {
+              setErr('新密码长度需在 8 到 200 个字符之间。'); nextInput.focus(); return;
+            }
+            if (newPassword !== confirmPassword) {
+              setErr('两次输入的新密码不一致。'); confirmInput.focus(); return;
+            }
+            busy = true;
+            submitBtn.disabled = true;
+            try {
+              const payload = await api.post('/me/password', { currentPassword, newPassword });
+              if (payload && payload.token) setToken(payload.token);
+              if (payload && payload.user) store.state.user = payload.user;
+              toast('密码已更新，其他设备的登录会话已退出。', { type: 'success' });
+              dlg.close();
+            } catch (error) {
+              setErr((error && error.message) || '修改密码失败。');
+            } finally {
+              busy = false;
+              if (submitBtn.isConnected) submitBtn.disabled = false;
+            }
+          },
+        },
+      });
+      return [
+        h('button', { class: 'btn', attrs: { type: 'button' }, text: '取消', on: { click: () => dlg.close() } }),
+        h('span', { class: 'push' }),
+        submitBtn,
+      ];
+    },
+  });
+  requestAnimationFrame(() => currentInput.focus());
+}
+
+async function revokeOtherSessions() {
+  const yes = await confirmDialog({
+    title: '退出其他设备',
+    description: '将使当前账号在其他浏览器或设备上的所有登录令牌立即失效，当前会话保持登录。',
+    confirmLabel: '退出其他设备',
+    danger: true,
+  });
+  if (!yes) return;
+  try {
+    const payload = await api.post('/me/sessions/revoke', {});
+    if (payload && payload.token) setToken(payload.token);
+    if (payload && payload.user) store.state.user = payload.user;
+    toast('已退出其他所有设备的登录会话。', { type: 'success' });
+  } catch (error) {
+    toast((error && error.message) || '操作失败。', { type: 'error' });
+  }
 }
 
 /** Opens the duplicate report; the list behind it refreshes after any trash. */
@@ -1323,6 +1595,9 @@ export function openSettings() {
   openSettingsDialog({
     user: store.state.user || null,
     onSaveTransfer: (settings, openedUserId) => runtime.saveTransferSettings(settings, openedUserId),
+    onEditProfile: () => openEditProfileDialog(),
+    onChangePassword: () => openChangePasswordDialog(),
+    onRevokeSessions: () => revokeOtherSessions(),
     onOpenTeam: () => openTeam(),
     onOpenActivity: () => openActivityLog(),
     onOpenDuplicates: () => openDuplicates(),

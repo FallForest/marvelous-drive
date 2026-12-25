@@ -2,6 +2,7 @@ import { db, nowIso } from '../db.js'
 import { userFromRequest } from '../auth.js'
 import { HttpError, fail, sendBlob, sendJson } from '../http.js'
 import { passwordHash, passwordMatches, randomId, randomToken } from '../security.js'
+import { assertShareUnlockAllowed, recordShareUnlockFailure, resetShareUnlockFailures } from '../ops/rate-limit.js'
 import { backend } from '../storage/backend.js'
 import { releaseBlob } from '../storage/blobs.js'
 import { requireNode } from '../nodes.js'
@@ -154,8 +155,15 @@ async function unlockShare(ctx) {
   const row = resolveShare(ctx.params.token)
   if (row.password_hash) {
     const supplied = ctx.url.searchParams.get('password') || ctx.req.headers['x-share-password'] || ''
-    const ok = supplied ? await passwordMatches(String(supplied), row.password_hash) : false
-    if (!ok) throw fail(401, 'SHARE_LOCKED', 'This link is password protected.')
+    if (!supplied) throw fail(401, 'SHARE_LOCKED', 'This link is password protected.')
+    const ip = ctx.ip || 'unknown'
+    assertShareUnlockAllowed(ip, row.token, fail)
+    const ok = await passwordMatches(String(supplied), row.password_hash)
+    if (!ok) {
+      recordShareUnlockFailure(ip, row.token)
+      throw fail(401, 'SHARE_LOCKED', 'This link is password protected.')
+    }
+    resetShareUnlockFailures(ip, row.token)
     // Hashing is the only await in this gate, and the owner can rotate the
     // password while it runs. The check above proved the *old* hash, so re-read
     // once it resolves: a rotated hash must refuse here instead of carrying
@@ -691,8 +699,9 @@ export function registerShareRoutes(router) {
     const row = await unlockShare(ctx)
     if (row.permission !== 'downloader') throw fail(403, 'FORBIDDEN', 'This link does not allow downloads.')
     if (row.kind !== 'file' || !row.blob_hash) throw fail(404, 'NOT_FOUND', 'File was not found.')
+    const forceOctet = ctx.url.searchParams.get('octet') === '1'
     await sendBlob(ctx.req, ctx.res, backend, row.blob_hash, {
-      mime: resolveMime(row.name, row.mime),
+      mime: forceOctet ? 'application/octet-stream' : resolveMime(row.name, row.mime),
       download: true,
       filename: row.name,
       // The budget is claimed at the headers, and so is the re-authorization:
@@ -833,8 +842,9 @@ export function registerShareRoutes(router) {
     const node = shareNodeOf(row, ctx.params.nodeId)
     if (node.kind !== 'file' || !node.blob_hash) throw fail(404, 'NOT_FOUND', 'File was not found.')
     const inline = row.permission !== 'downloader' || ctx.url.searchParams.get('inline') === '1'
+    const forceOctet = !inline && ctx.url.searchParams.get('octet') === '1'
     await sendBlob(ctx.req, ctx.res, backend, node.blob_hash, {
-      mime: resolveMime(node.name, node.mime),
+      mime: forceOctet ? 'application/octet-stream' : resolveMime(node.name, node.mime),
       download: !inline,
       filename: node.name,
       headers: inline ? INLINE_HEADERS : {},

@@ -18,6 +18,10 @@
   display:flex;align-items:center;flex-wrap:wrap;gap:inherit;
   width:100%;min-width:0;
 }
+.toolbar-default > .btn{height:36px}
+.toolbar-default > .icon-btn{width:36px;height:36px}
+.toolbar-default > .segmented{height:36px}
+.toolbar-default > .segmented button{height:30px}
 .toolbar-default > *{pointer-events:auto}
 .selection-slot{position:absolute;inset:0 16px;pointer-events:none;display:flex;align-items:center}
 .sel-bar{
@@ -89,7 +93,7 @@
 .list-body{
   display:flex;flex-direction:column;gap:0;
   background:var(--surface);
-  border-radius:var(--radius-lg);
+  border-radius:26px;
   border:.5px solid var(--border-soft);
   overflow:hidden;
 }
@@ -106,8 +110,11 @@
 }
 /* iOS inset hairline separator starting at the name column, omitted on last row */
 .frow + .frow::after{
-  content:"";position:absolute;top:0;left:58px;right:14px;height:.5px;
+  content:"";position:absolute;top:0;left:85px;right:14px;height:1px;
   background:var(--border);pointer-events:none;
+}
+@media (min-resolution:2dppx){
+  .frow + .frow::after{height:.5px}
 }
 .frow:hover{background:var(--hover)}
 .frow.is-folder:hover .name{color:var(--accent)}
@@ -119,7 +126,8 @@
 }
 .frow.is-folder:hover .open-hint,.frow.is-folder[data-selected="true"] .open-hint{opacity:1;transform:none}
 .frow:active{background:var(--active);transform:scale(.997);transition-duration:var(--duration-instant)}
-.frow[data-selected="true"]{background:var(--accent-soft);color:var(--text)}
+.frow[data-selected="true"]{background:rgba(255,255,255,.11);color:var(--text)}
+:root[data-theme="light"] .frow[data-selected="true"]{background:rgba(0,0,0,.06)}
 .frow[data-selected="true"] .name{color:var(--text)}
 .frow.is-dragover{background:var(--accent-soft);box-shadow:inset 0 0 0 1.5px var(--accent)}
 .is-drop-target{background:var(--accent-soft);box-shadow:inset 0 0 0 1.5px var(--accent);color:var(--accent)}
@@ -166,8 +174,8 @@ body.is-moving .frow,body.is-moving .gcard{cursor:grabbing}
 .frow .name{font-size:var(--fs-sm);font-weight:500;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .frow .name-input{
   height:26px;width:100%;min-width:60px;padding:0 8px;font-size:var(--fs-sm);
-  background:var(--surface-2);border:1px solid var(--accent);border-radius:var(--radius-xs);
-  color:var(--text);outline:none;box-shadow:0 0 0 2px var(--accent-soft);
+  background:var(--active);border:0;border-radius:var(--radius-xs);
+  color:var(--text);outline:none;box-shadow:inset 0 0 0 1px rgba(255,255,255,.12);
 }
 .frow .meta{font-size:var(--fs-xs);color:var(--text-secondary);font-variant-numeric:tabular-nums;white-space:nowrap}
 .frow .meta.num{justify-self:end;min-width:52px;text-align:right}
@@ -217,7 +225,12 @@ body.is-moving .frow,body.is-moving .gcard{cursor:grabbing}
 .gcard .thumb img,.gcard .thumb svg{transition:transform var(--duration-base) var(--ease-spring-snappy)}
 .gcard:hover .thumb img{transform:scale(1.03)}
 .gcard .gactions{transition:opacity var(--duration-fast) var(--ease-standard)}
-.gcard[data-selected="true"]{border-color:var(--accent);background:var(--accent-soft)}
+.gcard[data-selected="true"]{border-color:rgba(255,255,255,.22);background:rgba(255,255,255,.11)}
+:root[data-theme="light"] .gcard[data-selected="true"]{border-color:rgba(0,0,0,.16);background:rgba(0,0,0,.06)}
+@media (prefers-color-scheme:light){
+  :root:not([data-theme="dark"]) .frow[data-selected="true"]{background:rgba(0,0,0,.06)}
+  :root:not([data-theme="dark"]) .gcard[data-selected="true"]{border-color:rgba(0,0,0,.16);background:rgba(0,0,0,.06)}
+}
 .gcard .thumb{
   height:92px;border-radius:var(--radius-sm);background:var(--surface-2);
   display:grid;place-items:center;overflow:hidden;color:var(--text-muted);
@@ -430,7 +443,7 @@ body.is-moving .frow,body.is-moving .gcard{cursor:grabbing}
   position:fixed;right:16px;bottom:34px;z-index:calc(var(--z-panel) + 1);
   width:min(432px,calc(100vw - 32px));
   display:flex;flex-direction:column;
-  border-radius:var(--radius-lg);--lg-radius:var(--radius-lg);
+  border-radius:26px;--lg-radius:26px;
   overflow:hidden;
   animation:motion-rise-in var(--duration-base) var(--ease-spring-snappy) backwards;
 }

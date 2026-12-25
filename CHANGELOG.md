@@ -6,6 +6,25 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.33.0] - 2026-12-25
+
+### Added
+
+- **P0 account, workspace, node, and trash capabilities** (`apps/server/src/`, `apps/web/lib/`, `apps/web/ui/settings.js`, `apps/server/test/p0-features.test.js`, `apps/web/test/p0-features.test.js`).
+  Added multi-workspace switcher in the sidebar, file/folder copy & duplicate, trash empty & restore-all, account profile display name editing, password change, other-session revocation, media preview tickets, and octet-stream share handling (`share-octet.test.js`).
+- **Desktop collapsible sidebar & floating top navigation capsule** (`apps/web/app.js`, `apps/web/lib/sidebar.js`, `apps/web/lib/runtime.js`, `apps/web/ui/chrome.js`, `apps/web/styles/navigation.css`).
+  Added persisted desktop sidebar collapse/expand with a centered `44px` `.top-nav-capsule.lg-glass` (`[显示边栏] | 云盘 星标 分享 回收站`) matching `.crumbs-pill` and `.top-actions` height.
+
+### Changed
+
+- **Strict iOS 26/27 Liquid Glass compliance across shell, overlays, and P0 surfaces** (`apps/web/vendor/liquid-glass/`, `apps/web/ui/`, `apps/web/lib/`, `apps/web/styles/`).
+  Synced vendored Liquid Glass assets (`createMorph`, `createPillTrack`, GPU-fallback `.lg-popover`, `Spring.stop()/onDone`); flattened button hierarchy removing vertical gradients and 3D bevels; switched row/card selection to neutral frost tint with `1px`/`0.5px@2dppx` hairlines and `85px` desktop file-row divider inset; upgraded in-place `UIMenu`, compact `DatePicker`, mobile floating bottom sheets (`38px` radius + `.dialog-grabber`), borderless translucent `.ws-switcher`, flat semantic danger `清空回收站`, Settings `显示名称` right-aligned value accessory, `修改密码` dialog button ordering, Duplicates `.lg-squircle` accordion, 4-spring `bindSegmented` + track-lens `bindSlider`, and mobile Tab Bar droplet lens lift.
+
+### Fixed
+
+- **Security, rate-limiting, retention, and upload/search robustness** (`apps/server/src/ops/rate-limit.js`, `apps/server/src/ops/retention.js`, `apps/server/src/routes/shares.js`, `apps/server/src/security.js`, `apps/web/lib/runtime.js`, `apps/web/lib/upload.js`).
+  Hardened rate-limiting, retention cleanup, share binary download handling, and registered `setSidebarCollapsed` in `runtime.js`.
+
 ## [0.32.0] - 2026-12-14
 
 ### Added

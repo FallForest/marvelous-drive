@@ -37,7 +37,7 @@ import { buildContext, restoreSearchFocus } from './lib/context.js';
 import { loadDirectoryPrefs } from './lib/directory-prefs.js';
 import {
   openPreviewFor, lookupNode, startRename, startDelete, startPurge, deleteSelection, restoreSelection, moveSelection,
-  downloadSelection, downloadSelectionArchive, downloadFolderArchive, openTransferSettingsDialog, openSettings,
+  copySelection, downloadSelection, downloadSelectionArchive, downloadFolderArchive, openTransferSettingsDialog, openSettings,
 } from './lib/actions.js';
 import { downloadEntry, downloadCenter, configureDownloadSettings } from './lib/downloads.js';
 import { captureFocusAddress, focusRouteContent, restoreFocusAddress, restoreSelectionActionFocus } from './lib/focus.js';
@@ -167,10 +167,64 @@ async function handleRoute() {
   await loadRoute(route);
 }
 
+function activeSharedWorkspaceId() {
+  const active = store.state.activeWorkspaceId || null;
+  const own = store.state.user?.workspace?.id || null;
+  return active && active !== own ? active : null;
+}
+
+function syncWorkspaceState(user, workspaces) {
+  const list = Array.isArray(workspaces) ? workspaces : [];
+  store.state.workspaces = list;
+  const ownId = user?.workspace?.id || list[0]?.id || null;
+  let savedId = null;
+  if (user && user.id != null) {
+    try { savedId = localStorage.getItem('mdrive-ws-' + user.id); } catch { /* storage disabled */ }
+  }
+  const current = store.state.activeWorkspaceId;
+  const valid = (id) => Boolean(id && (list.some((ws) => ws.id === id) || id === ownId));
+  store.state.activeWorkspaceId = valid(current) ? current : (valid(savedId) ? savedId : ownId);
+}
+
+async function refreshWorkspaces() {
+  const user = store.state.user;
+  if (!user) return [];
+  try {
+    const payload = await api.get('/workspaces');
+    const list = payload && Array.isArray(payload.workspaces) ? payload.workspaces : [];
+    syncWorkspaceState(user, list);
+    return list;
+  } catch {
+    syncWorkspaceState(user, store.state.workspaces);
+    return store.state.workspaces;
+  }
+}
+
+async function switchWorkspace(workspaceId) {
+  const user = store.state.user;
+  if (!user || !workspaceId || store.state.activeWorkspaceId === workspaceId) return;
+  store.state.activeWorkspaceId = workspaceId;
+  try { localStorage.setItem('mdrive-ws-' + user.id, workspaceId); } catch { /* storage disabled */ }
+  store.state.expanded = new Set();
+  store.state.selection = new Set();
+  store.state.anchorId = null;
+  routeData.clear();
+  if (store.state.route.name === 'drive' && store.state.route.folderId) {
+    navigate('/');
+    return;
+  }
+  if (store.state.route.name === 'search') {
+    navigate('/');
+    return;
+  }
+  await loadRoute(store.state.route, { force: true });
+}
+
 async function bootstrapSession() {
   try {
     const payload = await api.get('/me');
     store.state.user = payload && payload.user ? payload.user : null;
+    if (store.state.user) await refreshWorkspaces();
     return store.state.user;
   } catch (error) {
     if (!getToken()) { mountAuth(); return null; }
@@ -242,6 +296,7 @@ async function loadRoute(route, options) {
       sortKey: store.state.sortKey,
       sortDir: store.state.sortDir,
       force: opts.force === true,
+      workspaceId: activeSharedWorkspaceId(),
       count: opts.keepSelection && cursor ? cursor.offset + cursor.limit : undefined,
       isCurrent: current,
     });
@@ -301,6 +356,7 @@ async function loadMoreSearch() {
     const payload = await routeData.page(route, {
       limit: more.limit,
       offset: more.offset + more.limit,
+      workspaceId: activeSharedWorkspaceId(),
     });
     if (!current()) return;
     const page = payload && Array.isArray(payload.results) ? payload.results : [];
@@ -328,6 +384,7 @@ async function loadMoreNodes() {
     const payload = await routeData.page(route, {
       sortKey: store.state.sortKey, sortDir: store.state.sortDir,
       limit: more.limit, offset: more.offset + more.limit,
+      workspaceId: activeSharedWorkspaceId(),
     });
     if (!current()) return;
     const field = route.name === 'trash' ? 'trash' : 'nodes';
@@ -475,6 +532,8 @@ function mountAuth() {
   store.state.selection = new Set();
   store.state.anchorId = null;
   store.state.user = null;
+  store.state.workspaces = [];
+  store.state.activeWorkspaceId = null;
   session.shellEls = null;
   session.selectionSlot = null;
   session.paintedToken = null;
@@ -555,7 +614,7 @@ function renderShell() {
       on: { click: (event) => { event.preventDefault(); viewEl.focus(); } },
     });
     const shell = h('div', {
-      class: 'app-shell', attrs: { id: 'shell' },
+      class: 'app-shell' + (sidebarCollapsed ? ' sidebar-collapsed' : ''), attrs: { id: 'shell' },
       on: { click: (event) => { if (event.target === shell && shell.classList.contains('nav-open')) setNavOpen(false); } },
     }, skip, sidebarHost, main);
     session.shellEls = { shell, sidebarHost, topbar, toolbar, viewEl, statusbar, mobileDock };
@@ -661,13 +720,33 @@ function playViewEntrance(route) {
  * window the same element is the permanent column and must stay reachable.
  */
 const narrowLayout = typeof window.matchMedia === 'function' ? window.matchMedia('(max-width:880px)') : null;
+const SIDEBAR_COLLAPSED_KEY = 'mdrive-sidebar-collapsed';
+let sidebarCollapsed = false;
+try { sidebarCollapsed = localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === '1'; } catch { /* storage disabled */ }
+
+function setSidebarCollapsed(collapsed) {
+  sidebarCollapsed = Boolean(collapsed);
+  try { localStorage.setItem(SIDEBAR_COLLAPSED_KEY, sidebarCollapsed ? '1' : '0'); } catch { /* storage disabled */ }
+  const shell = session.shellEls ? session.shellEls.shell : document.getElementById('shell');
+  if (shell) {
+    shell.classList.toggle('sidebar-collapsed', sidebarCollapsed);
+    const capsule = shell.querySelector('.top-nav-capsule');
+    if (capsule) capsule.hidden = !sidebarCollapsed;
+    const track = capsule?.querySelector('.top-nav-track');
+    if (sidebarCollapsed && track && track._lgPill) {
+      requestAnimationFrame(() => track._lgPill.measure());
+    }
+  }
+  syncNavInert();
+}
 
 function syncNavInert() {
   const shell = session.shellEls ? session.shellEls.shell : document.getElementById('shell');
   if (!shell) return;
   const sidebar = shell.querySelector('.sidebar');
   if (!sidebar) return;
-  const closed = Boolean(narrowLayout && narrowLayout.matches) && !shell.classList.contains('nav-open');
+  const narrow = Boolean(narrowLayout && narrowLayout.matches);
+  const closed = narrow ? !shell.classList.contains('nav-open') : sidebarCollapsed;
   if (closed) sidebar.setAttribute('inert', '');
   else sidebar.removeAttribute('inert');
 }
@@ -701,10 +780,11 @@ if (narrowLayout) {
 
 function routeToken(route) {
   if (!route) return 'none';
-  if (route.name === 'drive') return 'drive:' + (route.folderId || 'root');
+  const ws = store.state.activeWorkspaceId || '';
+  if (route.name === 'drive') return ws + ':drive:' + (route.folderId || 'root');
   // Filter changes and different share tokens are real route changes.
-  if (['search', 'shares', 'shared', 'trash'].includes(route.name)) return route.name + ':' + routePath(route);
-  return route.name;
+  if (['search', 'shares', 'shared', 'trash'].includes(route.name)) return ws + ':' + route.name + ':' + routePath(route);
+  return ws + ':' + route.name;
 }
 
 /* ═══ owner share management ═══════════════════════════════════ */
@@ -740,6 +820,9 @@ function topbarContent(ctx) {
       const shell = document.getElementById('shell');
       if (shell) setNavOpen(!shell.classList.contains('nav-open'));
     },
+    onExpandSidebar: () => setSidebarCollapsed(false),
+    onNavigate: (path) => navigate(path),
+    sidebarCollapsed,
     onRefresh: () => { refreshData(); },
     onOpenSettings: () => openSettings(),
     downloadEntryEl: downloadEntry(),
@@ -794,6 +877,7 @@ function selectionBar() {
     onRestore: withSelectionActionFocus(restoreSelection),
     onDownload: downloadSelection,
     onMove: withSelectionActionFocus(moveSelection),
+    onCopy: withSelectionActionFocus(copySelection),
     onDelete: deleteSelection,
     onClear: clearSelection,
   });
@@ -946,6 +1030,9 @@ wire({
     return saveActiveTransferSettings(currentUserId, settings, transferTargets());
   },
   clearTransferSettings,
+  switchWorkspace,
+  refreshWorkspaces,
+  setSidebarCollapsed,
 });
 
 /* ═══ boot ═════════════════════════════════════════════════════ */
@@ -961,6 +1048,14 @@ try {
 } catch { /* storage disabled */ }
 
 handleRoute();
+
+window.addEventListener('beforeunload', (event) => {
+  const hasActiveUpload = Boolean(uploader && uploader.hasActive);
+  const hasActiveDownload = downloadCenter().tasks.some((task) => !task.settled);
+  if (!hasActiveUpload && !hasActiveDownload) return;
+  event.preventDefault();
+  event.returnValue = '';
+});
 
 window.addEventListener('pagehide', () => {
   const current = uploader;

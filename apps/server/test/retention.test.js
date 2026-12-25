@@ -207,5 +207,25 @@ describe('expired upload sessions', () => {
     // is part of its report rather than a second scheduler nobody remembers.
     assert.equal(typeof summary.sessions, 'number');
     assert.equal(typeof summary.orphanSessions, 'number');
+    assert.equal(typeof summary.staleTempFiles, 'number');
+  });
+
+  it('removes .part temp files in tmpDir older than 24 hours while preserving fresh ones', async () => {
+    const { sweepExpiredTrash } = await import('../src/ops/retention.js');
+    const { existsSync, writeFileSync, utimesSync } = await import('node:fs');
+    const stale = join(app.dataDir, 'tmp', 'crashed-upload.part');
+    const fresh = join(app.dataDir, 'tmp', 'active-upload.part');
+    const keep = join(app.dataDir, 'tmp', 'keep-other.txt');
+    writeFileSync(stale, 'old');
+    writeFileSync(fresh, 'new');
+    writeFileSync(keep, 'other');
+    const twoDaysAgo = new Date(Date.now() - 2 * 86400000);
+    utimesSync(stale, twoDaysAgo, twoDaysAgo);
+
+    const summary = await sweepExpiredTrash();
+    assert.ok(summary.staleTempFiles >= 1, JSON.stringify(summary));
+    assert.equal(existsSync(stale), false);
+    assert.equal(existsSync(fresh), true);
+    assert.equal(existsSync(keep), true);
   });
 });

@@ -436,10 +436,18 @@ function migrateTrashBatches() {
   )
 }
 
+function migrateUserSecurity() {
+  const columns = new Set(db.prepare('PRAGMA table_info(users)').all().map((row) => row.name))
+  if (!columns.has('token_version')) {
+    db.exec('ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1')
+  }
+}
+
 // Runs after every declaration it needs: `nowIso` is a const, so calling the
 // migration earlier hits the temporal dead zone.
 migrateWorkspaces()
 migrateTrashBatches()
+migrateUserSecurity()
 // Keep the merge policy and snapshot across reload/resume. Old sessions retain
 // the original overwrite behaviour until explicitly supplied by their client.
 if (!db.prepare('PRAGMA table_info(upload_sessions)').all().some((column) => column.name === 'options')) {

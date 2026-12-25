@@ -39,7 +39,7 @@ const SETTINGS_TABS = [
   { id: 'appearance', label: '外观与玻璃', shortLabel: '外观', icon: 'sun', bg: '#007AFF', description: '管理主题模式、Liquid Glass 不透明度与材质风格。' },
   { id: 'transfer', label: '传输', shortLabel: '传输', icon: 'arrow-up', bg: '#34C759', description: '调整同时上传与下载的最大并发队列数。' },
   { id: 'keyboard', label: '键盘与快捷键', shortLabel: '快捷键', icon: 'keyboard', bg: '#5856D6', description: '自定义单键开关与常用操作快捷键绑定。' },
-  { id: 'system', label: '工作区与系统', shortLabel: '系统', icon: 'settings', bg: '#FF9500', description: '查看团队成员、操作日志、重复文件清理与更新记录。' },
+  { id: 'system', label: '工作区与系统', shortLabel: '系统', icon: 'settings', bg: '#FF9500', description: '管理账号资料、密码安全、团队成员、操作日志与重复文件。' },
 ];
 
 const GLASS_ICON_CLEAR = '<svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="3" y="5" width="9" height="9" rx="2.5"/><rect x="8" y="6" width="9" height="9" rx="2.5"/></svg>';
@@ -107,6 +107,9 @@ function stepperControl({ value, min, max, label, onChange }) {
 export function openSettingsDialog({
   user,
   onSaveTransfer,
+  onEditProfile,
+  onChangePassword,
+  onRevokeSessions,
   onOpenTeam,
   onOpenActivity,
   onOpenDuplicates,
@@ -142,7 +145,7 @@ export function openSettingsDialog({
     }
   };
 
-  const navRow = (label, iconName, color, handler) => h('button', {
+  const navRow = (label, iconName, color, handler, value) => h('button', {
     type: 'button',
     class: 'settings-row',
     on: {
@@ -154,6 +157,7 @@ export function openSettingsDialog({
   },
     glyphBox(iconName, color),
     h('span', { class: 'settings-row-label', text: label }),
+    value ? h('span', { class: 'settings-row-val', text: value }) : null,
     h('span', { class: 'settings-chevron', 'aria-hidden': 'true' }, raw(icon('chevron-right'))),
   );
 
@@ -265,7 +269,7 @@ export function openSettingsDialog({
             ),
             h('div', { class: 'settings-slider-row' },
               h('span', { class: 'settings-slider-end', title: '透明' }, raw(GLASS_ICON_CLEAR), h('span', { text: '透明' })),
-              h('div', { class: 'settings-slider-track-wrap' },
+              h('div', { class: 'settings-slider-track-wrap lg-slider' },
                 h('span', { class: 'settings-slider-tick', 'aria-hidden': 'true' }),
                 slider,
               ),
@@ -510,18 +514,28 @@ export function openSettingsDialog({
   }
 
   function buildSystemPane() {
+    const profileValue = user && user.name ? user.name : '';
     return h('div', { class: 'settings-pane-stack' },
       summaryHeaderCard(SETTINGS_TABS[3]),
       h('section', { class: 'settings-group' },
+        h('h3', { class: 'settings-group-title', text: '账号与安全' }),
+        h('div', { class: 'settings-card' },
+          navRow('显示名称', 'user', '#007AFF', onEditProfile, profileValue),
+          navRow('修改密码', 'key', '#5856D6', onChangePassword),
+          navRow('退出其他设备', 'shield', '#FF3B30', onRevokeSessions),
+        ),
+        user && user.email
+          ? h('p', { class: 'settings-group-foot', text: `当前账号：${user.email}` })
+          : null,
+      ),
+      h('section', { class: 'settings-group' },
+        h('h3', { class: 'settings-group-title', text: '工作区与系统' }),
         h('div', { class: 'settings-card' },
           navRow('团队与成员', 'user', '#007AFF', onOpenTeam),
           navRow('操作日志', 'clock', '#FF9500', onOpenActivity),
           navRow('重复文件清理', 'harddrive', '#5856D6', onOpenDuplicates),
           navRow('更新记录', 'book-open', '#34C759', onOpenUpdates),
         ),
-        user && user.email
-          ? h('p', { class: 'settings-group-foot', text: `当前账号：${user.email}` })
-          : null,
       ),
       onSignOut
         ? h('section', { class: 'settings-group settings-mobile-signout' },

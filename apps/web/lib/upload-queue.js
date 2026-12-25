@@ -384,12 +384,13 @@ export function createUploader(options) {
     }));
   }
 
-  function enqueueAll(files, parentId, conflict) {
+  function enqueueAll(files, parentId, conflict, conditions = {}) {
     if (retired) return [];
     const created = [];
     for (const file of Array.from(files || [])) {
       if (!file) continue;
       created.push(makeTask({
+        ...conditions,
         file,
         parentId: parentId === undefined ? null : parentId,
         onConflict: conflict || null,
@@ -618,6 +619,7 @@ export function createUploader(options) {
       return scheduler.setLimit(value);
     },
     get paused() { return scheduler.paused; },
+    get hasActive() { return !retired && (scheduler.activeCount > 0 || scheduler.pendingCount > 0); },
     get interruptedCount() { return interrupted; },
     get history() { return finished.slice(); },
     /**
