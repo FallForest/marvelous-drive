@@ -81,17 +81,28 @@ async function fetchManifest() {
     }
     manifest = await response.json()
   }
-  if (!manifest || typeof manifest.version !== 'string' || !manifest.version.trim()) {
-    throw new Error('release manifest has no version')
+  if (!manifest || typeof manifest.version !== 'string' || !/^[0-9A-Za-z._-]{1,64}$/.test(manifest.version.trim())) {
+    throw new Error('release manifest has invalid version')
   }
-  if (typeof manifest.image !== 'string' || !manifest.image.trim()) {
-    throw new Error('release manifest has no image')
+  if (typeof manifest.image !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._/:-]{0,255}$/.test(manifest.image.trim())) {
+    throw new Error('release manifest has invalid image')
   }
+  manifest.version = manifest.version.trim()
+  manifest.image = manifest.image.trim()
   await writeFile(MANIFEST_FILE, JSON.stringify(manifest, null, 2) + '\n')
   return manifest
 }
 
-const authorized = (request) => Boolean(token) && request.headers.authorization === 'Bearer ' + token
+const authorized = async (request) => {
+  if (!token) return false
+  const header = String(request.headers.authorization || '')
+  const expected = 'Bearer ' + token
+  const a = Buffer.from(header)
+  const b = Buffer.from(expected)
+  if (a.length !== b.length) return false
+  const { timingSafeEqual } = await import('node:crypto')
+  return timingSafeEqual(a, b)
+}
 
 function send(response, status, body) {
   const payload = JSON.stringify(body)
@@ -102,6 +113,7 @@ function send(response, status, body) {
 const append = (chunk) => { state.output = (state.output + chunk.toString()).slice(-OUTPUT_LIMIT) }
 
 function finish(status, error) {
+  if (state.status !== 'running') return
   state = { ...state, status, finishedAt: new Date().toISOString(), error: error || null }
 }
 
@@ -112,17 +124,26 @@ function startUpdate() {
       cwd: projectDir,
       env: { ...process.env, COMPOSE_PROJECT_NAME: composeProject, UPDATE_MANIFEST_FILE: MANIFEST_FILE },
     })
+    const timer = setTimeout(() => {
+      child.kill('SIGTERM')
+      finish('failed', 'update timed out after 15 minutes')
+    }, 15 * 60 * 1000)
+    timer.unref?.()
     child.stdout.on('data', append)
     child.stderr.on('data', append)
-    child.on('error', (error) => finish('failed', error.message))
-    child.on('exit', (code) => finish(code === 0 ? 'completed' : 'failed', code === 0 ? null : 'update exited with code ' + code))
+    child.on('error', (error) => { clearTimeout(timer); finish('failed', error.message) })
+    child.on('close', (code) => {
+      clearTimeout(timer)
+      finish(code === 0 ? 'completed' : 'failed', code === 0 ? null : 'update exited with code ' + code)
+    })
   }).catch((error) => finish('failed', error.message))
 }
 
-const server = http.createServer((request, response) => {
-  if (!authorized(request)) return send(response, 401, { error: 'unauthorized' })
-  if (request.method === 'GET' && request.url === '/status') return send(response, 200, state)
-  if (request.method === 'POST' && request.url === '/update') {
+const server = http.createServer(async (request, response) => {
+  if (!(await authorized(request))) return send(response, 401, { error: 'unauthorized' })
+  const pathname = new URL(request.url || '/', 'http://agent.local').pathname
+  if (request.method === 'GET' && pathname === '/status') return send(response, 200, state)
+  if (request.method === 'POST' && pathname === '/update') {
     if (state.status === 'running') return send(response, 409, { error: 'update already running', state })
     startUpdate()
     return send(response, 202, state)

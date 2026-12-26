@@ -22,7 +22,7 @@ import { sha256Stream, sha256Background } from './sha256.js';
 export const SIMPLE_LIMIT = 8 * 1024 * 1024; // 8 MiB
 /** Above this a local Blob is hashed on the shared background worker. */
 const BACKGROUND_HASH_LIMIT = 64 * 1024 * 1024; // 64 MiB
-const CHUNK_SIZE = 8 * 1024 * 1024;   // 8 MiB, matches the contract default
+const CHUNK_SIZE = 2 * 1024 * 1024;   // 2 MiB chunks: faster stall recovery & less socket buffer blocking
 export const INSTANT_LIMIT = 1024 * 1024;    // only files above 1 MiB probe for a dedup hit
 export const UPLOAD_CONCURRENCY = 3;         // transfers in flight at once
 const CHUNK_PARALLEL = 2;             // chunks of one file in flight at once
@@ -345,7 +345,8 @@ export function createUploadTask(options) {
   // Injected in tests so the backoff does not make the suite wait 13 seconds.
   const backoff = Array.isArray(opts.retryBackoff) && opts.retryBackoff.length ? opts.retryBackoff : RETRY_BACKOFF;
   const maxAttempts = Math.max(1, Number(opts.maxAttempts) || MAX_ATTEMPTS);
-  const maxProgressRetries = Math.max(maxAttempts * 8, 32);
+  const estimatedChunks = Math.max(1, Math.ceil((Number(file?.size) || 0) / CHUNK_SIZE));
+  const maxProgressRetries = Math.max(maxAttempts * 8, 32, estimatedChunks * 2);
   const explicitChunkParallel = opts.chunkParallel !== undefined && opts.chunkParallel !== null
     ? Math.max(1, Number(opts.chunkParallel) || CHUNK_PARALLEL)
     : null;
@@ -358,6 +359,9 @@ export function createUploadTask(options) {
   let runFailures = 0;
   let runTries = 0;
   let pauseRequested = false;
+  let degradedToSingleLane = false;
+  let completeAttempted = false;
+  let speedSamples = [];
   // Set once the owning uploader is retired: this row may never start again.
   let retired = false;
   let retiredError = null;
@@ -402,8 +406,20 @@ export function createUploadTask(options) {
     const next = Math.max(0, Number(loaded) || 0);
     task.uploaded = Math.max(task.uploaded, next);
     task.progress = total > 0 ? Math.min(1, task.uploaded / total) : 0;
-    const elapsed = Date.now() - task.startedAt;
-    task.speed = elapsed > 400 ? loaded / (elapsed / 1000) : 0;
+    const now = Date.now();
+    speedSamples.push({ at: now, bytes: task.uploaded });
+    while (speedSamples.length > 2 && now - speedSamples[0].at > 2500) {
+      speedSamples.shift();
+    }
+    const oldest = speedSamples[0];
+    const windowMs = oldest ? now - oldest.at : 0;
+    const windowBytes = oldest ? task.uploaded - oldest.bytes : 0;
+    const elapsed = now - task.startedAt;
+    if (windowMs >= 200 && windowBytes > 0) {
+      task.speed = windowBytes / (windowMs / 1000);
+    } else {
+      task.speed = elapsed > 400 ? loaded / (elapsed / 1000) : 0;
+    }
     emitter.emit('progress', { task, loaded, total, progress: task.progress, speed: task.speed });
   }
   function isPaused() {
@@ -571,6 +587,7 @@ export function createUploadTask(options) {
     task.attempts += 1;
     runTries += 1;
     let settledBytesThisRun = 0;
+    speedSamples = [];
     task.startedAt = Date.now();
     // A resumed session keeps the bytes it already delivered on screen: resetting
     // the bar to 0 and then jumping to 62% reads as a stall followed by a lie.
@@ -641,10 +658,12 @@ export function createUploadTask(options) {
         );
         task.node = node && node.node ? node.node : node;
       } else {
-        const parallel = explicitChunkParallel ?? (owner && owner.activeCount > 1 ? 1 : CHUNK_PARALLEL);
+        const parallel = explicitChunkParallel ?? (degradedToSingleLane || (owner && owner.activeCount > 1) ? 1 : CHUNK_PARALLEL);
         task.node = await resumableUpload(task, file, {
           parentId, workspaceId, hash, client, signal, onConflict, ...conditions, setState, setProgress,
           parallel,
+          wasCompleting: completeAttempted,
+          onCompleting: () => { completeAttempted = true; },
           onChunkSettled: (bytes) => { settledBytesThisRun += bytes; },
         });
       }
@@ -665,7 +684,13 @@ export function createUploadTask(options) {
       // spaced Wi-Fi blips. Permanent failures (413, 409, CHECKSUM) go straight
       // to the row.
       if (isRetryable(error) && runFailures < maxAttempts && runTries < maxProgressRetries && !isPaused() && !isStopped()) {
-        const delay = backoff[Math.min(runFailures - 1, backoff.length - 1)];
+        degradedToSingleLane = true;
+        task.speed = 0;
+        speedSamples = [];
+        emitter.emit('progress', { task, loaded: task.uploaded, total: task.size, progress: task.progress, speed: 0 });
+        const delay = settledBytesThisRun > 0 && !Array.isArray(opts.retryBackoff)
+          ? 300
+          : backoff[Math.min(runFailures - 1, backoff.length - 1)];
         await waitForRetry(delay, signal);
         // Stopped during the backoff (retired, signed out, or the owning
         // scheduler was closed): never issue the next request.
@@ -778,13 +803,26 @@ async function resumableUpload(task, file, options) {
     try {
       const resumed = await request('/uploads/sessions/' + encodeURIComponent(task.sessionId), {
         signal: options.signal,
-        timeoutMs: 30000,
+        timeoutMs: 15000,
       });
       if (resumed && resumed.upload) session = resumed.upload;
     } catch (error) {
       // A retired/aborted attempt must not fall back to opening a new session:
       // that would be a request after sign-out, under the wrong account.
       if (error && error.name === 'AbortError') throw error;
+      if (error && error.status === 404 && options.wasCompleting && options.hash) {
+        const recovered = await tryInstantUpload(task, file, {
+          hash: options.hash,
+          parentId: options.parentId,
+          workspaceId: options.workspaceId,
+          onConflict: options.onConflict,
+          expectedVersion: options.expectedVersion,
+          expectedNodeId: options.expectedNodeId,
+          client,
+          signal: options.signal,
+        });
+        if (recovered && recovered.node) return recovered.node;
+      }
       session = null;
     }
   }
@@ -792,7 +830,7 @@ async function resumableUpload(task, file, options) {
     const created = await request('/uploads/sessions', {
       method: 'POST',
       signal: options.signal,
-      timeoutMs: 30000,
+      timeoutMs: 15000,
       body: {
         name: file.name,
         size: file.size,
@@ -841,6 +879,7 @@ async function resumableUpload(task, file, options) {
   // far below the line rate. More than two starts to compete with the other
   // files the scheduler is already running.
   let cursor = 0;
+  let lastLaneActivityAt = Date.now();
   const laneAbort = new AbortController();
   const laneSignal = composeSignals(options.signal, laneAbort.signal);
   let outcomes;
@@ -854,6 +893,7 @@ async function resumableUpload(task, file, options) {
         cursor += 1;
         const length = chunkLength(index);
         const start = index * size;
+        let lastChunkLoaded = 0;
         inFlight.set(index, 0);
         try {
           await (client.putRaw || putRaw)(
@@ -862,19 +902,30 @@ async function resumableUpload(task, file, options) {
             {
               contentType: 'application/octet-stream',
               signal: laneSignal.signal,
-              onProgress: (loaded) => { inFlight.set(index, Math.min(loaded, length)); report(); },
+              onProgress: (loaded) => {
+                if (loaded > lastChunkLoaded) {
+                  lastChunkLoaded = loaded;
+                  lastLaneActivityAt = Date.now();
+                }
+                inFlight.set(index, Math.min(loaded, length));
+                report();
+              },
             },
           );
         } catch (error) {
           inFlight.delete(index);
           // A permanent error (401/403/404/409/413) means the session cannot
           // succeed: abort the sibling lane immediately instead of uploading
-          // remaining chunks into a dead session. Retryable errors let a
-          // healthy sibling lane finish its work.
+          // remaining chunks into a dead session. If a lane timed out and no
+          // lane has made progress recently, abort the wedged sibling too.
           if (!isRetryable(error)) laneAbort.abort();
+          else if ((error?.code === 'UPLOAD_TIMEOUT' || error?.status === 408) && (Date.now() - lastLaneActivityAt >= 3000)) {
+            laneAbort.abort();
+          }
           throw error;
         }
         inFlight.delete(index);
+        lastLaneActivityAt = Date.now();
         settled += length;
         if (typeof options.onChunkSettled === 'function') options.onChunkSettled(length);
         report();
@@ -898,9 +949,12 @@ async function resumableUpload(task, file, options) {
   if (options.signal && options.signal.aborted) throw abortError();
 
   options.setState('finalizing');
+  if (typeof options.onCompleting === 'function') options.onCompleting();
+  const completeTimeoutMs = Math.max(60_000, Math.min(300_000, Math.ceil((Number(file.size) || 0) / (1024 * 1024)) * 2000));
   const completed = await request('/uploads/sessions/' + encodeURIComponent(session.id) + '/complete', {
     method: 'POST',
     signal: options.signal,
+    timeoutMs: completeTimeoutMs,
     body: { onConflict: options.onConflict || undefined, expectedVersion: options.expectedVersion, expectedNodeId: options.expectedNodeId },
   });
   return completed && completed.node ? completed.node : completed;

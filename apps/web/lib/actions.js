@@ -28,7 +28,7 @@ import { runtime } from './runtime.js';
 import { visibleNodes } from './views.js';
 import { moveRoots, planMoves } from './drag-move.js';
 import { downloadCenter, PRIVATE_BLOB_LIMIT } from './downloads.js';
-import { openTransferSettings } from './transfer-settings.js';
+import { openTransferSettings, transferSettingsFor } from './transfer-settings.js';
 import { openSettingsDialog } from '../ui/settings.js';
 
 /** Resolve a node id against the live tree and the current search page. */
@@ -435,7 +435,12 @@ export async function moveSelection(nodes) {
   const list = (nodes && nodes.length ? nodes : Array.from(store.state.selection).map(lookupNode).filter(Boolean))
     .filter((node) => node.kind);
   if (!list.length) return;
-  const target = await chooseFolder({ index: session.index, nodes: list, title: list.length > 1 ? '移动 ' + list.length + ' 项到…' : '移动到…' });
+  const target = await chooseFolder({
+    index: session.index,
+    nodes: list,
+    title: list.length > 1 ? '移动 ' + list.length + ' 项到…' : '移动到…',
+    rootLabel: activeWorkspace()?.name || '我的云盘',
+  });
   // undefined = the dialog was dismissed; null = "my drive" root.
   if (target === undefined) return;
   await moveItems(list.map((node) => node.id), target);
@@ -492,7 +497,7 @@ export async function moveItems(ids, target) {
   }
   runtime.paintSelection();
   const folder = destination ? session.index.byId.get(destination) : null;
-  const where = folder ? folder.name : '我的云盘';
+  const where = folder ? folder.name : (activeWorkspace()?.name || '我的云盘');
   const parts = [moved.size ? '已移动 ' + moved.size + ' 项到 ' + where : '没有项目被移动'];
   if (failed) parts.push('失败 ' + failed + ' 项');
   if (conflicts) parts.push('其中 ' + conflicts + ' 项因重名未移动（请先单独重命名）');
@@ -915,19 +920,30 @@ export async function deleteSelection(nodes) {
     await runtime.refreshData();
     return;
   }
+  const { nodes: roots, coverage } = topmostSelection(list);
+  if (!roots.length) return;
+  const totalSelected = roots.reduce((total, node) => total + coveredCount(coverage, node), 0);
   const yes = await confirmDialog({
-    title: '删除 ' + list.length + ' 项',
+    title: '删除 ' + totalSelected + ' 项',
     description: '这些项目会进入回收站，之后仍然可以还原。',
     confirmLabel: '移到回收站',
     danger: true,
   });
   if (!yes) return;
-  const { failedNodes, errors } = await deleteBatch(list, (node) => api.del('/nodes/' + node.id));
-  const done = list.length - failedNodes.length;
+  const { failedNodes, errors } = await deleteBatch(
+    roots,
+    (node) => api.del('/nodes/' + node.id),
+    (node) => coverage.get(node.id) || [node.id],
+  );
+  const failedIds = new Set(failedNodes.map((node) => node.id));
+  const done = roots.filter((node) => !failedIds.has(node.id))
+    .reduce((total, node) => total + coveredCount(coverage, node), 0);
+  const failedCount = roots.filter((node) => failedIds.has(node.id))
+    .reduce((total, node) => total + coveredCount(coverage, node), 0);
   if (!failedNodes.length) {
     toast('已移到回收站 ' + done + ' 项。', { type: 'success' });
   } else {
-    toast((done ? '已移到回收站 ' + done + ' 项，' + failedNodes.length + ' 项失败' : '删除失败 ' + failedNodes.length + ' 项') + '。可再次按 Delete 重试。', {
+    toast((done ? '已移到回收站 ' + done + ' 项，' + failedCount + ' 项失败' : '删除失败 ' + failedCount + ' 项') + '。可再次按 Delete 重试。', {
       type: 'warning',
       detail: failureDetail(errors),
     });
@@ -1365,6 +1381,7 @@ async function openActivityLog() {
   try {
     payload = await request('/audit?limit=100');
   } catch (error) {
+    if (handle.closed) return handle;
     body.replaceChildren(h('div', { class: 'empty' },
       raw(icon('file', 26)),
       h('b', { text: '无法载入操作记录' }),
@@ -1372,6 +1389,7 @@ async function openActivityLog() {
     ));
     return handle;
   }
+  if (handle.closed) return handle;
   const entries = (payload && payload.entries) || [];
   if (!entries.length) {
     body.replaceChildren(h('div', { class: 'empty' },
@@ -1518,13 +1536,14 @@ function openChangePasswordDialog() {
             busy = true;
             submitBtn.disabled = true;
             try {
-              const payload = await api.post('/me/password', { currentPassword, newPassword });
+              const payload = await api.post('/me/password', { currentPassword, newPassword }, { expireOn401: false });
               if (payload && payload.token) setToken(payload.token);
               if (payload && payload.user) store.state.user = payload.user;
               toast('密码已更新，其他设备的登录会话已退出。', { type: 'success' });
               dlg.close();
             } catch (error) {
-              setErr((error && error.message) || '修改密码失败。');
+              const msg = error?.code === 'INVALID_CREDENTIALS' ? '当前密码不正确。' : ((error && error.message) || '修改密码失败。');
+              setErr(msg);
             } finally {
               busy = false;
               if (submitBtn.isConnected) submitBtn.disabled = false;

@@ -21,16 +21,17 @@ import { request } from './api.js';
 export async function openWorkspacePanel({ onChanged, currentUserId, workspaceId } = {}) {
   const wsQuery = workspaceId ? '?workspace=' + encodeURIComponent(workspaceId) : '';
   const body = h('div', { class: 'member-list', attrs: { 'aria-live': 'polite' } });
+  const inviteBtn = h('button', {
+    class: 'btn', attrs: { type: 'button', hidden: 'hidden' },
+    on: { click: () => invite() },
+  }, raw(icon('plus', 13)), '添加成员');
   const handle = drawer({
     title: '团队成员',
     sub: '共享这个云盘的账号',
     width: '460px',
     body,
     footer: [
-      h('button', {
-        class: 'btn', attrs: { type: 'button' },
-        on: { click: () => invite() },
-      }, raw(icon('plus', 13)), '添加成员'),
+      inviteBtn,
       h('span', { class: 'push' }),
       h('button', { class: 'btn', attrs: { type: 'button' }, text: '关闭', on: { click: () => handle.close() } }),
     ],
@@ -45,6 +46,7 @@ export async function openWorkspacePanel({ onChanged, currentUserId, workspaceId
     try {
       payload = await request('/workspace/members' + wsQuery);
     } catch (error) {
+      if (handle.closed) return;
       body.replaceChildren(h('div', { class: 'empty' },
         raw(icon('user', 26)),
         h('b', { text: '无法载入成员' }),
@@ -52,7 +54,10 @@ export async function openWorkspacePanel({ onChanged, currentUserId, workspaceId
       ));
       return;
     }
+    if (handle.closed) return;
     const workspace = payload.workspace || {};
+    if (workspace.role === 'admin') inviteBtn.removeAttribute('hidden');
+    else inviteBtn.setAttribute('hidden', 'hidden');
     const members = Array.isArray(payload.members) ? payload.members : [];
     body.replaceChildren();
 

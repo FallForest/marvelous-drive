@@ -1,4 +1,4 @@
-import { db, nowIso } from './db.js'
+import { db, nowIso, transaction } from './db.js'
 import { fail } from './http.js'
 import { config } from './config.js'
 import { passwordHash, passwordMatches, randomId, signToken, verifyToken } from './security.js'
@@ -30,23 +30,30 @@ export function publicUser(row) {
 function createUser({ email, password, name }) {
   const normalized = String(email || '').trim().toLowerCase()
   if (!EMAIL_RE.test(normalized)) throw fail(400, 'INVALID_INPUT', 'A valid e-mail address is required.')
-  const secret = String(password || '')
-  if (secret.length < 8 || secret.length > 200) throw fail(400, 'INVALID_INPUT', 'Password must be 8 to 200 characters.')
+  if (typeof password !== 'string') throw fail(400, 'INVALID_INPUT', 'Password must be 8 to 200 characters.')
+  if (password.length < 8 || password.length > 200) throw fail(400, 'INVALID_INPUT', 'Password must be 8 to 200 characters.')
   const existing = db.prepare('SELECT id FROM users WHERE email=?').get(normalized)
   if (existing) throw fail(409, 'CONFLICT', 'An account with this e-mail already exists.')
-  return { id: randomId(), email: normalized, password: secret, name: String(name || '').trim().slice(0, 80) || normalized.split('@')[0] }
+  return { id: randomId(), email: normalized, password, name: String(name || '').trim().slice(0, 80) || normalized.split('@')[0] }
 }
 
 export async function registerUser(input) {
   const draft = createUser(input)
   const hash = await passwordHash(draft.password)
   const createdAt = nowIso()
-  db.prepare('INSERT INTO users(id,email,name,password_hash,role,created_at) VALUES (?,?,?,?,?,?)')
-    .run(draft.id, draft.email, draft.name, hash, 'owner', createdAt)
-  // Every account starts with a workspace it administers: the personal drive is
-  // just the first workspace, not a special case.
-  createWorkspace(draft.id, draft.name + "'s drive")
-  const row = db.prepare('SELECT * FROM users WHERE id=?').get(draft.id)
+  const row = transaction(() => {
+    if (!isRegistrationAllowed()) {
+      throw fail(403, 'REGISTRATION_DISABLED', 'Registration is disabled on this server.')
+    }
+    const existing = db.prepare('SELECT id FROM users WHERE email=?').get(draft.email)
+    if (existing) throw fail(409, 'CONFLICT', 'An account with this e-mail already exists.')
+    db.prepare('INSERT INTO users(id,email,name,password_hash,role,created_at) VALUES (?,?,?,?,?,?)')
+      .run(draft.id, draft.email, draft.name, hash, 'owner', createdAt)
+    // Every account starts with a workspace it administers: the personal drive is
+    // just the first workspace, not a special case.
+    createWorkspace(draft.id, draft.name + "'s drive")
+    return db.prepare('SELECT * FROM users WHERE id=?').get(draft.id)
+  })
   return { user: publicUser(row), token: issueToken(row) }
 }
 
@@ -83,17 +90,18 @@ function issueToken(row) {
 export async function changePassword(userId, { currentPassword, newPassword }) {
   const row = db.prepare('SELECT * FROM users WHERE id=?').get(userId)
   if (!row) throw fail(401, 'UNAUTHENTICATED', 'The session no longer maps to an account.')
-  const current = String(currentPassword || '')
-  const ok = await passwordMatches(current, row.password_hash)
-  if (!ok) throw fail(401, 'INVALID_CREDENTIALS', 'Current password is incorrect.')
-  const next = String(newPassword || '')
-  if (next.length < 8 || next.length > 200) {
+  if (typeof currentPassword !== 'string' || typeof newPassword !== 'string') {
     throw fail(400, 'INVALID_INPUT', 'Password must be 8 to 200 characters.')
   }
-  if (next === current) {
+  const ok = await passwordMatches(currentPassword, row.password_hash)
+  if (!ok) throw fail(401, 'INVALID_CREDENTIALS', 'Current password is incorrect.')
+  if (newPassword.length < 8 || newPassword.length > 200) {
+    throw fail(400, 'INVALID_INPUT', 'Password must be 8 to 200 characters.')
+  }
+  if (newPassword === currentPassword) {
     throw fail(400, 'INVALID_INPUT', 'New password must be different from the current password.')
   }
-  const hash = await passwordHash(next)
+  const hash = await passwordHash(newPassword)
   db.prepare('UPDATE users SET password_hash=?, token_version=token_version+1 WHERE id=?').run(hash, userId)
   const updated = db.prepare('SELECT * FROM users WHERE id=?').get(userId)
   return { user: publicUser(updated), token: issueToken(updated) }

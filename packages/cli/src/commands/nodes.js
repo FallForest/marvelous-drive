@@ -16,7 +16,7 @@ import {
 } from './support.js';
 
 /** Resolves the "where" argument shared by ls/tree/mkdir/upload. */
-async function targetFolder(client, value, { allowMissing = false } = {}) {
+async function targetFolder(client, value, { allowMissing = false, workspace } = {}) {
   if (value === undefined || value === '' || value === '/' || value === '.') {
     return { node: null, parentId: null };
   }
@@ -29,7 +29,7 @@ async function targetFolder(client, value, { allowMissing = false } = {}) {
     }
     return { node, parentId: node.id };
   }
-  const resolved = await resolvePath(client, value);
+  const resolved = await resolvePath(client, value, workspace);
   if (!resolved.node) {
     if (allowMissing) return { node: null, parentId: resolved.parentId, missing: resolved.missing };
     throw new CliError('No folder at "' + (resolved.missing ?? value) + '". Run "mdrive ls" to inspect the tree.', EXIT.ERROR, { code: 'NOT_FOUND', status: 404 });
@@ -76,7 +76,7 @@ export const lsCommand = {
       nodes = Array.isArray(response?.nodes) ? response.nodes : [];
       header = 'starred';
     } else {
-      const folder = await targetFolder(client, target);
+      const folder = await targetFolder(client, target, { workspace });
       const collect = async (parentId, prefix, depth) => {
         const children = await listChildren(client, parentId, workspace);
         const out = [];
@@ -134,7 +134,7 @@ export const treeCommand = {
     const client = ctx.api();
     const maxDepth = ctx.flags.integer('depth', { min: 1, max: 32 }) ?? 8;
     const workspace = ctx.flags.str('workspace');
-    const folder = await targetFolder(client, optionalPositional(ctx, 0));
+    const folder = await targetFolder(client, optionalPositional(ctx, 0), { workspace });
     const lines = [];
     const flat = [];
 

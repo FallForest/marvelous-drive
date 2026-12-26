@@ -87,18 +87,26 @@ function isTrashRoute(ctx) {
  * visible. A missing path on a row whose parentId is still root is also a root
  * item; anything else without a path cannot say where it was.
  */
-function trashOrigin(node) {
+function activeRootLabel(state) {
+  const list = state && Array.isArray(state.workspaces) ? state.workspaces : [];
+  const active = list.find((ws) => ws.id === state?.activeWorkspaceId);
+  return active && state?.user?.workspace && active.id !== state.user.workspace.id
+    ? active.name
+    : '我的云盘';
+}
+
+function trashOrigin(node, rootLabel = '我的云盘') {
   const path = node && node.originalPath;
   if (Array.isArray(path)) {
     const names = path
       .map((segment) => (typeof segment === 'string' ? segment : segment && (segment.name || segment.title)) || '')
       .filter(Boolean);
-    const segments = ['我的云盘'].concat(names);
+    const segments = [rootLabel].concat(names);
     return { text: segments.slice(-2).join(' / '), full: segments.join(' / ') };
   }
   const parentId = node && node.parentId;
   if (parentId === null || parentId === undefined || parentId === '' || parentId === 'root') {
-    return { text: '我的云盘', full: '我的云盘' };
+    return { text: rootLabel, full: rootLabel };
   }
   return { text: '原位置不可用', full: '原位置不可用' };
 }
@@ -109,8 +117,8 @@ function trashOrigin(node) {
  * screens. The time leads so truncation cannot hide it. Pure formatting — no
  * path request, and no link back into the trash.
  */
-function trashMeta(node) {
-  const origin = trashOrigin(node);
+function trashMeta(node, rootLabel) {
+  const origin = trashOrigin(node, rootLabel);
   const deletedAt = node && node.deletedAt;
   const when = relativeTime(deletedAt);
   const text = when ? when + '删除 · ' + origin.text : origin.text;
@@ -126,8 +134,8 @@ function trashMeta(node) {
  * is inline; cards already style `.gmeta`, which is why only the truncation is
  * applied there (the caller passes its class name).
  */
-function trashMetaEl(node, className, { typography = true } = {}) {
-  const meta = trashMeta(node);
+function trashMetaEl(node, className, { typography = true, rootLabel = '我的云盘' } = {}) {
+  const meta = trashMeta(node, rootLabel);
   const el = h('div', { class: className, attrs: { title: meta.title }, text: meta.text });
   Object.assign(el.style, {
     overflow: 'hidden',
@@ -222,7 +230,7 @@ function searchLocation(ctx, node) {
   const names = path
     .map((segment) => (typeof segment === 'string' ? segment : segment && (segment.name || segment.title)) || '')
     .filter(Boolean);
-  const segments = ['我的云盘'].concat(names);
+  const segments = [activeRootLabel(ctx?.state)].concat(names);
   const fullPath = segments.join(' / ');
   const button = h('button', {
     class: 'btn-link',
@@ -285,7 +293,7 @@ function renderRow(ctx, node, selected) {
   // In search results the name alone does not say where the hit lives, and in
   // the trash the deleted item is no longer there: both grow a second line.
   const locationEl = trash ? null : searchLocation(ctx, node);
-  const secondaryEl = trash ? trashMetaEl(node, 'trash-meta') : locationEl;
+  const secondaryEl = trash ? trashMetaEl(node, 'trash-meta', { rootLabel: activeRootLabel(state) }) : locationEl;
   const nameBox = secondaryEl ? h('div', { class: 'stack' }, nameEl, secondaryEl) : nameEl;
   if (secondaryEl) nameBox.style.minWidth = '0';
   const main = h('div', { class: 'frow-main' },
@@ -368,6 +376,14 @@ const thumbCache = new Map();
 const THUMB_CACHE_LIMIT = 200;
 const thumbInFlight = new Map();
 const thumbnailLoader = createThumbnailLoader();
+
+export function clearThumbnailCache() {
+  for (const url of thumbCache.values()) {
+    try { URL.revokeObjectURL(url); } catch { /* ignore */ }
+  }
+  thumbCache.clear();
+  thumbInFlight.clear();
+}
 
 /** Real thumbnails use a smaller list representation and a larger grid one. */
 const THUMBNAIL_WIDTH = 320;
@@ -533,7 +549,7 @@ function renderFileCard(ctx, node, selected) {
     thumb,
     gnameWithLocation(ctx, node),
     trash
-      ? trashMetaEl(node, 'gmeta trash-meta', { typography: false })
+      ? trashMetaEl(node, 'gmeta trash-meta', { typography: false, rootLabel: activeRootLabel(state) })
       : h('div', { class: 'gmeta', text: bytes(node.size) + ' · ' + relativeTime(node.updatedAt) }),
     h('div', { class: 'gactions' }, starBtn, moreBtn),
   ]);
@@ -616,7 +632,7 @@ function renderFolderCard(ctx, node, selected) {
     h('div', { class: 'gfolder-body' },
       gnameWithLocation(ctx, node),
       trash
-        ? trashMetaEl(node, 'gmeta trash-meta', { typography: false })
+        ? trashMetaEl(node, 'gmeta trash-meta', { typography: false, rootLabel: activeRootLabel(state) })
         : h('div', { class: 'gmeta', text: folderMetaText(node) }),
     ),
     h('div', { class: 'gactions' }, starBtn, moreBtn),

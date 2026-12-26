@@ -138,6 +138,13 @@ export function registerMaintenanceRoutes(router) {
     const user = userFromRequest(ctx.req, ctx.url)
     requireWorkspaceOwner(user, ctx.fail)
     const input = await ctx.json().catch(() => ({}))
+    if (Array.isArray(input.hashes) && input.hashes.length) {
+      for (const hash of input.hashes) {
+        if (typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)) {
+          ctx.fail(400, 'INVALID_INPUT', 'Each hash must be 64 lowercase hex characters.')
+        }
+      }
+    }
     const verification = Array.isArray(input.hashes) && input.hashes.length
       ? { corrupt: input.hashes.map((hash) => ({ hash })) }
       : await verifyChecksums({ limit: Number(input.limit || 0) || 0 })

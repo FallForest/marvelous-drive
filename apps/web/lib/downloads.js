@@ -1404,7 +1404,7 @@ export function createDownloadCenter(options) {
     settingsBtn = h('button', {
       class: 'icon-btn',
       attrs: { type: 'button', 'aria-label': '传输设置', title: '传输设置' },
-      html: icon('harddrive', 13),
+      html: icon('settings', 13),
       on: { click: () => { if (typeof onOpenSettings === 'function') onOpenSettings(); } },
     });
     if (clearBtn) placeBefore(headEl, settingsBtn, clearBtn);
@@ -1445,7 +1445,7 @@ export function createDownloadCenter(options) {
       ? h('button', {
         class: 'icon-btn',
         attrs: { type: 'button', 'aria-label': '传输设置', title: '传输设置' },
-        html: icon('harddrive', 13),
+        html: icon('settings', 13),
         on: { click: () => { if (typeof onOpenSettings === 'function') onOpenSettings(); } },
       })
       : null;

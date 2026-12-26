@@ -47,6 +47,14 @@ if [ -z "$NEW_VERSION" ] || [ -z "$NEW_IMAGE" ]; then
   echo "==> release manifest is missing version or image" >&2
   exit 1
 fi
+if ! printf '%s' "$NEW_VERSION" | grep -Eq '^[0-9A-Za-z._-]{1,64}$'; then
+  echo "==> invalid version in release manifest: $NEW_VERSION" >&2
+  exit 1
+fi
+if ! printf '%s' "$NEW_IMAGE" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._/:-]{0,255}$'; then
+  echo "==> invalid image in release manifest: $NEW_IMAGE" >&2
+  exit 1
+fi
 echo "==> applying $NEW_VERSION ($NEW_IMAGE)"
 
 echo "==> snapshotting compose files and env"
@@ -90,19 +98,13 @@ echo "==> pinning $NEW_VERSION"
 # file itself (which may hard-code a tag).
 set_env() {
   local key="$1" value="$2"
-  if [ -f .env ] && grep -q "^$key=" .env; then
-    # Use a temp file: rewriting in place truncates before sed reads it on
-    # some shells.
-    sed "s|^$key=.*|$key=$value|" .env > .env.tmp && mv .env.tmp .env
-  else
-    printf '%s=%s\n' "$key" "$value" >> .env
-  fi
+  node -e "const fs=require('node:fs');const[k,v]=process.argv.slice(1);const lines=fs.existsSync('.env')?fs.readFileSync('.env','utf8').split(/\r?\n/):[];let found=false;const out=lines.filter((l,i)=>!(i===lines.length-1&&l==='')).map(l=>{if(l.startsWith(k+'=')){found=true;return k+'='+v;}return l;});if(!found)out.push(k+'='+v);fs.writeFileSync('.env.tmp',out.join('\n')+'\n');fs.renameSync('.env.tmp','.env');" "$key" "$value"
 }
 set_env DRIVE_VERSION "$NEW_VERSION"
 set_env DRIVE_IMAGE "$NEW_IMAGE"
 # Keep the code's idea of its own version in step with the manifest.
 if [ -f package.json ]; then
-  node -e "const fs=require('node:fs');const p=JSON.parse(fs.readFileSync('package.json','utf8'));if(p.version!=='$NEW_VERSION'){p.version='$NEW_VERSION';fs.writeFileSync('package.json',JSON.stringify(p,null,2)+'\n')}"
+  node -e "const fs=require('node:fs');const v=process.argv[1];const p=JSON.parse(fs.readFileSync('package.json','utf8'));if(p.version!==v){p.version=v;fs.writeFileSync('package.json',JSON.stringify(p,null,2)+'\n')}" "$NEW_VERSION"
 fi
 
 # One way back, used by every failure below.
@@ -173,12 +175,12 @@ if [ "$healthy" -eq 1 ]; then
   KEEP_TAGS="${TAG_KEEP:-1}"
   if [ "$KEEP_TAGS" -gt 0 ]; then
     repo="${NEW_IMAGE%:*}"
-    keep="$(printf '%s\n' "$NEW_IMAGE" \
-      $(docker image ls --format '{{.Repository}}:{{.Tag}}' --filter "reference=$repo:*" \
-          | head -n "$KEEP_TAGS") \
+    images="$(docker image ls --format '{{.Repository}}:{{.Tag}}' --filter "reference=$repo:*" || true)"
+    keep="$(printf '%s\n' "$NEW_IMAGE" $(printf '%s\n' "$images" | head -n "$KEEP_TAGS") \
       | awk '!seen[$0]++' | head -n "$KEEP_TAGS")"
-    docker image ls --format '{{.Repository}}:{{.Tag}}' --filter "reference=$repo:*" \
+    printf '%s\n' "$images" \
       | while IFS= read -r tag; do
+          [ -n "$tag" ] || continue
           if ! printf '%s\n' "$keep" | grep -Fxq "$tag"; then
             echo "    dropping old image tag $tag"
             docker rmi "$tag" >/dev/null 2>&1 || true

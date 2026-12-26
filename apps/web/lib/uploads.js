@@ -632,6 +632,7 @@ async function mergeFolderPlan(uploader, planOrFactory, parentId) {
   // trusted, never asks again: every later lookup goes straight to the
   // per-directory listing fallback, which an old server can always answer.
   let lookupRoute = true;
+  const wsId = !parentId ? activeSharedWorkspaceId() : null;
   const markLookupUnavailable = () => { lookupRoute = false; };
   /**
    * The ordinary per-directory read, shared with prepareFolderFiles.
@@ -646,7 +647,8 @@ async function mergeFolderPlan(uploader, planOrFactory, parentId) {
     const fresh = options.live === true;
     let bucket = directories.get(key);
     if (fresh || !bucket) {
-      const live = await request('/nodes?parentId=' + encodeURIComponent(key), { signal: prep.signal });
+      const wsQuery = wsId && key === 'root' ? '&workspace=' + encodeURIComponent(wsId) : '';
+      const live = await request('/nodes?parentId=' + encodeURIComponent(key) + wsQuery, { signal: prep.signal });
       if (isRetired(uploader) || prep.aborted) throw abortError();
       bucket = Array.isArray(live.nodes) ? live.nodes : [];
       directories.set(key, bucket);
@@ -747,9 +749,13 @@ async function mergeFolderPlan(uploader, planOrFactory, parentId) {
       }
       let payload;
       try {
+        const body = lookupBody(batch.map((item) => item.lookup));
+        if (wsId && body && typeof body === 'object' && !Array.isArray(body)) {
+          body.workspaceId = wsId;
+        }
         payload = await request('/nodes/merge-children', {
           method: 'POST',
-          body: lookupBody(batch.map((item) => item.lookup)),
+          body,
           signal: prep.signal,
         });
       } catch (error) {
@@ -1212,7 +1218,11 @@ export async function uploadFiles(uploader, files) {
     // The visible page is deliberately incomplete. Check the target directory
     // before asking about collisions so an off-page name cannot be overwritten
     // without offering the same replace / keep-both / skip choice.
-    const payload = await request('/nodes?parentId=' + encodeURIComponent(parentId || 'root') + '&kind=file', { signal });
+    const wsId = !parentId ? activeSharedWorkspaceId() : null;
+    const payload = await request(
+      '/nodes?parentId=' + encodeURIComponent(parentId || 'root') + '&kind=file' + (wsId ? '&workspace=' + encodeURIComponent(wsId) : ''),
+      { signal, timeoutMs: 15000 },
+    );
     if (isRetired(uploader)) return;
     const existing = new Map((payload.nodes || []).map((node) => [node.name, node]));
     const conflicts = conflictingNames(new Set(existing.keys()), list);

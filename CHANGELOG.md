@@ -6,6 +6,26 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.33.1] - 2026-12-26
+
+### Added
+
+- **Configurable admin emails and proxy trust** (`apps/server/src/config.js`, `apps/server/src/admin.js`, `apps/server/src/index.js`, `apps/server/src/routes/auth.js`).
+  Added optional `DRIVE_ADMIN_EMAILS` allowlist for workspace owner/admin gating and `DRIVE_TRUST_PROXY` to control whether `X-Forwarded-For` is trusted for client IP rate limiting.
+
+### Fixed
+
+- **Upload stall elimination & chunk reliability** (`apps/web/lib/upload.js`, `apps/web/lib/sha256.js`, `apps/server/src/routes/uploads.js`, `apps/server/src/http.js`, `apps/server/src/index.js`).
+  Added `putRaw` upload watchdogs, 2 MiB chunks, adaptive single-lane step-down with wedged sibling abort, `/complete` timeout & lost-complete recovery, worker SHA-256 stall timeout, concurrent `/complete` finalization guard, MIME preservation across sessions, and server keep-alive / idle timeout hardening.
+- **Server security, RBAC & integrity hardening** (`apps/server/src/`).
+  Enforced workspace owner/admin checks on maintenance, update, and sweep routes; enforced read-only `viewer` role and rejected cross-workspace moves; scoped `nodes_unique_name` to `workspace_id`; added `Content-Security-Policy: sandbox` on inline file and version responses; streamed bounded `/files/:id/text`; transactionalized registration and version restore; unified atomic trash purge (`purgeTrashNodes`); added password-change rate limiting, bounded rate-limit buckets, PDF inflate output limits, SHA-256 quarantine validation, share parameter validation, and safe URI decoding.
+- **Storage backends & cluster hardening** (`apps/server/src/storage/`, `apps/server/src/routes/cluster.js`, `apps/server/bin/storage-node.js`).
+  Fixed dedup temp-file cleanup (`unlink`), streamed storage-node `PUT` hashing before atomic rename, guarded cluster partial-stream failover, staged `link()` in the target directory, restored sealed tokens on verify failure, fixed S3 virtual-host URL/SigV4/streamed `link()`, and added tiered backend `ENOENT` fallback.
+- **Web client fixes** (`apps/web/`).
+  Prevented wrong current password (`401 INVALID_CREDENTIALS`) from expiring the session; coerced shared PDF previews to `application/pdf` blobs; cleared thumbnail cache, expanded folders, and global drop listeners on sign-out/account switch; propagated active shared workspace in folder-merge uploads and labels; fixed datepicker Escape layering, toast timer/focus handling, update drawer teardown, member-add permission flicker, and transfer settings rollback.
+- **CLI & updater hardening** (`packages/cli/src/`, `apps/updater/update-agent.mjs`, `scripts/deploy/update.sh`).
+  URI-encoded `x-file-name` for non-ASCII uploads, aborted resumable uploads without calling `/complete`, blocked remote path traversal in `sync`/`download`, fixed global `--token` and `--workspace` propagation, streamed `version download`, validated manifest `version`/`image` strictly, eliminated shell interpolation in `.env`/`package.json` writes, and added timing-safe auth and timeouts in the update agent.
+
 ## [0.33.0] - 2026-12-25
 
 ### Added

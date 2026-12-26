@@ -98,6 +98,7 @@ export async function sha256Stream(source, { signal, onProgress } = {}) {
  */
 /** A worker that never says anything is treated as blocked, not as "slow". */
 const WORKER_START_TIMEOUT = 8000;
+const WORKER_STALL_TIMEOUT = 25000;
 let sharedWorker = null;
 let workerDisabled = false;
 let requestSeq = 0;
@@ -130,11 +131,12 @@ function failWorker(state, reason) {
   const jobs = Array.from(state.jobs.values());
   state.jobs.clear();
   for (const job of jobs) {
+    if (job.stallTimer) { clearTimeout(job.stallTimer); job.stallTimer = null; }
     if (job.removeAbort) job.removeAbort();
     const error = workerUnavailableError(reason);
     // A worker that has answered before is not "unavailable": its failure is a
     // real error for this request, and a retry is the caller's decision.
-    error.workerUnavailable = !state.responded;
+    error.workerUnavailable = !state.responded || reason === 'worker stalled';
     job.reject(error);
   }
 }
@@ -165,10 +167,12 @@ function receive(state, data) {
     const loaded = Math.min(Math.max(0, Number(data.loaded) || 0), job.size);
     if (loaded <= job.loaded) return;
     job.loaded = loaded;
+    job.armStall?.();
     try { if (job.onProgress) job.onProgress(loaded); } catch { /* listener's problem */ }
     return;
   }
   state.jobs.delete(data.id);
+  if (job.stallTimer) { clearTimeout(job.stallTimer); job.stallTimer = null; }
   if (job.removeAbort) job.removeAbort();
   if (data.type === 'done') {
     job.resolve(String(data.hash || ''));
@@ -213,10 +217,11 @@ function cancelInWorker(state, id) {
   try { state.worker.postMessage({ type: 'cancel', id }); } catch { /* worker is gone */ }
 }
 
-function hashInWorker(blob, { signal, onProgress, startTimeout } = {}) {
+function hashInWorker(blob, { signal, onProgress, startTimeout, stallTimeout } = {}) {
   if (signal && signal.aborted) return Promise.reject(abortError());
   const state = createWorker(startTimeout);
   if (!state) return Promise.reject(workerUnavailableError('no background worker'));
+  const stallMs = Number(stallTimeout) > 0 ? Number(stallTimeout) : WORKER_STALL_TIMEOUT;
   return new Promise((resolve, reject) => {
     const id = 'sha256-' + (requestSeq += 1).toString(36);
     const job = {
@@ -226,10 +231,23 @@ function hashInWorker(blob, { signal, onProgress, startTimeout } = {}) {
       resolve,
       reject,
       removeAbort: null,
+      stallTimer: null,
+      armStall: null,
     };
+    const armStall = () => {
+      if (job.stallTimer) clearTimeout(job.stallTimer);
+      job.stallTimer = setTimeout(() => {
+        if (!state.jobs.has(id)) return;
+        failWorker(state, 'worker stalled');
+      }, stallMs);
+      if (job.stallTimer && typeof job.stallTimer.unref === 'function') job.stallTimer.unref();
+    };
+    job.armStall = armStall;
     state.jobs.set(id, job);
+    armStall();
     const withdraw = () => {
       if (!state.jobs.delete(id)) return false;
+      if (job.stallTimer) { clearTimeout(job.stallTimer); job.stallTimer = null; }
       if (job.removeAbort) job.removeAbort();
       return true;
     };
@@ -267,14 +285,14 @@ function hashInWorker(blob, { signal, onProgress, startTimeout } = {}) {
  * `startTimeout` is only for tests: it bounds how long a worker may stay silent
  * before it is considered blocked.
  */
-export async function sha256Background(blob, { signal, onProgress, startTimeout } = {}) {
+export async function sha256Background(blob, { signal, onProgress, startTimeout, stallTimeout } = {}) {
   const report = typeof onProgress === 'function' ? onProgress : null;
   let reported = false;
   const watch = report
     ? (loaded) => { reported = true; report(loaded); }
     : null;
   try {
-    return await hashInWorker(blob, { signal, onProgress: watch, startTimeout });
+    return await hashInWorker(blob, { signal, onProgress: watch, startTimeout, stallTimeout });
   } catch (error) {
     if (error && error.name === 'AbortError') throw error;
     // A worker that already delivered bytes is not "unavailable": re-reading

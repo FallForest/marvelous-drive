@@ -76,7 +76,7 @@ export async function readJson(req, limit = 1024 * 1024) {
  * Returns the temp path, byte count, and sha256 so callers can either promote
  * the file to a blob or discard it. Oversized bodies are cut off at `limit`.
  */
-export async function spoolBody(req, { limit = config.maxUploadBytes, tmpDir = config.tmpDir, prefix = 'upload' } = {}) {
+export async function spoolBody(req, { limit = config.maxUploadBytes, tmpDir = config.tmpDir, prefix = 'upload', idleTimeoutMs = 30_000 } = {}) {
   const target = join(tmpDir, `${prefix}-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.part`)
   const hash = createHash('sha256')
   let size = 0
@@ -85,8 +85,20 @@ export async function spoolBody(req, { limit = config.maxUploadBytes, tmpDir = c
     out.on('error', reject)
     out.on('finish', resolve)
   })
+  finished.catch(() => {})
+  let idleTimer = null
+  const armIdleTimer = () => {
+    if (idleTimer) clearTimeout(idleTimer)
+    if (!(idleTimeoutMs > 0)) return
+    idleTimer = setTimeout(() => {
+      req.destroy(fail(408, 'REQUEST_TIMEOUT', 'Upload timed out.'))
+    }, idleTimeoutMs)
+    idleTimer.unref?.()
+  }
   try {
+    armIdleTimer()
     for await (const chunk of req) {
+      armIdleTimer()
       size += chunk.length
       if (size > limit) throw fail(413, 'FILE_TOO_LARGE', `Files are limited to ${limit} bytes.`)
       hash.update(chunk)
@@ -99,6 +111,8 @@ export async function spoolBody(req, { limit = config.maxUploadBytes, tmpDir = c
     out.destroy()
     await unlink(target).catch(() => {})
     throw error
+  } finally {
+    if (idleTimer) clearTimeout(idleTimer)
   }
 }
 
@@ -244,11 +258,17 @@ const COMPRESS_MIN_BYTES = 1024
  * falling back to index.html for client-side routes.
  */
 export async function serveStatic(req, res, rootDir, urlPath) {
-  const decoded = decodeURIComponent(urlPath.split('?')[0])
+  let decoded
+  try {
+    decoded = decodeURIComponent(urlPath.split('?')[0])
+  } catch {
+    throw fail(400, 'INVALID_INPUT', 'Malformed URL encoding.')
+  }
   const relative = normalize(decoded).replace(/^([/\\])+/, '')
   if (relative.split(sep).includes('..')) throw fail(404, 'NOT_FOUND', 'File was not found.')
   const target = join(rootDir, relative)
-  if (!target.startsWith(rootDir)) throw fail(404, 'NOT_FOUND', 'File was not found.')
+  const rootPrefix = rootDir.endsWith(sep) ? rootDir : rootDir + sep
+  if (target !== rootDir && !target.startsWith(rootPrefix)) throw fail(404, 'NOT_FOUND', 'File was not found.')
   const info = await stat(target).catch(() => null)
   if (info?.isFile()) {
     const isHtml = extname(target).toLowerCase() === '.html'
@@ -298,7 +318,10 @@ export async function serveStatic(req, res, rootDir, urlPath) {
     }
     res.writeHead(200, { ...headers, 'content-length': info.size })
     if (req.method === 'HEAD') { res.end(); return }
-    createReadStream(target).pipe(res)
+    const fileStream = createReadStream(target)
+    fileStream.on('error', () => { if (!res.destroyed) res.destroy() })
+    res.once('close', () => fileStream.destroy())
+    fileStream.pipe(res)
     return
   }
   const index = join(rootDir, 'index.html')
@@ -310,5 +333,8 @@ export async function serveStatic(req, res, rootDir, urlPath) {
     'cache-control': 'no-store',
   })
   if (req.method === 'HEAD') { res.end(); return }
-  createReadStream(index).pipe(res)
+  const indexStream = createReadStream(index)
+  indexStream.on('error', () => { if (!res.destroyed) res.destroy() })
+  res.once('close', () => indexStream.destroy())
+  indexStream.pipe(res)
 }

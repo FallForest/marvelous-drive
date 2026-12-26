@@ -125,20 +125,22 @@ export async function quarantineBlobs(entries) {
   await mkdir(dir, { recursive: true })
   let moved = 0
   for (const entry of entries || []) {
-    const target = join(dir, entry.hash + '.' + Date.now())
+    const hash = typeof entry?.hash === 'string' ? entry.hash : ''
+    if (!/^[a-f0-9]{64}$/.test(hash)) continue
+    const target = join(dir, hash + '.' + Date.now())
     try {
       // Copy out through the backend, then drop the store entry: a remote tier has
       // no file to rename, so a rename here would only work on local disk.
-      const info = await backend.stat(entry.hash)
+      const info = await backend.stat(hash)
       if (info) {
-        await writeFile(target, await readBlob(backend, entry.hash))
+        await writeFile(target, await readBlob(backend, hash))
         moved += 1
       }
     } catch {
       // Already gone is fine: the row is dropped either way.
     }
-    await backend.remove(entry.hash)
-    db.prepare('DELETE FROM blobs WHERE hash=?').run(entry.hash)
+    await backend.remove(hash)
+    db.prepare('DELETE FROM blobs WHERE hash=?').run(hash)
   }
   return { moved }
 }

@@ -270,7 +270,13 @@ export const downloadCommand = {
     const target = requirePositional(ctx, 0, 'NODE');
     const client = ctx.api();
     const node = await resolveFileNode(client, target);
-    let destination = ctx.positional[1] ?? node.name;
+    let destination = ctx.positional[1];
+    if (destination === undefined) {
+      if (!node.name || node.name === '.' || node.name === '..' || node.name.includes('/') || node.name.includes('\\')) {
+        throw new CliError('Refusing unsafe remote filename: ' + JSON.stringify(node.name), EXIT.ERROR, { code: 'UNSAFE_NAME' });
+      }
+      destination = basename(node.name);
+    }
     if (destination !== '-') {
       destination = resolve(destination);
       if (!ctx.flags.bool('resume')) {

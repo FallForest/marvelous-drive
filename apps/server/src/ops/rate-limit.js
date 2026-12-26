@@ -15,6 +15,14 @@ function bucketFor(key) {
   const now = Date.now()
   const existing = buckets.get(key)
   if (!existing || existing.resetAt <= now) {
+    if (buckets.size >= 4096) {
+      sweep(now)
+      while (buckets.size >= 4096) {
+        const oldest = buckets.keys().next().value
+        if (oldest === undefined) break
+        buckets.delete(oldest)
+      }
+    }
     const fresh = { count: 0, resetAt: now + WINDOW_MS }
     buckets.set(key, fresh)
     return fresh

@@ -37,10 +37,19 @@ export const config = {
   /** Public registration mode: 'open' (default), 'first' (first user only), or 'closed'. */
   allowRegister: (() => {
     const raw = String(process.env.DRIVE_ALLOW_REGISTER ?? '').trim().toLowerCase()
-    if (raw === '0' || raw === 'false' || raw === 'no' || raw === 'off') return 'closed'
+    if (['0', 'false', 'no', 'off', 'closed', 'disabled'].includes(raw)) return 'closed'
     if (raw === 'first' || raw === 'bootstrap') return 'first'
     return 'open'
   })(),
+  /** Optional comma-separated list of instance admin emails; defaults to earliest user. */
+  adminEmails: new Set(
+    String(process.env.DRIVE_ADMIN_EMAILS || '')
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean),
+  ),
+  /** Trust X-Forwarded-For only when behind a configured reverse proxy. */
+  trustProxy: ['1', 'true', 'yes'].includes(String(process.env.DRIVE_TRUST_PROXY || '').trim().toLowerCase()),
   /**
    * Self-update. All three are optional; with none of them set the API simply
    * reports "updates are not configured" and the account menu hides the entry.

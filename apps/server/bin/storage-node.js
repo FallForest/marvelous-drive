@@ -27,17 +27,18 @@ const flag = (name, fallback) => {
   return index >= 0 && args[index + 1] ? args[index + 1] : fallback
 }
 
-const rootDir = resolve(flag('dir', process.env.DRIVE_NODE_DIR || ''))
+const rawDir = flag('dir', process.env.DRIVE_NODE_DIR || '')
 const token = flag('token', process.env.DRIVE_NODE_TOKEN || '')
 const name = flag('name', process.env.DRIVE_NODE_NAME || 'storage-node')
 const port = Number(flag('port', process.env.PORT || 4501))
 const host = flag('host', process.env.HOST || '127.0.0.1')
 const capacityBytes = Number(flag('capacity', process.env.DRIVE_NODE_CAPACITY_BYTES || 0))
 
-if (!rootDir) {
+if (!rawDir) {
   console.error('storage-node: DRIVE_NODE_DIR is required (where blobs are stored).')
   process.exit(2)
 }
+const rootDir = resolve(rawDir)
 if (!token) {
   console.error('storage-node: DRIVE_NODE_TOKEN is required. An open node is a public write endpoint.')
   process.exit(2)

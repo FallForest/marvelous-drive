@@ -5,7 +5,7 @@ import { fail, sendBlob, sendJson, sendRaw, spoolBody } from '../http.js'
 import { adoptBlob, releaseBlob, retainBlob } from '../storage/blobs.js'
 import { backend, readBlobBuffer } from '../storage/backend.js'
 import {
-  findFileByName, nodeJson, normalizeConflictStrategy, normalizeName, requireFile, uploadConditions, upsertFile,
+  findFileByName, nodeJson, normalizeConflictStrategy, normalizeName, requireFile, requireWritableNode, uploadConditions, upsertFile,
 } from '../nodes.js'
 import { recordVersion, listVersions } from '../versions.js'
 import { recordAudit } from '../ops/audit.js'
@@ -122,7 +122,13 @@ function nameFromRequest(url, req) {
   const queryName = url.searchParams.get('name')
   if (queryName) return queryName
   const header = String(req.headers['x-file-name'] || '').trim()
-  if (header) return decodeURIComponent(header)
+  if (header) {
+    try {
+      return decodeURIComponent(header)
+    } catch {
+      throw fail(400, 'INVALID_INPUT', 'Invalid X-File-Name encoding.')
+    }
+  }
   const disposition = String(req.headers['content-disposition'] || '')
   const match = /filename\*?=(?:UTF-8''|")?([^";]+)/i.exec(disposition)
   if (match) { try { return decodeURIComponent(match[1]) } catch { return match[1] } }
@@ -197,17 +203,18 @@ export function registerFileRoutes(router) {
     }
     assertWithinQuota(user.id, size, replacedBytesFor(user.id, parentId, name, workspaceId))
     retainBlob(sha256)
+    let result
     try {
-      const result = upsertFile(user.id, { name, parentId, mime, size, blobHash: sha256, onConflict, workspaceId, ...conditions })
-      if (result.skipped) await releaseBlob(sha256)
-      if (result.previousBlob) await releaseBlob(result.previousBlob)
-      recordAudit(user.id, 'instant-upload', { nodeId: result.node.id, detail: name + ' · ' + size + 'B dedup', ip: ctx.ip })
-      await indexNode({ ...result.node, user_id: user.id })
-      sendJson(ctx.res, result.skipped ? 200 : 201, uploadPayload(result, { deduplicated: true }))
+      result = upsertFile(user.id, { name, parentId, mime, size, blobHash: sha256, onConflict, workspaceId, ...conditions })
     } catch (error) {
       await releaseBlob(sha256)
       throw error
     }
+    if (result.skipped) await releaseBlob(sha256)
+    if (result.previousBlob) await releaseBlob(result.previousBlob)
+    recordAudit(user.id, 'instant-upload', { nodeId: result.node.id, detail: name + ' · ' + size + 'B dedup', ip: ctx.ip })
+    await indexNode({ ...result.node, user_id: user.id })
+    sendJson(ctx.res, result.skipped ? 200 : 201, uploadPayload(result, { deduplicated: true }))
   })
 
   /**
@@ -270,6 +277,7 @@ export function registerFileRoutes(router) {
   router.put('/api/v1/files/:id/content', async (ctx) => {
     const user = userFromRequest(ctx.req, ctx.url)
     const row = requireFile(user.id, ctx.params.id)
+    requireWritableNode(user.id, row.id)
     const expectedRaw = ctx.url.searchParams.get('expectedVersion')
     let expectedVersion
     if (expectedRaw !== null) {
@@ -330,10 +338,12 @@ export function registerFileRoutes(router) {
     if (!row.blob_hash) ctx.fail(404, 'NOT_FOUND', 'This file has no content yet.')
     touchBlob(row.blob_hash)
     // Through the backend, not a path: a future tier/S3 blob has no local path.
+    const download = ctx.url.searchParams.get('download') === '1'
     await sendBlob(ctx.req, ctx.res, backend, row.blob_hash, {
       mime: row.mime || 'application/octet-stream',
-      download: ctx.url.searchParams.get('download') === '1',
+      download,
       filename: row.name,
+      headers: download ? undefined : { 'Content-Security-Policy': 'sandbox' },
     })
   })
 
@@ -407,25 +417,30 @@ export function registerFileRoutes(router) {
     const suffix = row.name.match(/\.[^.]+$/) ? row.name.slice(row.name.lastIndexOf('.')) : ''
     const base = suffix ? row.name.slice(0, -suffix.length) : row.name
     const filename = base + ' (v' + version.version + ')' + suffix
+    const download = ctx.url.searchParams.get('download') === '1'
     await sendBlob(ctx.req, ctx.res, backend, version.blob_hash, {
       mime: version.mime || row.mime || 'application/octet-stream',
-      download: ctx.url.searchParams.get('download') === '1',
+      download,
       filename,
+      headers: download ? undefined : { 'Content-Security-Policy': 'sandbox' },
     })
   })
 
   router.post('/api/v1/files/:id/versions/:versionId/restore', async (ctx) => {
     const user = userFromRequest(ctx.req, ctx.url)
     const row = requireFile(user.id, ctx.params.id)
+    requireWritableNode(user.id, row.id)
     const input = await ctx.json()
     const expected = Number(input.expectedVersion ?? row.version)
     if (expected !== row.version) ctx.fail(409, 'VERSION_CONFLICT', `File is at version ${row.version}; reload and retry.`)
     const version = db.prepare('SELECT * FROM node_versions WHERE id=? AND node_id=?').get(ctx.params.versionId, row.id)
     if (!version) ctx.fail(404, 'NOT_FOUND', 'Version was not found.')
-    recordVersion(row, user.id)
-    if (version.blob_hash) retainBlob(version.blob_hash)
-    db.prepare('UPDATE nodes SET size=?, mime=?, blob_hash=?, version=version+1, updated_at=? WHERE id=?')
-      .run(version.size, version.mime, version.blob_hash, nowIso(), row.id)
+    transaction(() => {
+      recordVersion(row, user.id)
+      if (version.blob_hash) retainBlob(version.blob_hash)
+      db.prepare('UPDATE nodes SET size=?, mime=?, blob_hash=?, version=version+1, updated_at=? WHERE id=?')
+        .run(version.size, version.mime, version.blob_hash, nowIso(), row.id)
+    })
     // The version row keeps its own reference; the node now points at the old
     // bytes, so the node's reference to the replaced blob has to go.
     if (row.blob_hash) await releaseBlob(row.blob_hash)
@@ -440,16 +455,37 @@ export function registerFileRoutes(router) {
     const user = userFromRequest(ctx.req, ctx.url)
     const row = requireFile(user.id, ctx.params.id)
     if (!row.blob_hash) ctx.fail(404, 'NOT_FOUND', 'This file has no content yet.')
-    const limit = Math.min(Number(ctx.url.searchParams.get('limit') || 512 * 1024), 4 * 1024 * 1024)
-    // Read through the backend so a remote tier works here too.
-    const buffer = await readBlobBuffer(backend, row.blob_hash)
-    const slice = buffer.subarray(0, limit)
+    const rawLimit = Number(ctx.url.searchParams.get('limit') || 512 * 1024)
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(rawLimit, 4 * 1024 * 1024)) : 512 * 1024
+    // Read only up to `limit + 1` bytes so large files are not buffered in memory.
+    const stream = backend.get(row.blob_hash)
+    const chunks = []
+    let collected = 0
+    let truncated = false
+    try {
+      for await (const chunk of stream) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+        const remaining = limit - collected
+        if (buf.length > remaining) {
+          if (remaining > 0) {
+            chunks.push(buf.subarray(0, remaining))
+            collected += remaining
+          }
+          truncated = true
+          break
+        }
+        chunks.push(buf)
+        collected += buf.length
+      }
+    } finally {
+      stream.destroy()
+    }
     sendJson(ctx.res, 200, {
       id: row.id,
       name: row.name,
       mime: row.mime,
-      truncated: buffer.length > limit,
-      text: slice.toString('utf8'),
+      truncated,
+      text: Buffer.concat(chunks, collected).toString('utf8'),
     })
   })
 }

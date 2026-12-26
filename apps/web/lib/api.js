@@ -274,7 +274,9 @@ export async function request(path, options) {
     const code = (envelope && envelope.code) || 'HTTP_' + response.status;
     const message = (envelope && envelope.message) || FALLBACK_MESSAGE[response.status] || ('请求失败（' + response.status + '）');
     const error = new ApiError(message, { status: response.status, code, payload });
-    if (response.status === 401) expireSession(auth);
+    if (response.status === 401 && opts.expireOn401 !== false && code !== 'INVALID_CREDENTIALS') {
+      expireSession(auth);
+    }
     throw error;
   }
 
@@ -833,15 +835,17 @@ export function putRaw(path, blob, options) {
     error.name = 'AbortError';
     return error;
   };
+  const blobBytes = blob && typeof blob.size === 'number' && Number.isFinite(blob.size) ? blob.size : 0;
+  const defaultResponseMs = Math.max(12_000, Math.min(45_000, Math.ceil(blobBytes / (128 * 1024)) * 1000));
   const stallMs = opts.stallTimeoutMs === false
     ? 0
-    : (opts.stallTimeoutMs !== undefined ? Math.max(0, Number(opts.stallTimeoutMs) || 0) : 30000);
+    : (opts.stallTimeoutMs !== undefined ? Math.max(0, Number(opts.stallTimeoutMs) || 0) : 10_000);
   const connectMs = opts.connectTimeoutMs !== undefined
     ? Math.max(0, Number(opts.connectTimeoutMs) || 0)
-    : (opts.stallTimeoutMs !== undefined ? stallMs : 45000);
+    : (opts.stallTimeoutMs !== undefined ? stallMs : 12_000);
   const responseMs = opts.responseTimeoutMs !== undefined
     ? Math.max(0, Number(opts.responseTimeoutMs) || 0)
-    : (opts.stallTimeoutMs !== undefined ? stallMs : 60000);
+    : (opts.stallTimeoutMs !== undefined ? stallMs : defaultResponseMs);
 
   return new Promise((resolve, reject) => {
     if (opts.signal && opts.signal.aborted) {
@@ -853,13 +857,25 @@ export function putRaw(path, blob, options) {
     let timer = null;
     let lastLoaded = -1;
     let uploadCompleted = false;
+    let lastActivityAt = Date.now();
+    let activeTimeoutMs = 0;
     let onAbort = null;
+    let onOnline = null;
+    let onVisibility = null;
 
     const cleanup = () => {
       if (timer) { clearTimeout(timer); timer = null; }
       if (onAbort && opts.signal && typeof opts.signal.removeEventListener === 'function') {
         opts.signal.removeEventListener('abort', onAbort);
         onAbort = null;
+      }
+      if (onOnline && typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('online', onOnline);
+        onOnline = null;
+      }
+      if (onVisibility && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onVisibility);
+        onVisibility = null;
       }
     };
     const settleResolve = (value) => {
@@ -874,18 +890,39 @@ export function putRaw(path, blob, options) {
       cleanup();
       reject(error);
     };
+    const abortTimeout = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      try { xhr.abort(); } catch { /* ignore */ }
+      reject(new ApiError('上传连接超时，请重试。', { status: 408, code: 'UPLOAD_TIMEOUT' }));
+    };
     const armTimer = (ms) => {
       if (timer) { clearTimeout(timer); timer = null; }
+      lastActivityAt = Date.now();
+      activeTimeoutMs = ms > 0 ? ms : 0;
       if (!(ms > 0) || settled) return;
-      timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        try { xhr.abort(); } catch { /* ignore */ }
-        reject(new ApiError('上传连接超时，请重试。', { status: 408, code: 'UPLOAD_TIMEOUT' }));
-      }, ms);
+      timer = setTimeout(abortTimeout, ms);
       if (timer && typeof timer.unref === 'function') timer.unref();
     };
+    const checkStale = () => {
+      if (!settled && activeTimeoutMs > 0 && (Date.now() - lastActivityAt >= activeTimeoutMs)) {
+        abortTimeout();
+      }
+    };
+
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      onOnline = () => {
+        if (!settled && Date.now() - lastActivityAt >= 2000) abortTimeout();
+      };
+      window.addEventListener('online', onOnline);
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      onVisibility = () => {
+        if (document.visibilityState === 'visible') checkStale();
+      };
+      document.addEventListener('visibilitychange', onVisibility);
+    }
 
     xhr.open('PUT', apiUrl(path), true);
     if (token) xhr.setRequestHeader('Authorization', 'Bearer ' + token);

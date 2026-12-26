@@ -12,12 +12,12 @@ import { acquireLock, activeLock, releaseLock } from '../ops/locks.js'
 import { assertWithinQuota } from '../ops/quota.js'
 import { removeFromIndex, renameInIndex } from '../ops/search-index.js'
 import { queueIndex as indexNode } from '../ops/index-jobs.js'
-import { dropVersions } from '../versions.js'
 import {
-  childrenCount, createNode, getNode, isVisibleDescendant, nodeJson, normalizeName, pathTo, requireNode,
-  restoreNode, subtreeIds, trashDuplicateNode, trashNode, uniqueName, updateNode, upsertFile,
+  childrenCount, createNode, getNode, isVisibleDescendant, nodeJson, normalizeName, pathTo,
+  purgeTrashNodes, requireNode, requireWritableNode, restoreNode, trashDuplicateNode, trashNode,
+  uniqueName, updateNode,
 } from '../nodes.js'
-import { requireWorkspaceMember } from '../workspaces.js'
+import { requireWorkspaceMember, requireWorkspaceWriter, workspaceFor } from '../workspaces.js'
 
 /**
  * Node tree routes: listing, creation, rename/move, trash, restore, purge,
@@ -133,6 +133,14 @@ function listNodes(userId, { parentId, trash, starred, sort = 'name', kind, q = 
     // the folder by the route (requireFolder/requireNode) before this runs.
     where.push('(user_id=? OR EXISTS (SELECT 1 FROM memberships m WHERE m.user_id=? AND m.workspace_id=nodes.workspace_id))')
     params.push(userId, userId)
+  } else if (!trash && !starred && (parentId === null || parentId === '' || parentId === 'root')) {
+    const ownWs = workspaceFor(userId)
+    where.push('user_id=?')
+    params.push(userId)
+    if (ownWs) {
+      where.push('workspace_id=?')
+      params.push(ownWs.id)
+    }
   } else {
     where.push('user_id=?')
     params.push(userId)
@@ -252,6 +260,7 @@ function listNodes(userId, { parentId, trash, starred, sort = 'name', kind, q = 
  */
 async function sendArchive(ctx, userId, { parentId, baseName, build }) {
   const temporary = ctx.url.searchParams.get('temporary') === '1'
+  const cleanBaseName = normalizeName(baseName)
 
   const startPackage = async ({ signal, onProgress } = {}) => {
     const blob = await build({ signal, onProgress })
@@ -263,7 +272,7 @@ async function sendArchive(ctx, userId, { parentId, baseName, build }) {
     }
     if (temporary) {
       try {
-        return await createArchiveDownload(userId, normalizeName(baseName), blob)
+        return await createArchiveDownload(userId, cleanBaseName, blob)
       } catch (error) {
         // The registry took the adoption; a failed row leaves no owner for it.
         await releaseBlob(blob.hash)
@@ -272,8 +281,9 @@ async function sendArchive(ctx, userId, { parentId, baseName, build }) {
     }
     let node
     try {
-      const name = uniqueName(userId, parentId, baseName)
-      node = upsertFile(userId, { name, parentId, mime: 'application/zip', size: blob.size, blobHash: blob.hash }).node
+      assertWithinQuota(userId, blob.size)
+      const name = uniqueName(userId, parentId, cleanBaseName)
+      node = createNode(userId, { name, kind: 'file', parentId, mime: 'application/zip', size: blob.size, blobHash: blob.hash })
     } catch (error) {
       // adoptBlob already took a reference; no node owns it now.
       await releaseBlob(blob.hash)
@@ -400,7 +410,7 @@ export function registerNodeRoutes(router) {
    */
   router.post('/api/v1/nodes/:id/lock', async (ctx) => {
     const user = userFromRequest(ctx.req, ctx.url)
-    const row = requireNode(user.id, ctx.params.id)
+    const row = requireWritableNode(user.id, ctx.params.id)
     const input = await ctx.json().catch(() => ({}))
     const { lock, tookOver, supersededClient } = acquireLock(row.id, user.id, {
       client: String(input.client || '').slice(0, 80),
@@ -413,7 +423,7 @@ export function registerNodeRoutes(router) {
 
   router.delete('/api/v1/nodes/:id/lock', async (ctx) => {
     const user = userFromRequest(ctx.req, ctx.url)
-    const row = requireNode(user.id, ctx.params.id)
+    const row = requireWritableNode(user.id, ctx.params.id)
     const result = releaseLock(row.id, user.id, { client: ctx.url.searchParams.get('client') ?? undefined })
     sendJson(ctx.res, 200, result)
   })
@@ -474,6 +484,8 @@ export function registerNodeRoutes(router) {
   router.post('/api/v1/nodes/merge-children', async (ctx) => {
     const user = userFromRequest(ctx.req, ctx.url)
     const input = await ctx.json(512 * 1024)
+    const workspaceId = input.workspaceId ? String(input.workspaceId) : null
+    if (workspaceId) requireWorkspaceMember(user.id, workspaceId)
     const lookups = input.lookups
     if (!Array.isArray(lookups)) ctx.fail(400, 'INVALID_INPUT', 'lookups must be an array.')
     if (!lookups.length) ctx.fail(400, 'INVALID_INPUT', 'lookups must contain at least one entry.')
@@ -514,11 +526,12 @@ export function registerNodeRoutes(router) {
                     AND n.name = json_extract(j.value, '$.name')
                     AND n.kind = json_extract(j.value, '$.kind')
        WHERE n.deleted_at IS NULL
-         AND (n.user_id=?
+         AND (
+              (json_extract(j.value, '$.parentId') IS NULL AND ((? IS NOT NULL AND n.workspace_id=?) OR (? IS NULL AND n.user_id=?)))
               OR (json_extract(j.value, '$.parentId') IS NOT NULL
-                  AND EXISTS (SELECT 1 FROM memberships m WHERE m.user_id=? AND m.workspace_id=n.workspace_id)))
+                  AND (n.user_id=? OR EXISTS (SELECT 1 FROM memberships m WHERE m.user_id=? AND m.workspace_id=n.workspace_id))))
        ORDER BY j.key, n.id`)
-      .all(JSON.stringify(wanted), user.id, user.id)
+      .all(JSON.stringify(wanted), workspaceId, workspaceId, workspaceId, user.id, user.id, user.id)
     const first = new Map()
     for (const row of rows) if (!first.has(row.position)) first.set(row.position, row)
     // The compact node shape on purpose: a merge compares ids, sizes and blob
@@ -585,31 +598,16 @@ export function registerNodeRoutes(router) {
   router.delete('/api/v1/trash', async (ctx) => {
     const user = userFromRequest(ctx.req, ctx.url)
     const workspace = ctx.url.searchParams.get('workspace') || null
-    let rows
+    let isAdmin = false
     if (workspace) {
-      const membership = requireWorkspaceMember(user.id, workspace)
-      rows = membership.role === 'admin'
-        ? db.prepare('SELECT id, blob_hash FROM nodes WHERE workspace_id=? AND deleted_at IS NOT NULL').all(workspace)
-        : db.prepare('SELECT id, blob_hash FROM nodes WHERE workspace_id=? AND user_id=? AND deleted_at IS NOT NULL').all(workspace, user.id)
-    } else {
-      rows = db.prepare('SELECT id, blob_hash FROM nodes WHERE user_id=? AND deleted_at IS NOT NULL').all(user.id)
+      const membership = requireWorkspaceWriter(user.id, workspace)
+      isAdmin = membership.role === 'admin'
     }
-    if (!rows.length) {
-      sendJson(ctx.res, 200, { ok: true, purged: 0 })
-      return
+    const result = await purgeTrashNodes(user.id, { workspaceId: workspace, isAdmin })
+    if (result.purged > 0) {
+      recordAudit(user.id, 'empty-trash', { detail: result.purged + ' 项', ip: ctx.ip })
     }
-    const ids = rows.map((row) => row.id)
-    const blobHashes = rows.map((row) => row.blob_hash).filter(Boolean)
-    for (let i = 0; i < ids.length; i += 500) {
-      const chunk = ids.slice(i, i + 500)
-      const placeholders = chunk.map(() => '?').join(',')
-      await dropVersions(chunk)
-      db.prepare(`DELETE FROM nodes WHERE id IN (${placeholders})`).run(...chunk)
-    }
-    for (const hash of blobHashes) await releaseBlob(hash)
-    for (const id of ids) removeFromIndex(id)
-    recordAudit(user.id, 'empty-trash', { detail: ids.length + ' 项', ip: ctx.ip })
-    sendJson(ctx.res, 200, { ok: true, purged: ids.length })
+    sendJson(ctx.res, 200, { ok: true, purged: result.purged })
   })
 
   router.post('/api/v1/trash/restore', async (ctx) => {
@@ -618,7 +616,7 @@ export function registerNodeRoutes(router) {
     const workspace = ctx.url.searchParams.get('workspace') || (input.workspaceId ? String(input.workspaceId) : null)
     let rows
     if (workspace) {
-      requireWorkspaceMember(user.id, workspace)
+      requireWorkspaceWriter(user.id, workspace)
       rows = db.prepare('SELECT id, parent_id, deleted_at, name FROM nodes WHERE workspace_id=? AND deleted_at IS NOT NULL').all(workspace)
     } else {
       rows = db.prepare('SELECT id, parent_id, deleted_at, name FROM nodes WHERE user_id=? AND deleted_at IS NOT NULL').all(user.id)
@@ -743,20 +741,16 @@ export function registerNodeRoutes(router) {
 
   router.delete('/api/v1/nodes/:id/permanent', async (ctx) => {
     const user = userFromRequest(ctx.req, ctx.url)
-    const row = requireNode(user.id, ctx.params.id)
+    const row = requireWritableNode(user.id, ctx.params.id)
     if (!row.deleted_at) ctx.fail(400, 'INVALID_INPUT', 'Only trashed items can be deleted permanently.')
-    const ids = subtreeIds(user.id, row.id)
-    const placeholders = ids.map(() => '?').join(',')
-    const blobRows = db.prepare(`SELECT blob_hash FROM nodes WHERE id IN (${placeholders}) AND blob_hash IS NOT NULL`).all(...ids)
-    await dropVersions(ids)
-    db.prepare(`DELETE FROM nodes WHERE id IN (${placeholders})`).run(...ids)
-    for (const blob of blobRows) await releaseBlob(blob.blob_hash)
-    sendJson(ctx.res, 200, { ok: true, purged: ids.length })
+    const result = await purgeTrashNodes(user.id, { nodeIds: [row.id] })
+    recordAudit(user.id, 'purge', { nodeId: row.id, detail: row.name, ip: ctx.ip })
+    sendJson(ctx.res, 200, { ok: true, purged: result.purged })
   })
 
   router.put('/api/v1/nodes/:id/star', async (ctx) => {
     const user = userFromRequest(ctx.req, ctx.url)
-    const row = requireNode(user.id, ctx.params.id)
+    const row = requireWritableNode(user.id, ctx.params.id)
     const input = await ctx.json()
     const starred = Boolean(input.starred)
     db.prepare('UPDATE nodes SET starred=?, updated_at=? WHERE id=?').run(starred ? 1 : 0, nowIso(), row.id)
@@ -784,7 +778,7 @@ export function registerNodeRoutes(router) {
     const targetWorkspace = targetParent
       ? null
       : (input.workspaceId ? String(input.workspaceId) : source.workspace_id)
-    if (targetWorkspace) requireWorkspaceMember(user.id, targetWorkspace)
+    if (targetWorkspace) requireWorkspaceWriter(user.id, targetWorkspace)
 
     const totalBytes = source.kind === 'file'
       ? (source.size || 0)

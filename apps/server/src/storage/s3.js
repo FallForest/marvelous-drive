@@ -1,8 +1,9 @@
-import { createHash, createHmac } from 'node:crypto'
-import { createReadStream } from 'node:fs'
-import { mkdir, stat, unlink, writeFile } from 'node:fs/promises'
+import { createHash, createHmac, randomUUID } from 'node:crypto'
+import { createReadStream, createWriteStream } from 'node:fs'
+import { mkdir, rename, stat, unlink } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { Readable } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
 
 /**
  * S3 (and S3-compatible: MinIO, R2, B2) storage backend.
@@ -144,12 +145,20 @@ export class S3Backend {
     return this.forcePathStyle ? url.host : this.bucket + '.' + url.host
   }
 
-  async request(method, key, { body, headers = {}, payloadHash, query } = {}) {
-    const url = new URL(this.endpoint)
+  async request(method, key, { body, headers = {}, payloadHash, query, timeoutMs = 120_000 } = {}) {
+    const targetUrl = new URL(this.endpoint)
+    if (!this.forcePathStyle) targetUrl.hostname = this.bucket + '.' + targetUrl.hostname
+    const basePath = targetUrl.pathname === '/' ? '' : targetUrl.pathname.replace(/\/+$/, '')
+    const rawPath = basePath + this.objectPath(key)
+    const encodedPath = rawPath.split('/').map((s) => uriEncode(s)).join('/')
+    targetUrl.pathname = encodedPath
+    if (query) {
+      for (const [k, v] of Object.entries(query)) targetUrl.searchParams.set(k, String(v ?? ''))
+    }
     const signed = signRequest({
       method,
-      host: this.hostFor(),
-      path: this.objectPath(key),
+      host: targetUrl.host,
+      path: rawPath,
       query,
       headers,
       payloadHash: payloadHash || EMPTY_SHA256,
@@ -159,13 +168,13 @@ export class S3Backend {
       region: this.region,
       service: 's3',
     })
-    const target = this.endpoint + this.objectPath(key)
     const init = {
       method,
       headers: {
         ...signed.headers,
         authorization: signed.authorization,
       },
+      signal: AbortSignal.timeout(timeoutMs),
     }
     if (body !== undefined) {
       init.body = body
@@ -178,7 +187,7 @@ export class S3Backend {
         init.headers['content-length'] = String(body.length ?? '')
       }
     }
-    const response = await this.fetchImpl(target, init)
+    const response = await this.fetchImpl(targetUrl.toString(), init)
     return response
   }
 
@@ -240,11 +249,16 @@ export class S3Backend {
    * of the abstraction and the reason ZIP assembly is slower here.
    */
   async link(key, targetPath) {
-    await mkdir(dirname(targetPath), { recursive: true })
-    const chunks = []
-    for await (const chunk of this.get(key)) chunks.push(chunk)
-    await writeFile(targetPath, Buffer.concat(chunks))
-    return targetPath
+    const dir = dirname(targetPath)
+    await mkdir(dir, { recursive: true })
+    const staging = join(dir, '.s3-link-' + randomUUID() + '.part')
+    try {
+      await pipeline(this.get(key), createWriteStream(staging))
+      await rename(staging, targetPath)
+      return targetPath
+    } finally {
+      await unlink(staging).catch(() => {})
+    }
   }
 
   /** No local path exists for a remote object. */

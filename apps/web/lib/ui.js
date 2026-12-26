@@ -12,7 +12,7 @@ import { createMorph, menuFrame, mountGlass, reducedMotion, unmountGlass } from 
 
 /* ── overlay stack: Escape closes the topmost layer only ──────── */
 const layers = [];
-function pushLayer(close, routeScoped = false) {
+export function pushLayer(close, routeScoped = false) {
   const entry = { close, routeScoped };
   layers.push(entry);
   return () => {
@@ -104,14 +104,23 @@ export function toast(message, options) {
   // Promote the layer only while the toast is actually moving (rule 2).
   markAnimating(node);
   // Keep the stack short: older notices fall off the top.
-  while (host.children.length > 4) host.removeChild(host.firstElementChild);
+  while (host.children.length > 4) {
+    const evicted = host.firstElementChild;
+    if (evicted && typeof evicted._dismiss === 'function') evicted._dismiss(true);
+    else { unmountGlass(evicted); evicted.remove(); }
+  }
 
   let timer = 0;
   let closed = false;
-  function dismiss() {
+  function dismiss(immediate) {
     if (closed) return;
     closed = true;
     if (timer) clearTimeout(timer);
+    if (immediate === true) {
+      unmountGlass(node);
+      node.remove();
+      return;
+    }
     node.classList.add('is-leaving');
     // Unmount on animationend, not on a guessed timeout: the exit is 140ms out
     // and the fallback only has to catch a node that never animates (reduced
@@ -128,10 +137,11 @@ export function toast(message, options) {
     node.addEventListener('animationend', onEnd);
     setTimeout(remove, prefersReducedMotion() ? 0 : DURATION.fast + 120);
   }
+  node._dismiss = dismiss;
   const timeout = opts.timeout === undefined ? (type === 'error' ? 6000 : 3400) : opts.timeout;
   if (timeout > 0) timer = setTimeout(dismiss, timeout);
   node.addEventListener('mouseenter', () => { if (timer) clearTimeout(timer); });
-  node.addEventListener('mouseleave', () => { timer = setTimeout(dismiss, 1600); });
+  node.addEventListener('mouseleave', () => { if (timeout > 0 && !closed) timer = setTimeout(dismiss, 1600); });
   return dismiss;
 }
 
@@ -634,7 +644,11 @@ export function openMenu(options) {
   activeMenu = { anchor, close };
   // preventScroll on every focus inside a popup: focusing an item must not move
   // the page out from under the control the popup is attached to.
-  requestAnimationFrame(() => { const first = menu.querySelector('.menu-item'); if (first) first.focus({ preventScroll: true }); });
+  requestAnimationFrame(() => {
+    if (menu.contains(document.activeElement)) return;
+    const first = menu.querySelector('.menu-item');
+    if (first) first.focus({ preventScroll: true });
+  });
   // `el` lets a caller move the caret inside the popup on open (Down/Up on a
   // menu button starts on the first/last row, per APG).
   return { close, el: menu };

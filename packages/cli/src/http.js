@@ -421,7 +421,7 @@ export async function uploadSimple(client, { parentId, name, filePath, bytes, co
   const result = await client.putBytes('/uploads', data, {
     query: { parentId, name, onConflict },
     contentType: mime ?? contentType ?? 'application/octet-stream',
-    headers: { 'x-file-name': name },
+    headers: { 'x-file-name': encodeURIComponent(name) },
     timeoutMs: client.uploadTimeoutMs
   });
   if (typeof onProgress === 'function') onProgress(data.length, data.length);
@@ -486,7 +486,9 @@ export async function uploadResumable(client, options) {
       skipped += 1;
       continue;
     }
-    if (signal?.aborted) break;
+    if (signal?.aborted) {
+      throw new CliError('Upload was aborted before completion.', EXIT.ERROR, { code: 'ABORTED' });
+    }
     const bytes = await readChunk(filePath, chunk.start, chunk.end);
     if (bytes.length !== chunk.length) {
       throw new CliError(

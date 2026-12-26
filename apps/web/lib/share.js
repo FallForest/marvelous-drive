@@ -371,7 +371,7 @@ export function openShareDialog(node, options) {
    * URL that was not just confirmed.
    */
   const shareItem = (share) => {
-    const availability = shareAvailability(share);
+    // Build share summary line using current availability.
     const body = h('div', { class: 'si-main' });
     const actions = h('div', { class: 'share-item-actions' });
 
@@ -1193,7 +1193,8 @@ async function renderSharedPreview(host, node, token, password, kind, url) {
     });
     if (!current()) return;
     if (kind === 'image' || kind === 'pdf') {
-      const objectUrl = URL.createObjectURL(blob);
+      const safeBlob = kind === 'pdf' ? new Blob([blob], { type: 'application/pdf' }) : blob;
+      const objectUrl = URL.createObjectURL(safeBlob);
       host.dataset.objectUrl = objectUrl;
       if (kind === 'image') mount(host, h('img', {
         class: 'preview-media',

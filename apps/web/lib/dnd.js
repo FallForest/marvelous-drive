@@ -153,7 +153,11 @@ export function onFolderDragOver(folderId, event) {
   event.stopPropagation();
   event.dataTransfer.dropEffect = 'move';
   markDropTarget(event.currentTarget, true);
-  if (badgeEl) badgeEl.textContent = '移动 ' + badgeEl.dataset.sourceLabel + ' → ' + (folderId ? session.index.byId.get(folderId).name : '我的云盘');
+  if (badgeEl) {
+    const ws = (store.state.workspaces || []).find((w) => w.id === store.state.activeWorkspaceId);
+    const rootName = ws && store.state.user?.workspace && ws.id !== store.state.user.workspace.id ? ws.name : '我的云盘';
+    badgeEl.textContent = '移动 ' + badgeEl.dataset.sourceLabel + ' → ' + (folderId ? session.index.byId.get(folderId).name : rootName);
+  }
 }
 
 export function onFolderDragLeave(folderId, event) {
@@ -266,4 +270,8 @@ export function attachDropZone(shell) {
     if (files.length) runtime.uploadFiles(files);
   });
   window.addEventListener('blur', hide);
+  return () => {
+    hide();
+    window.removeEventListener('blur', hide);
+  };
 }

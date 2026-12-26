@@ -113,6 +113,34 @@ describe('putRaw stall watchdog and abort handling', () => {
     assert.equal(added, 1)
     assert.equal(removed, 1)
   })
+
+  it('aborts a stale XHR on window online reconnect', async () => {
+    const origWindow = globalThis.window
+    const onlineListeners = new Set()
+    globalThis.window = {
+      addEventListener(type, fn) { if (type === 'online') onlineListeners.add(fn) },
+      removeEventListener(type, fn) { if (type === 'online') onlineListeners.delete(fn) },
+    }
+    try {
+      const promise = putRaw('/uploads?name=reconnect.bin', new Blob([new Uint8Array(1024)]), { stallTimeoutMs: 10000 })
+      const xhr = lastXhr
+      assert.ok(xhr && xhr.sent)
+      // Wait just over 2s? No, fake Date.now() by 2500ms so test runs in 1ms!
+      const origNow = Date.now
+      const baseNow = origNow()
+      Date.now = () => baseNow + 2500
+      try {
+        for (const fn of Array.from(onlineListeners)) fn()
+      } finally {
+        Date.now = origNow
+      }
+      await assert.rejects(promise, (err) => err && err.status === 408 && err.code === 'UPLOAD_TIMEOUT')
+      assert.equal(xhr.aborted, true)
+    } finally {
+      if (origWindow === undefined) delete globalThis.window
+      else globalThis.window = origWindow
+    }
+  })
 })
 
 describe('request timeoutMs', () => {
@@ -331,5 +359,171 @@ describe('uploader hasActive', () => {
 
     uploader.retire()
     assert.equal(uploader.hasActive, false)
+  })
+})
+
+describe('adaptive single-lane step-down, sibling stall abort, and lost-complete recovery', () => {
+  const fileOf = (name, length) => new File([new Uint8Array(length)], name, { type: 'application/octet-stream' })
+  const timeoutError = () => {
+    const err = new Error('上传连接超时，请重试。')
+    err.status = 408
+    err.code = 'UPLOAD_TIMEOUT'
+    return err
+  }
+
+  it('steps down from 2 lanes to 1 lane after a retryable error and recovers', async () => {
+    const size = 9 * MiB
+    const chunkSize = 2 * MiB
+    const received = new Set()
+    let inFlight = 0
+    let maxParallelFirstRun = 0
+    let maxParallelSecondRun = 0
+    let firstRun = true
+    const client = {
+      request: async (path, options) => {
+        const method = (options && options.method) || 'GET'
+        if (path.startsWith('/blobs/')) { const e = new Error('404'); e.status = 404; throw e }
+        if (path === '/uploads/sessions' && method === 'POST') {
+          return { upload: { id: 'sess-step', chunkSize, totalChunks: 5, receivedChunks: [...received] } }
+        }
+        if (path === '/uploads/sessions/sess-step') {
+          return { upload: { id: 'sess-step', chunkSize, totalChunks: 5, receivedChunks: [...received] } }
+        }
+        if (path === '/uploads/sessions/sess-step/complete') {
+          assert.ok(options && options.timeoutMs > 0, 'complete must carry timeoutMs')
+          return { node: { id: 'node-step', size } }
+        }
+        throw new Error('unexpected ' + method + ' ' + path)
+      },
+      putRaw: async (path, blob, options) => {
+        inFlight += 1
+        if (firstRun) maxParallelFirstRun = Math.max(maxParallelFirstRun, inFlight)
+        else maxParallelSecondRun = Math.max(maxParallelSecondRun, inFlight)
+        await new Promise((r) => setTimeout(r, 10))
+        const index = Number(path.slice(path.lastIndexOf('/') + 1))
+        if (firstRun && index === 1) {
+          firstRun = false
+          inFlight -= 1
+          throw timeoutError()
+        }
+        received.add(index)
+        inFlight -= 1
+        if (options && options.onProgress) options.onProgress(blob.size, blob.size)
+        return { ok: true }
+      },
+    }
+    const task = createUploadTask({
+      file: fileOf('step-down.bin', size),
+      api: client,
+      maxAttempts: 3,
+      retryBackoff: [0],
+    })
+    await task.start()
+    assert.equal(task.state, 'done')
+    assert.equal(maxParallelFirstRun, 2)
+    assert.equal(maxParallelSecondRun, 1)
+  })
+
+  it('aborts a wedged sibling lane on UPLOAD_TIMEOUT when no lane made recent progress', async () => {
+    const size = 10 * MiB
+    const chunkSize = 5 * MiB
+    let siblingAborted = false
+    let failedOnce = false
+    const received = new Set()
+    const origNow = Date.now
+    let fakeNow = origNow()
+    Date.now = () => fakeNow
+    try {
+      const client = {
+        request: async (path, options) => {
+          const method = (options && options.method) || 'GET'
+          if (path.startsWith('/blobs/')) { const e = new Error('404'); e.status = 404; throw e }
+          if (path === '/uploads/sessions' && method === 'POST') {
+            return { upload: { id: 'sess-sib', chunkSize, totalChunks: 2, receivedChunks: [...received] } }
+          }
+          if (path === '/uploads/sessions/sess-sib') {
+            return { upload: { id: 'sess-sib', chunkSize, totalChunks: 2, receivedChunks: [...received] } }
+          }
+          if (path === '/uploads/sessions/sess-sib/complete') return { node: { id: 'node-sib', size } }
+          throw new Error('unexpected ' + method + ' ' + path)
+        },
+        putRaw: (path, blob, options) => {
+          const index = Number(path.slice(path.lastIndexOf('/') + 1))
+          if (!failedOnce && index === 0) {
+            return new Promise((_resolve, reject) => {
+              setTimeout(() => {
+                fakeNow += 4000
+                failedOnce = true
+                reject(timeoutError())
+              }, 10)
+            })
+          }
+          if (!failedOnce && index === 1) {
+            return new Promise((_resolve, reject) => {
+              options.signal.addEventListener('abort', () => {
+                siblingAborted = true
+                const err = new Error('aborted')
+                err.name = 'AbortError'
+                reject(err)
+              }, { once: true })
+            })
+          }
+          received.add(index)
+          if (options && options.onProgress) options.onProgress(blob.size, blob.size)
+          return Promise.resolve({ ok: true })
+        },
+      }
+      const task = createUploadTask({
+        file: fileOf('wedged-sibling.bin', size),
+        api: client,
+        maxAttempts: 3,
+        retryBackoff: [0],
+      })
+      await task.start()
+      assert.equal(task.state, 'done')
+      assert.equal(siblingAborted, true)
+    } finally {
+      Date.now = origNow
+    }
+  })
+
+  it('recovers via instant upload when /complete succeeded before response dropped (404 on resume)', async () => {
+    const size = 9 * MiB
+    const chunkSize = 5 * MiB
+    let completeCalled = false
+    const client = {
+      request: async (path, options) => {
+        const method = (options && options.method) || 'GET'
+        if (path.startsWith('/blobs/')) {
+          if (!completeCalled) { const e = new Error('404'); e.status = 404; throw e }
+          return { exists: true, size }
+        }
+        if (path === '/uploads/sessions' && method === 'POST') {
+          return { upload: { id: 'sess-lost', chunkSize, totalChunks: 2, receivedChunks: [0, 1] } }
+        }
+        if (path === '/uploads/sessions/sess-lost/complete') {
+          completeCalled = true
+          throw timeoutError()
+        }
+        if (path === '/uploads/sessions/sess-lost') {
+          const e = new Error('not found'); e.status = 404; throw e
+        }
+        if (path === '/uploads/instant' && method === 'POST') {
+          return { node: { id: 'node-recovered', size } }
+        }
+        throw new Error('unexpected ' + method + ' ' + path)
+      },
+      putRaw: async () => ({ ok: true }),
+    }
+    const task = createUploadTask({
+      file: fileOf('lost-complete.bin', size),
+      api: client,
+      hash: 'a'.repeat(64),
+      maxAttempts: 3,
+      retryBackoff: [0],
+    })
+    await task.start()
+    assert.equal(task.state, 'done')
+    assert.equal(task.node.id, 'node-recovered')
   })
 })

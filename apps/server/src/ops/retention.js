@@ -2,8 +2,7 @@ import { readdir, rm, stat, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { db, nowIso } from '../db.js'
 import { config } from '../config.js'
-import { releaseBlob } from '../storage/blobs.js'
-import { dropVersions } from '../versions.js'
+import { purgeTrashNodes } from '../nodes.js'
 import { pruneAudit } from './audit.js'
 import { sweepArchiveDownloads } from './archive-downloads.js'
 
@@ -22,15 +21,6 @@ import { sweepArchiveDownloads } from './archive-downloads.js'
 
 const DAY_MS = 24 * 60 * 60 * 1000
 
-/** Descendant ids of `id`, including itself. */
-function subtreeIds(userId, id) {
-  return db.prepare(`WITH RECURSIVE sub(id) AS (
-      SELECT id FROM nodes WHERE id=? AND user_id=?
-      UNION ALL
-      SELECT n.id FROM nodes n JOIN sub s ON n.parent_id=s.id
-    ) SELECT id FROM sub`).all(id, userId).map((row) => row.id)
-}
-
 /**
  * Permanently deletes `ids` (and their subtrees) for one user.
  *
@@ -39,26 +29,8 @@ function subtreeIds(userId, id) {
  */
 async function purgeNodes(userId, ids) {
   if (!ids.length) return { nodes: 0, bytes: 0, blobs: 0 }
-  const all = new Set()
-  for (const id of ids) for (const child of subtreeIds(userId, id)) all.add(child)
-  const targets = [...all]
-  const placeholders = targets.map(() => '?').join(',')
-
-  const nodeBlobs = db.prepare(`SELECT blob_hash, size FROM nodes WHERE id IN (${placeholders}) AND blob_hash IS NOT NULL`).all(...targets)
-  const bytes = nodeBlobs.reduce((total, row) => total + (row.size || 0), 0)
-
-  // Versions own their own references, so they have to be released too.
-  await dropVersions(targets)
-  db.prepare(`DELETE FROM nodes WHERE id IN (${placeholders})`).run(...targets)
-
-  let freed = 0
-  for (const row of nodeBlobs) {
-    // One node row owns one reference. `releaseBlob` serializes against an
-    // adoption of the same hash, so a purge cannot race a concurrent upload
-    // into leaving a row that points at deleted bytes.
-    if (await releaseBlob(row.blob_hash)) freed += 1
-  }
-  return { nodes: targets.length, bytes, blobs: freed }
+  const res = await purgeTrashNodes(userId, { nodeIds: ids })
+  return { nodes: res.purged, bytes: res.bytes, blobs: res.blobs }
 }
 
 /**

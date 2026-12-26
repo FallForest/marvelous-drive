@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { mkdir, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
-import { dirname, join, posix, relative, sep } from 'node:path';
+import { dirname, join, posix, relative, resolve, sep } from 'node:path';
 import { CliError, EXIT } from './errors.js';
 import { configDirectory } from './config.js';
 import { instantUpload, shouldUseResumable, uploadResumable, uploadSimple } from './http.js';
@@ -128,6 +128,12 @@ export async function scanLocal(root, { cache = {}, rehash = false, onProgress }
  * Node payloads already carry `blobHash`, so the remote side of the comparison
  * costs one listing per folder and zero bytes of content.
  */
+function assertSafeRemoteName(name) {
+  if (typeof name !== 'string' || !name || name === '.' || name === '..' || name.includes('/') || name.includes('\\') || name.includes('\0')) {
+    throw new CliError('Refusing unsafe remote name: ' + JSON.stringify(name), EXIT.ERROR, { code: 'UNSAFE_NAME' });
+  }
+}
+
 export async function scanRemote(client, remotePath, workspace) {
   const folders = new Map();   // relative dir -> node id
   const files = new Map();     // relative path -> {id, sha256, size, version}
@@ -143,6 +149,7 @@ export async function scanRemote(client, remotePath, workspace) {
     if (depth > 64) return; // a tree this deep is a loop, not a photo library
     const children = await listChildren(client, parentId, workspace);
     for (const child of children) {
+      assertSafeRemoteName(child.name);
       const rel = prefix === '' ? child.name : prefix + '/' + child.name;
       if (child.kind === 'folder') {
         folders.set(rel, child.id);
@@ -508,6 +515,11 @@ export async function executePlan(client, {
 
       if (op.action === 'download') {
         const destination = join(localRoot, ...op.rel.split('/'));
+        const rootResolved = resolve(localRoot);
+        const destResolved = resolve(destination);
+        if (destResolved !== rootResolved && !destResolved.startsWith(rootResolved + sep)) {
+          throw new CliError('Refusing path traversal outside sync root: ' + op.rel, EXIT.ERROR, { code: 'UNSAFE_NAME' });
+        }
         await mkdir(dirname(destination), { recursive: true });
         // Download next to the destination, never onto it. The response is
         // unverified bytes until the hash is checked, so publishing it first and

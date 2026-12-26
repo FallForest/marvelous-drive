@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { userFromRequest } from '../auth.js'
 import { config } from '../config.js'
@@ -45,9 +45,9 @@ function decodeOnce(key, work) {
 function sendPng(ctx, png, row, cacheState) {
   sendRaw(ctx.res, 200, png, {
     'content-type': 'image/png',
-    // Same contract as the thumbnail route: the bytes for one blob never
-    // change, and they are behind a bearer token, so private + immutable.
-    'cache-control': 'private, max-age=604800, immutable',
+    'cache-control': ctx.url.searchParams.get('v') === row.blob_hash
+      ? 'private, max-age=604800, immutable'
+      : 'private, no-cache',
     vary: 'Authorization',
     'x-preview-source': row.mime || 'unknown',
     'x-preview-cache': cacheState,
@@ -109,10 +109,12 @@ export function registerPreviewImageRoutes(router) {
       throw error
     }
 
-    // Best effort: a read-only or full tmp directory must not fail a preview.
+    // Best effort: atomic temp-file write so concurrent readers never see half-written PNGs.
+    const tmpCache = cachePath + '.' + process.pid + '.' + Math.random().toString(16).slice(2) + '.part'
     await mkdir(dirname(cachePath), { recursive: true })
-      .then(() => writeFile(cachePath, png))
-      .catch(() => {})
+      .then(() => writeFile(tmpCache, png))
+      .then(() => rename(tmpCache, cachePath))
+      .catch(() => unlink(tmpCache).catch(() => {}))
 
     sendPng(ctx, png, row, 'miss')
   })

@@ -77,7 +77,19 @@ export class TieredBackend {
     return Readable.from((async function* stream() {
       const tier = await self.tierOf(key)
       if (!tier) throw new Error('Blob ' + key + ' is in no tier.')
-      for await (const chunk of (tier === 'hot' ? self.hot.get(key) : self.cold.get(key))) yield chunk
+      let sent = 0
+      try {
+        for await (const chunk of (tier === 'hot' ? self.hot.get(key) : self.cold.get(key))) {
+          sent += chunk.length
+          yield chunk
+        }
+      } catch (error) {
+        if (tier === 'hot' && sent === 0 && error?.code === 'ENOENT') {
+          for await (const chunk of self.cold.get(key)) yield chunk
+          return
+        }
+        throw error
+      }
     })())
   }
 
@@ -121,21 +133,25 @@ export class TieredBackend {
     const info = await this.hot.stat(key)
     if (!info) {
       // Already cold (or unknown): nothing to do, and not an error.
-      return { key, moved: false, reason: await this.cold.stat(key) ? 'already-cold' : 'missing' }
+      return { key, hash: key, moved: false, reason: await this.cold.stat(key) ? 'already-cold' : 'missing' }
+    }
+    if (await this.cold.stat(key)) {
+      await this.hot.remove(key)
+      return { key, hash: key, moved: true, bytes: info.size }
     }
     const staging = join(tmpdir(), 'tier-' + randomUUID() + '.part')
     try {
       await this.hot.link(key, staging)
       const digest = await sha256File(staging)
       if (digest !== key) {
-        return { key, moved: false, reason: 'checksum-mismatch', expected: key, actual: digest }
+        return { key, hash: key, moved: false, reason: 'checksum-mismatch', expected: key, actual: digest }
       }
       await this.cold.put(key, staging)
       // Only now is the local copy redundant.
       await this.hot.remove(key)
-      return { key, moved: true, bytes: info.size }
+      return { key, hash: key, moved: true, bytes: info.size }
     } catch (error) {
-      return { key, moved: false, reason: 'error', error: error.message }
+      return { key, hash: key, moved: false, reason: 'error', error: error.message }
     } finally {
       // cold.put consumes the staging file; this is for every failure path.
       const { unlink } = await import('node:fs/promises')
@@ -145,22 +161,22 @@ export class TieredBackend {
 
   /** Moves a cold blob back to local disk (the first read after a long idle). */
   async promoteToHot(key) {
-    if (await this.hot.stat(key)) return { key, moved: false, reason: 'already-hot' }
+    if (await this.hot.stat(key)) return { key, hash: key, moved: false, reason: 'already-hot' }
     const info = await this.cold.stat(key)
-    if (!info) return { key, moved: false, reason: 'missing' }
+    if (!info) return { key, hash: key, moved: false, reason: 'missing' }
     const staging = join(tmpdir(), 'tier-' + randomUUID() + '.part')
     try {
       await this.cold.link(key, staging)
       const digest = await sha256File(staging)
       if (digest !== key) {
-        return { key, moved: false, reason: 'checksum-mismatch', expected: key, actual: digest }
+        return { key, hash: key, moved: false, reason: 'checksum-mismatch', expected: key, actual: digest }
       }
       await this.hot.put(key, staging)
       // Keep the cold copy: it is the cheaper of the two to store, and dropping it
       // would make a later demotion a fresh upload instead of a no-op.
-      return { key, moved: true, bytes: info.size }
+      return { key, hash: key, moved: true, bytes: info.size }
     } catch (error) {
-      return { key, moved: false, reason: 'error', error: error.message }
+      return { key, hash: key, moved: false, reason: 'error', error: error.message }
     } finally {
       const { unlink } = await import('node:fs/promises')
       await unlink(staging).catch(() => {})

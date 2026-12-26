@@ -1,3 +1,5 @@
+import { fail } from './http.js'
+
 /**
  * A minimal path router.
  *
@@ -41,7 +43,11 @@ export class Router {
       pathMatched = true
       if (route.method !== method && !(method === 'HEAD' && route.method === 'GET')) continue
       const params = {}
-      route.keys.forEach((key, index) => { params[key] = decodeURIComponent(result[index + 1]) })
+      try {
+        route.keys.forEach((key, index) => { params[key] = decodeURIComponent(result[index + 1]) })
+      } catch {
+        throw fail(400, 'INVALID_INPUT', 'Malformed URL encoding.')
+      }
       return { handler: route.handler, params }
     }
     return pathMatched ? { handler: null, params: {} } : null

@@ -19,6 +19,7 @@ import { icon, bytes } from './lib/format.js';
 import { api, request, putRaw, onUnauthorized, getToken } from './lib/api.js';
 import { toast, closeTopLayer, closeAllLayers, closeRouteLayers } from './lib/ui.js';
 import { clearPreviewImageCache } from './lib/preview.js';
+import { clearThumbnailCache } from './lib/files.js';
 import { renderAuth } from './lib/auth.js';
 import { renderSidebar, renderToolbar } from './lib/sidebar.js';
 import { renderShared } from './lib/share.js';
@@ -203,17 +204,16 @@ async function refreshWorkspaces() {
 async function switchWorkspace(workspaceId) {
   const user = store.state.user;
   if (!user || !workspaceId || store.state.activeWorkspaceId === workspaceId) return;
+  closeRouteLayers();
   store.state.activeWorkspaceId = workspaceId;
   try { localStorage.setItem('mdrive-ws-' + user.id, workspaceId); } catch { /* storage disabled */ }
   store.state.expanded = new Set();
   store.state.selection = new Set();
   store.state.anchorId = null;
   routeData.clear();
-  if (store.state.route.name === 'drive' && store.state.route.folderId) {
-    navigate('/');
-    return;
-  }
-  if (store.state.route.name === 'search') {
+  if ((store.state.route.name === 'drive' && store.state.route.folderId)
+    || store.state.route.name === 'search'
+    || store.state.route.name === 'shares') {
     navigate('/');
     return;
   }
@@ -502,6 +502,12 @@ function mountAuth() {
   // their handles first, so each onClose runs its real teardown (abort file
   // I/O, stop media, empty the photo body) before the auth screen renders.
   closeAllLayers();
+  clearThumbnailCache();
+  if (session.dropZoneCleanup) {
+    session.dropZoneCleanup();
+    session.dropZoneCleanup = null;
+  }
+  sharesPage = null;
   // The drawer's module cache outlives it by design, so closing the layer is
   // not enough at a login transition: drop the retained decoded bitmaps and the
   // source Blobs kept for the zoom upgrade, so the next account can never see
@@ -534,6 +540,7 @@ function mountAuth() {
   store.state.user = null;
   store.state.workspaces = [];
   store.state.activeWorkspaceId = null;
+  store.state.expanded = new Set();
   session.shellEls = null;
   session.selectionSlot = null;
   session.paintedToken = null;
@@ -560,8 +567,9 @@ function mountAuth() {
   downloadCenter().reset();
   if (session.authHandle && session.authHandle.destroy) session.authHandle.destroy();
   session.authHandle = renderAuth(root, {
-    onSuccess: (user) => {
+    onSuccess: async (user) => {
       store.state.user = user || null;
+      if (store.state.user) await refreshWorkspaces();
       // Resolve the address already in this tab through the normal route
       // parser. A search bookmark's filters and Starred must survive sign-in.
       handleRoute();
@@ -619,7 +627,7 @@ function renderShell() {
     }, skip, sidebarHost, main);
     session.shellEls = { shell, sidebarHost, topbar, toolbar, viewEl, statusbar, mobileDock };
     root.replaceChildren(shell);
-    attachDropZone(shell);
+    session.dropZoneCleanup = attachDropZone(shell);
   }
 
   const route = state.route;
@@ -949,9 +957,19 @@ installKeyboardShortcuts({
   isSignedIn: () => Boolean(store.state.user),
   focusSearch: () => {
     const input = document.querySelector('.side-search input');
-    if (!input) return false;
-    input.focus();
-    input.select();
+    const sidebar = input && input.closest ? input.closest('.sidebar') : null;
+    if (input && (!sidebar || !sidebar.hasAttribute('inert'))) {
+      input.focus();
+      input.select();
+      return true;
+    }
+    const pageSearch = document.querySelector('.search-form input[type=search]');
+    if (pageSearch) {
+      pageSearch.focus();
+      pageSearch.select();
+      return true;
+    }
+    navigate('/search');
     return true;
   },
   selectedNodes: () => Array.from(store.state.selection).map(lookupNode).filter(Boolean),

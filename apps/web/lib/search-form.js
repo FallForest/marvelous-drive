@@ -4,6 +4,7 @@ import {routePath, ancestorPath} from './state.js';
 import {renderSelect} from './select.js';
 import {createSearchClearControl} from './search-clear.js';
 import {createMorph, menuFrame, mountGlass, reducedMotion, unmountGlass} from '../ui/liquid-glass.js';
+import {pushLayer} from './ui.js';
 
 const KIND_OPTIONS = [
   ['', '全部类型'],
@@ -114,6 +115,7 @@ function renderDatePicker({ name, value, label }) {
   let isOpen = false;
   let viewYear = 0;
   let viewMonth = 0;
+  let releaseLayer = null;
 
   const closePopover = () => {
     if (!isOpen || !popover) return;
@@ -121,6 +123,7 @@ function renderDatePicker({ name, value, label }) {
     trigger.setAttribute('aria-expanded', 'false');
     document.removeEventListener('mousedown', onOutside, true);
     document.removeEventListener('keydown', onKey, true);
+    if (releaseLayer) { const rel = releaseLayer; releaseLayer = null; rel(); }
     const el = popover;
     popover = null;
     if (morph && typeof morph.close === 'function') {
@@ -264,6 +267,7 @@ function renderDatePicker({ name, value, label }) {
     trigger.setAttribute('aria-expanded', 'true');
     document.addEventListener('mousedown', onOutside, true);
     document.addEventListener('keydown', onKey, true);
+    releaseLayer = pushLayer(() => closePopover(), true);
   });
 
   return wrap;

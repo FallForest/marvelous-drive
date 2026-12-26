@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { createReadStream, createWriteStream } from 'node:fs'
-import { mkdir, readdir, rename, stat, unlink } from 'node:fs/promises'
+import { mkdir, readdir, rename, rm, stat, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { db, nowIso, transaction } from '../db.js'
 import { userFromRequest } from '../auth.js'
@@ -14,7 +14,7 @@ import { resolveMime } from '../mime.js'
 import { assertWithinQuota } from '../ops/quota.js'
 import { backend } from '../storage/backend.js'
 import { queueIndex } from '../ops/index-jobs.js'
-import { requireWorkspaceMember } from '../workspaces.js'
+import { requireWorkspaceWriter } from '../workspaces.js'
 
 /**
  * Resumable uploads.
@@ -26,7 +26,8 @@ import { requireWorkspaceMember } from '../workspaces.js'
  */
 
 const sessionDir = (id) => join(config.tmpDir, 'sessions', id)
-const CHUNK_IDLE_TIMEOUT_MS = 90_000
+const CHUNK_IDLE_TIMEOUT_MS = 30_000
+const finalizingSessions = new Set()
 
 /** Atomically records `index` in a session's received chunk list. */
 function markChunkReceived(sessionId, index) {
@@ -96,8 +97,13 @@ export function registerUploadRoutes(router) {
     const user = userFromRequest(ctx.req, ctx.url)
     const input = await ctx.json()
     const workspaceId = !input.parentId && input.workspaceId ? String(input.workspaceId) : null
-    if (workspaceId) requireWorkspaceMember(user.id, workspaceId)
-    const options = { onConflict: normalizeConflictStrategy(input.onConflict), ...uploadConditions(input), ...(workspaceId ? { workspaceId } : {}) }
+    if (workspaceId) requireWorkspaceWriter(user.id, workspaceId)
+    const options = {
+      onConflict: normalizeConflictStrategy(input.onConflict),
+      ...uploadConditions(input),
+      ...(workspaceId ? { workspaceId } : {}),
+      ...(typeof input.mime === 'string' && input.mime.trim() ? { mime: input.mime.trim().slice(0, 120) } : {}),
+    }
     const size = Number(input.size)
     if (!Number.isFinite(size) || size < 0) ctx.fail(400, 'INVALID_INPUT', 'size must be a non-negative number of bytes.')
     if (size > config.maxUploadBytes) ctx.fail(413, 'FILE_TOO_LARGE', `Files are limited to ${config.maxUploadBytes} bytes.`)
@@ -112,7 +118,8 @@ export function registerUploadRoutes(router) {
     // A session reserves the declared size up front: the whole point of a
     // resumable upload is that the bytes are coming, so refusing later is worse
     // than refusing now.
-    assertWithinQuota(user.id, size, replacedBytesForUpload(user.id, input.parentId ?? null, name, workspaceId))
+    const replacesBytes = options.onConflict === 'overwrite' ? replacedBytesForUpload(user.id, input.parentId ?? null, name, workspaceId) : 0
+    assertWithinQuota(user.id, size, replacesBytes)
     const id = randomId()
     const totalChunks = Math.max(1, Math.ceil(size / chunkSize))
     const createdAt = nowIso()
@@ -145,9 +152,23 @@ export function registerUploadRoutes(router) {
       // Idempotent retry: drain the unread request body so HTTP/1.1 clients
       // do not receive a TCP RST before reading the 200 response, and ensure
       // the chunk index is recorded in SQLite.
+      let drainTimer = null
+      const armDrainTimer = () => {
+        if (drainTimer) clearTimeout(drainTimer)
+        drainTimer = setTimeout(() => {
+          ctx.req.destroy(fail(408, 'REQUEST_TIMEOUT', 'Upload chunk timed out.'))
+        }, CHUNK_IDLE_TIMEOUT_MS)
+        drainTimer.unref?.()
+      }
       try {
-        for await (const _chunk of ctx.req) { /* drain */ }
+        armDrainTimer()
+        for await (const _chunk of ctx.req) {
+          armDrainTimer()
+        }
       } catch { /* client may have closed already */ }
+      finally {
+        if (drainTimer) clearTimeout(drainTimer)
+      }
       markChunkReceived(session.id, index)
       sendJson(ctx.res, 200, { upload: uploadJson(requireSession(user.id, session.id)) })
       return
@@ -156,6 +177,7 @@ export function registerUploadRoutes(router) {
     let written = 0
     const out = createWriteStream(tmpTarget)
     const done = new Promise((resolve, reject) => { out.on('error', reject); out.on('finish', resolve) })
+    done.catch(() => {})
     let idleTimer = null
     const armIdleTimer = () => {
       if (idleTimer) clearTimeout(idleTimer)
@@ -169,8 +191,8 @@ export function registerUploadRoutes(router) {
       for await (const chunk of ctx.req) {
         armIdleTimer()
         written += chunk.length
-        if (written > Math.max(0, expectedLength) && index !== session.total_chunks - 1) {
-          throw fail(400, 'INVALID_INPUT', 'Chunk is larger than chunkSize.')
+        if (written > Math.max(0, expectedLength)) {
+          throw fail(400, 'INVALID_INPUT', 'Chunk is larger than expected length.')
         }
         if (!out.write(chunk)) await once(out, 'drain')
       }
@@ -216,146 +238,138 @@ export function registerUploadRoutes(router) {
   router.post('/api/v1/uploads/sessions/:id/complete', async (ctx) => {
     const user = userFromRequest(ctx.req, ctx.url)
     const session = requireSession(user.id, ctx.params.id)
-    const input = await ctx.json().catch(() => ({}))
-    const saved = JSON.parse(session.options || '{}')
-    const workspaceId = !session.parent_id && saved.workspaceId ? String(saved.workspaceId) : null
-    const onConflict = normalizeConflictStrategy(ctx.url.searchParams.get('onConflict') ?? input.onConflict ?? saved.onConflict)
-    const conditions = uploadConditions({ ...saved, ...input })
-    const received = JSON.parse(session.received || '[]')
-    if (received.length !== session.total_chunks) {
-      const missing = []
-      for (let index = 0; index < session.total_chunks; index++) if (!received.includes(index)) missing.push(index)
-      ctx.fail(409, 'UPLOAD_INCOMPLETE', `${missing.length} chunk(s) are still missing.`)
+    if (finalizingSessions.has(session.id)) {
+      ctx.fail(409, 'UPLOAD_FINALIZING', 'This upload session is already being finalized.')
     }
-    // Hash the chunks where they lie before writing anything.
-    //
-    // Assembly used to stream all chunks straight into `assembled-<id>.part`
-    // while hashing, so a 1 GiB upload needed 1 GiB of free space on top of the
-    // chunks themselves — and the hash only existed at the very end, which made
-    // the "these bytes are already in the store" check impossible to do up
-    // front. Hashing first costs one extra read of the chunks (they are in the
-    // page cache far more often than not) and buys two things: the sha256 is
-    // known before a byte is copied, and a mismatch is caught without ever
-    // producing the temp file.
-    const hash = createHash('sha256')
-    for (let index = 0; index < session.total_chunks; index++) {
-      const chunkPath = join(sessionDir(session.id), String(index).padStart(6, '0'))
-      for await (const buffer of createReadStream(chunkPath)) hash.update(buffer)
-    }
-    const digest = hash.digest('hex')
-    if (session.sha256 && session.sha256 !== digest) {
-      await cleanupSession(session.id)
-      ctx.fail(409, 'CHECKSUM_MISMATCH', 'The assembled file does not match the declared sha256.')
-    }
+    finalizingSessions.add(session.id)
+    try {
+      const input = await ctx.json().catch(() => ({}))
+      const saved = JSON.parse(session.options || '{}')
+      const workspaceId = !session.parent_id && saved.workspaceId ? String(saved.workspaceId) : null
+      const onConflict = normalizeConflictStrategy(ctx.url.searchParams.get('onConflict') ?? input.onConflict ?? saved.onConflict)
+      const conditions = uploadConditions({ ...saved, ...input })
+      const resolvedMime = resolveMime(session.name, saved.mime || input.mime)
+      const received = JSON.parse(session.received || '[]')
+      if (received.length !== session.total_chunks) {
+        const missing = []
+        for (let index = 0; index < session.total_chunks; index++) if (!received.includes(index)) missing.push(index)
+        ctx.fail(409, 'UPLOAD_INCOMPLETE', `${missing.length} chunk(s) are still missing.`)
+      }
+      const replacesBytes = onConflict === 'overwrite' ? replacedBytesForUpload(user.id, session.parent_id, session.name, workspaceId) : 0
+      assertWithinQuota(user.id, session.size, replacesBytes)
 
-    // The bytes may already be in the store: the same file uploaded from another
-    // device, a retried completion, or a duplicate of something else entirely.
-    // Every path that skips assembly here is a multipart upload that cost no
-    // extra disk at all.
-    const known = await existingBlob(digest)
-    if (known && Number(known.size) === Number(session.size)) {
-      const existingNode = onConflict === 'skip' ? findFileByName(user.id, session.parent_id, session.name, workspaceId) : null
-      await cleanupSession(session.id)
-      if (existingNode) {
-        sendJson(ctx.res, 200, { node: nodeJson(existingNode), skipped: true, upload: { id: session.id, completed: true } })
+      const hash = createHash('sha256')
+      for (let index = 0; index < session.total_chunks; index++) {
+        const chunkPath = join(sessionDir(session.id), String(index).padStart(6, '0'))
+        for await (const buffer of createReadStream(chunkPath)) hash.update(buffer)
+      }
+      const digest = hash.digest('hex')
+      if (session.sha256 && session.sha256 !== digest) {
+        await cleanupSession(session.id)
+        ctx.fail(409, 'CHECKSUM_MISMATCH', 'The assembled file does not match the declared sha256.')
+      }
+
+      const known = await existingBlob(digest)
+      if (known && Number(known.size) === Number(session.size)) {
+        const existingNode = onConflict === 'skip' ? findFileByName(user.id, session.parent_id, session.name, workspaceId) : null
+        await cleanupSession(session.id)
+        if (existingNode) {
+          sendJson(ctx.res, 200, { node: nodeJson(existingNode), skipped: true, upload: { id: session.id, completed: true } })
+          return
+        }
+        retainBlob(digest)
+        let adopted
+        try {
+          adopted = upsertFile(user.id, {
+            name: session.name,
+            parentId: session.parent_id,
+            mime: resolvedMime,
+            size: session.size,
+            blobHash: digest,
+            onConflict,
+            workspaceId,
+            ...conditions,
+          })
+        } catch (error) {
+          await releaseBlob(digest)
+          throw error
+        }
+        if (adopted.skipped) await releaseBlob(digest)
+        if (adopted.previousBlob) await releaseBlob(adopted.previousBlob)
+        if (!adopted.skipped) await queueIndex(adopted.node)
+        sendJson(ctx.res, adopted.skipped ? 200 : 201, {
+          node: nodeJson(adopted.node),
+          ...(adopted.renamedFrom ? { renamedFrom: adopted.renamedFrom } : {}),
+          ...(adopted.skipped ? { skipped: true } : {}),
+          deduplicated: true,
+          upload: { id: session.id, completed: true },
+        })
         return
       }
-      retainBlob(digest)
-      let adopted
+
+      const tempPath = join(config.tmpDir, `assembled-${session.id}-${randomId()}.part`)
+      const out = createWriteStream(tempPath)
+      const finished = new Promise((resolve, reject) => { out.on('error', reject); out.on('finish', resolve) })
+      finished.catch(() => {})
       try {
-        adopted = upsertFile(user.id, {
+        for (let index = 0; index < session.total_chunks; index++) {
+          const chunkPath = join(sessionDir(session.id), String(index).padStart(6, '0'))
+          for await (const buffer of createReadStream(chunkPath)) {
+            if (!out.write(buffer)) await once(out, 'drain')
+          }
+          await unlink(chunkPath).catch(() => {})
+        }
+        out.end()
+        await finished
+      } catch (error) {
+        out.destroy()
+        await unlink(tempPath).catch(() => {})
+        throw error
+      }
+      const existing = onConflict === 'skip'
+        ? findFileByName(user.id, session.parent_id, session.name, workspaceId)
+        : null
+      if (existing) {
+        await unlink(tempPath).catch(() => {})
+        await cleanupSession(session.id)
+        sendJson(ctx.res, 200, {
+          node: nodeJson(existing),
+          skipped: true,
+          upload: { id: session.id, completed: true },
+        })
+        return
+      }
+      const hashValue = await adoptBlob(tempPath, session.size, digest)
+      let result
+      try {
+        result = upsertFile(user.id, {
           name: session.name,
           parentId: session.parent_id,
-          mime: resolveMime(session.name, ctx.req.headers['content-type']),
+          mime: resolvedMime,
           size: session.size,
-          blobHash: digest,
+          blobHash: hashValue,
           onConflict,
           workspaceId,
           ...conditions,
         })
       } catch (error) {
-        await releaseBlob(digest)
+        await releaseBlob(hashValue)
+        await cleanupSession(session.id)
         throw error
       }
-      if (adopted.skipped) await releaseBlob(digest)
-      if (adopted.previousBlob) await releaseBlob(adopted.previousBlob)
-      if (!adopted.skipped) await queueIndex(adopted.node)
-      sendJson(ctx.res, adopted.skipped ? 200 : 201, {
-        node: nodeJson(adopted.node),
-        ...(adopted.renamedFrom ? { renamedFrom: adopted.renamedFrom } : {}),
-        ...(adopted.skipped ? { skipped: true } : {}),
-        deduplicated: true,
+      if (result.skipped) await releaseBlob(hashValue)
+      if (result.previousBlob) await releaseBlob(result.previousBlob)
+      if (!result.skipped) await queueIndex(result.node)
+      await cleanupSession(session.id)
+      sendJson(ctx.res, result.skipped ? 200 : 201, {
+        node: nodeJson(result.node),
+        ...(result.renamedFrom ? { renamedFrom: result.renamedFrom } : {}),
+        ...(result.skipped ? { skipped: true } : {}),
         upload: { id: session.id, completed: true },
       })
-      return
+    } finally {
+      finalizingSessions.delete(session.id)
     }
-
-    const tempPath = join(config.tmpDir, `assembled-${session.id}.part`)
-    const out = createWriteStream(tempPath)
-    const finished = new Promise((resolve, reject) => { out.on('error', reject); out.on('finish', resolve) })
-    try {
-      for (let index = 0; index < session.total_chunks; index++) {
-        const chunkPath = join(sessionDir(session.id), String(index).padStart(6, '0'))
-        for await (const buffer of createReadStream(chunkPath)) {
-          if (!out.write(buffer)) await once(out, 'drain')
-        }
-        // The chunk has been copied into the assembly; drop it now instead of at
-        // cleanup. Chunks total exactly `size`, so without this the peak is two
-        // full copies of the file (chunks + assembled) and a 2 GiB upload on a
-        // drive with 3 GiB free fails at the last step. Unlinking as we go keeps
-        // the peak at roughly one file. A failure here is harmless — a leftover
-        // chunk is removed by cleanupSession / the retention sweep.
-        await unlink(chunkPath).catch(() => {})
-      }
-      out.end()
-      await finished
-    } catch (error) {
-      out.destroy()
-      await unlink(tempPath).catch(() => {})
-      throw error
-    }
-    // A skip that is already known up front does not need the bytes at all.
-    const existing = onConflict === 'skip'
-      ? findFileByName(user.id, session.parent_id, session.name, workspaceId)
-      : null
-    if (existing) {
-      await unlink(tempPath).catch(() => {})
-      await cleanupSession(session.id)
-      sendJson(ctx.res, 200, {
-        node: nodeJson(existing),
-        skipped: true,
-        upload: { id: session.id, completed: true },
-      })
-      return
-    }
-    const hashValue = await adoptBlob(tempPath, session.size, digest)
-    let result
-    try {
-      result = upsertFile(user.id, {
-        name: session.name,
-        parentId: session.parent_id,
-        mime: resolveMime(session.name, ctx.req.headers['content-type']),
-        size: session.size,
-        blobHash: hashValue,
-        onConflict,
-        workspaceId,
-        ...conditions,
-      })
-    } catch (error) {
-      await releaseBlob(hashValue)
-      await cleanupSession(session.id)
-      throw error
-    }
-    if (result.skipped) await releaseBlob(hashValue)
-    if (result.previousBlob) await releaseBlob(result.previousBlob)
-    if (!result.skipped) await queueIndex(result.node)
-    await cleanupSession(session.id)
-    sendJson(ctx.res, result.skipped ? 200 : 201, {
-      node: nodeJson(result.node),
-      ...(result.renamedFrom ? { renamedFrom: result.renamedFrom } : {}),
-      ...(result.skipped ? { skipped: true } : {}),
-      upload: { id: session.id, completed: true },
-    })
   })
 
   router.delete('/api/v1/uploads/sessions/:id', async (ctx) => {
@@ -371,7 +385,6 @@ export function registerUploadRoutes(router) {
     const dir = sessionDir(id)
     const files = await readdir(dir).catch(() => [])
     for (const file of files) await unlink(join(dir, file)).catch(() => {})
-    const { rm } = await import('node:fs/promises')
     await rm(dir, { recursive: true, force: true }).catch(() => {})
   }
 

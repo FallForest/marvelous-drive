@@ -137,9 +137,15 @@ export function openSettingsDialog({
   }
 
   const applyTransfer = (patch) => {
+    const prev = { ...transfer };
     transfer = { ...transfer, ...patch };
     if (typeof onSaveTransfer === 'function' && userId !== null) {
-      try { onSaveTransfer(transfer, userId); } catch { /* handled by caller if needed */ }
+      try {
+        onSaveTransfer(transfer, userId);
+      } catch (error) {
+        transfer = prev;
+        toast((error && error.message) || '保存传输设置失败。', { type: 'error' });
+      }
     } else {
       toast('传输设置已更新。', { type: 'info' });
     }

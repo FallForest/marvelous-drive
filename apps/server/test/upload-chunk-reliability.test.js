@@ -81,4 +81,26 @@ describe('chunked upload reliability', () => {
     const tmpFiles = await readdir(join(app.dataDir, 'tmp')).catch(() => [])
     assert.equal(tmpFiles.some((name) => name.endsWith('.part')), false, 'no leftover .part files: ' + tmpFiles.join(', '))
   })
+
+  it('cleans up .part temp files when a simple upload aborts mid-stream', async () => {
+    const controller = new AbortController()
+    const body = new ReadableStream({
+      start(c) {
+        c.enqueue(new Uint8Array(1024))
+        setTimeout(() => controller.abort(), 20)
+      },
+    })
+    await assert.rejects(
+      fetch(`http://127.0.0.1:${app.port}/api/v1/uploads?name=aborted-simple.bin`, {
+        method: 'PUT',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/octet-stream' },
+        body,
+        duplex: 'half',
+        signal: controller.signal,
+      }),
+    )
+    await new Promise((r) => setTimeout(r, 50))
+    const tmpFiles = await readdir(join(app.dataDir, 'tmp')).catch(() => [])
+    assert.equal(tmpFiles.some((name) => name.endsWith('.part')), false, 'no leftover .part files after abort')
+  })
 })

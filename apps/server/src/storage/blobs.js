@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
+import { unlink } from 'node:fs/promises'
 import { db, nowIso } from '../db.js'
 import { backend, blobPath } from './backend.js'
 
@@ -50,7 +51,7 @@ export async function adoptBlob(tempPath, size, sha256) {
     const existing = await backend.stat(sha256)
     if (existing) {
       // Identical bytes are already stored: the spool file is redundant.
-      await backend.remove(tempPath).catch(() => {})
+      await unlink(tempPath).catch(() => {})
     } else {
       await backend.put(sha256, tempPath)
     }

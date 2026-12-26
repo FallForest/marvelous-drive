@@ -67,9 +67,6 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS nodes_parent ON nodes(user_id, parent_id);
   CREATE INDEX IF NOT EXISTS nodes_live ON nodes(user_id, deleted_at);
   CREATE INDEX IF NOT EXISTS nodes_blob ON nodes(blob_hash);
-  CREATE UNIQUE INDEX IF NOT EXISTS nodes_unique_name
-    ON nodes(user_id, IFNULL(parent_id,''), name)
-    WHERE deleted_at IS NULL;
   CREATE INDEX IF NOT EXISTS nodes_live_parent ON nodes(parent_id)
     WHERE deleted_at IS NULL;
   -- Merge preflight (POST /nodes/merge-children) resolves many exact child
@@ -356,6 +353,13 @@ function migrateWorkspaces() {
     db.exec('ALTER TABLE nodes ADD COLUMN workspace_id TEXT')
   }
   db.exec('CREATE INDEX IF NOT EXISTS nodes_workspace ON nodes(workspace_id, deleted_at)')
+  const idx = db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name='nodes_unique_name'").get()
+  if (idx && idx.sql && !idx.sql.includes('workspace_id')) {
+    db.exec('DROP INDEX IF EXISTS nodes_unique_name')
+  }
+  db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS nodes_unique_name
+    ON nodes(user_id, IFNULL(workspace_id,''), IFNULL(parent_id,''), name)
+    WHERE deleted_at IS NULL`)
 
   const users = db.prepare('SELECT id, name, email FROM users').all()
   for (const user of users) {

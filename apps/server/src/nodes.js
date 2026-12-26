@@ -3,7 +3,10 @@ import { fail } from './http.js'
 import { randomId } from './security.js'
 import { recordVersion } from './versions.js'
 import { resolveMime } from './mime.js'
-import { requireWorkspaceMember, workspaceFor } from './workspaces.js'
+import { assertWithinQuota } from './ops/quota.js'
+import { removeFromIndex } from './ops/search-index.js'
+import { releaseBlob } from './storage/blobs.js'
+import { requireWorkspaceMember, requireWorkspaceWriter, workspaceFor } from './workspaces.js'
 
 /**
  * The node tree: folders and files, one tree per account.
@@ -65,6 +68,15 @@ export function requireNode(userId, id) {
   return row
 }
 
+/** Requires read-write access (owner, or workspace admin/member — never viewer). */
+export function requireWritableNode(userId, id) {
+  const row = requireNode(userId, id)
+  if (row.user_id !== userId) {
+    requireWorkspaceWriter(userId, row.workspace_id)
+  }
+  return row
+}
+
 function requireFolder(userId, id) {
   if (!id) return null
   const row = requireNode(userId, id)
@@ -109,16 +121,6 @@ function assertNameFree(userId, parentId, name, exceptId, workspaceId = null) {
   }
 }
 
-/** Every descendant id of `id`, including itself, at any depth. */
-export function subtreeIds(userId, id) {
-  const rows = db.prepare(`WITH RECURSIVE sub(id) AS (
-      SELECT id FROM nodes WHERE id=? AND user_id=?
-      UNION ALL
-      SELECT n.id FROM nodes n JOIN sub s ON n.parent_id=s.id
-    ) SELECT id FROM sub`).all(id, userId)
-  return rows.map((row) => row.id)
-}
-
 /** Checks if `candidateId` is inside `ancestorId`'s subtree across shared workspace visibility. */
 export function isVisibleDescendant(userId, candidateId, ancestorId) {
   if (!candidateId || !ancestorId) return false
@@ -138,9 +140,11 @@ export function createNode(userId, { name, kind = 'file', parentId = null, mime 
   if (parentId) requireFolder(userId, parentId)
   let targetWorkspaceId
   if (parentId) {
-    targetWorkspaceId = (getNode(userId, parentId) || {}).workspace_id
+    const parent = requireFolder(userId, parentId)
+    targetWorkspaceId = parent.workspace_id
+    if (parent.user_id !== userId) requireWorkspaceWriter(userId, targetWorkspaceId)
   } else if (workspaceId) {
-    requireWorkspaceMember(userId, workspaceId)
+    requireWorkspaceWriter(userId, workspaceId)
     targetWorkspaceId = workspaceId
   } else {
     targetWorkspaceId = (workspaceFor(userId) || {}).id
@@ -230,6 +234,7 @@ export function upsertFile(userId, { name, parentId = null, mime, size, blobHash
     const row = createNode(userId, { name: cleanName, kind: 'file', parentId, mime, size, blobHash, workspaceId: effectiveWs })
     return { node: row, created: true, onConflict: strategy }
   }
+  if (existing.user_id !== userId) requireWorkspaceWriter(userId, existing.workspace_id)
   if (strategy === 'skip') {
     return { node: getNode(userId, existing.id), created: false, skipped: true, onConflict: strategy }
   }
@@ -250,7 +255,7 @@ export function upsertFile(userId, { name, parentId = null, mime, size, blobHash
 }
 
 export function updateNode(userId, id, { name, parentId, expectedVersion }) {
-  const row = requireNode(userId, id)
+  const row = requireWritableNode(userId, id)
   if (row.deleted_at) throw fail(404, 'NOT_FOUND', 'File or folder was not found.')
   if (expectedVersion !== undefined && expectedVersion !== null && Number(expectedVersion) !== row.version) {
     throw fail(409, 'VERSION_CONFLICT', `Node is at version ${row.version}; reload and retry.`)
@@ -261,12 +266,15 @@ export function updateNode(userId, id, { name, parentId, expectedVersion }) {
     nextParent = parentId === null ? null : parentId
     if (nextParent === id) throw fail(400, 'INVALID_PARENT', 'A folder cannot be moved into itself.')
     if (nextParent) {
-      requireFolder(userId, nextParent)
+      const targetFolder = requireFolder(userId, nextParent)
+      if (targetFolder.workspace_id !== row.workspace_id) {
+        throw fail(400, 'INVALID_PARENT', 'Cannot move items across workspaces.')
+      }
       if (isVisibleDescendant(userId, nextParent, id)) throw fail(400, 'INVALID_PARENT', 'A folder cannot be moved inside one of its descendants.')
     }
   }
   if (nextName !== row.name || nextParent !== row.parent_id) {
-    assertNameFree(userId, nextParent, nextName, id)
+    assertNameFree(userId, nextParent, nextName, id, nextParent ? null : row.workspace_id)
     // A metadata change is still a mutation of the node, so the revision moves
     // and a writer that started from the old revision gets 409 next time.
     db.prepare('UPDATE nodes SET name=?, parent_id=?, version=version+1, updated_at=? WHERE id=?')
@@ -285,7 +293,7 @@ export function updateNode(userId, id, { name, parentId, expectedVersion }) {
  * changed, which is what the route audits and de-indexes.
  */
 export function trashNode(userId, id) {
-  const row = requireNode(userId, id)
+  const row = requireWritableNode(userId, id)
   if (row.deleted_at) throw fail(404, 'NOT_FOUND', 'File or folder was not found.')
   const timestamp = nowIso()
   // A random id, not the timestamp: two deletions started in the same
@@ -347,7 +355,7 @@ export function trashDuplicateNode(userId, id, { keeperId, expectedHash } = {}) 
  * see and the member cannot.
  */
 export function restoreNode(userId, id) {
-  const row = requireNode(userId, id)
+  const row = requireWritableNode(userId, id)
   if (!row.deleted_at) throw fail(404, 'NOT_FOUND', 'This item is not in the trash.')
   const parent = row.parent_id ? getNode(userId, row.parent_id) : null
   if (parent && parent.deleted_at) throw fail(400, 'INVALID_PARENT', 'Restore the parent folder first.')
@@ -358,10 +366,19 @@ export function restoreNode(userId, id) {
   // them must not be able to claim the name we just checked.
   return transaction(() => {
     const namespaceUserId = row.parent_id ? userId : row.user_id
+    const rootWs = row.parent_id ? null : row.workspace_id
     let name = row.name
-    if (nameClash(namespaceUserId, row.parent_id, name, id)) {
-      name = uniqueName(namespaceUserId, row.parent_id, `${name} (restored)`)
+    if (nameClash(namespaceUserId, row.parent_id, name, id, rootWs)) {
+      name = uniqueName(namespaceUserId, row.parent_id, `${name} (restored)`, { workspaceId: rootWs })
     }
+    const incomingBytes = db.prepare(`WITH RECURSIVE sub(id) AS (
+        SELECT ?
+        UNION
+        SELECT n.id FROM sub s CROSS JOIN nodes n INDEXED BY nodes_trashed_parent_batch ON n.parent_id=s.id
+          WHERE n.workspace_id IS ? AND n.deleted_at IS NOT NULL AND ${groupSql}
+      ) SELECT COALESCE(SUM(n.size), 0) AS total FROM sub JOIN nodes n ON n.id=sub.id WHERE n.kind='file' AND n.user_id=?`)
+      .get(id, row.workspace_id, groupValue, row.user_id)?.total || 0
+    assertWithinQuota(row.user_id, incomingBytes)
     // RETURNING * hands back the rows themselves, so the route gets the actual
     // blobs/versions to reindex without a getNode per id.
     const descendants = db.prepare(`WITH RECURSIVE sub(id) AS (
@@ -380,6 +397,57 @@ export function restoreNode(userId, id) {
       .get(name, timestamp, id)
     return { root, files: [root, ...descendants].filter((restored) => restored.kind === 'file'), restoredCount: 1 + descendants.length }
   })
+}
+
+/**
+ * Atomically purges trashed nodes (single subtree or entire trash scope) in one
+ * transaction, collecting every deleted node/version blob hash before releasing
+ * them after commit so concurrent purges/restores can never underflow blobs.refs.
+ */
+export async function purgeTrashNodes(userId, { nodeIds = null, workspaceId = null, isAdmin = false } = {}) {
+  const result = transaction(() => {
+    let seedIds = []
+    if (Array.isArray(nodeIds)) {
+      seedIds = [...new Set(nodeIds.filter(Boolean))]
+    } else if (workspaceId) {
+      seedIds = (isAdmin
+        ? db.prepare('SELECT id FROM nodes WHERE workspace_id=? AND deleted_at IS NOT NULL').all(workspaceId)
+        : db.prepare('SELECT id FROM nodes WHERE workspace_id=? AND user_id=? AND deleted_at IS NOT NULL').all(workspaceId, userId)
+      ).map((r) => r.id)
+    } else {
+      seedIds = db.prepare('SELECT id FROM nodes WHERE user_id=? AND deleted_at IS NOT NULL').all(userId).map((r) => r.id)
+    }
+    if (!seedIds.length) return { ids: [], blobs: [], bytes: 0 }
+
+    const allIds = db.prepare(`WITH RECURSIVE sub(id) AS (
+        SELECT id FROM nodes WHERE id IN (${seedIds.map(() => '?').join(',')}) AND deleted_at IS NOT NULL
+        UNION
+        SELECT n.id FROM nodes n JOIN sub s ON n.parent_id=s.id
+      ) SELECT id FROM sub`).all(...seedIds).map((r) => r.id)
+    if (!allIds.length) return { ids: [], blobs: [], bytes: 0 }
+
+    const placeholders = allIds.map(() => '?').join(',')
+    const versionBlobs = db.prepare(`SELECT blob_hash FROM node_versions WHERE node_id IN (${placeholders})`)
+      .all(...allIds).map((r) => r.blob_hash).filter(Boolean)
+    const deletedRows = db.prepare(`SELECT id, blob_hash, size FROM nodes WHERE id IN (${placeholders}) AND deleted_at IS NOT NULL`)
+      .all(...allIds)
+    db.prepare(`DELETE FROM node_versions WHERE node_id IN (${placeholders})`).run(...allIds)
+    db.prepare(`DELETE FROM nodes WHERE id IN (${placeholders}) AND deleted_at IS NOT NULL`).run(...allIds)
+    const nodeBlobs = deletedRows.map((r) => r.blob_hash).filter(Boolean)
+    const bytes = deletedRows.reduce((sum, r) => sum + (r.size || 0), 0)
+    return {
+      ids: deletedRows.map((r) => r.id),
+      blobs: [...versionBlobs, ...nodeBlobs],
+      bytes,
+    }
+  })
+
+  let freed = 0
+  for (const hash of result.blobs) {
+    if (await releaseBlob(hash)) freed += 1
+  }
+  for (const id of result.ids) removeFromIndex(id)
+  return { purged: result.ids.length, bytes: result.bytes, blobs: freed }
 }
 
 /** Splits `x.txt` into `x` + `.txt`; a dotfile or a long tail stays whole. */

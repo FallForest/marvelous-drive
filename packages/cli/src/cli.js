@@ -82,9 +82,10 @@ export async function main(argv, io = {}) {
 
     const flags = new Flags(parseArgs(resolved.rest, command.flags ?? [], command.name));
     const config = await loadConfig();
+    const globalToken = optionString(globals, 'token');
     const target = resolveTarget(config, {
       server: optionString(globals, 'server'),
-      token: optionString(globals, 'token')
+      token: globalToken
     });
 
     let client;
@@ -105,6 +106,7 @@ export async function main(argv, io = {}) {
       profileKey: target.key,
       server: target.server,
       token: target.token,
+      globalToken,
       tokenHint: maskToken(target.token),
       tokenSource: target.source.token,
       api,

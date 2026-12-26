@@ -45,7 +45,7 @@ export const tiersCommand = {
     if (demoted) {
       ctx.out.success('Moved ' + demoted.moved + '/' + demoted.attempted + ' cold blob(s) to the cold tier.');
       const failures = (demoted.results || []).filter((entry) => !entry.moved && entry.reason !== 'missing');
-      for (const failure of failures.slice(0, 5)) ctx.out.line('  skipped ' + failure.hash.slice(0, 12) + ': ' + failure.reason);
+      for (const failure of failures.slice(0, 5)) ctx.out.line('  skipped ' + (failure.hash || failure.key || '').slice(0, 12) + ': ' + failure.reason);
     }
     if ((tiers.cold || []).length) {
       ctx.out.table(

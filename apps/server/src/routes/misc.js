@@ -10,6 +10,7 @@ import { indexCoverage, searchContents } from '../ops/search-index.js'
 import { buildSearchFilters, isSearchKind, SEARCH_KIND_NAMES } from '../ops/search-filters.js'
 import { drainIndexJobs, indexJobSummary } from '../ops/index-jobs.js'
 import { addMember, workspaceById, workspaceFor, workspacesFor } from '../workspaces.js'
+import { requireWorkspaceOwner } from '../admin.js'
 
 /** Search, storage statistics, the duplicate report and the health probe. */
 
@@ -173,7 +174,7 @@ export function registerMiscRoutes(router, { version }) {
     if (term && scope !== 'name' && candidates.length < window) {
       // The index raises its own fetch to offset+limit+1 so a deep page has
       // content hits left to merge in rather than an empty tail.
-      for (const hit of searchContents(user.id, term, window, { folderId, updatedAfter, kind })) {
+      for (const hit of searchContents(user.id, term, window, { folderId, updatedAfter, kind, workspace })) {
         if (seen.has(hit.nodeId)) continue
         // Same visibility rule as a direct read: owned by the caller, or in a
         // workspace they belong to. Filtering by owner here would throw away the
@@ -337,7 +338,13 @@ export function registerMiscRoutes(router, { version }) {
     const target = db.prepare('SELECT * FROM users WHERE lower(email)=?').get(email)
     if (!target) ctx.fail(404, 'NOT_FOUND', 'No account with that e-mail exists yet.')
     if (target.id === user.id) ctx.fail(400, 'INVALID_INPUT', 'You are already a member of your own workspace.')
-    const role = input.role === 'admin' ? 'admin' : 'member'
+    let role = 'member'
+    if (input.role !== undefined && input.role !== null && input.role !== '') {
+      if (input.role !== 'admin' && input.role !== 'member' && input.role !== 'viewer') {
+        ctx.fail(400, 'INVALID_INPUT', 'role must be admin, member or viewer.')
+      }
+      role = input.role
+    }
     addMember(workspace.id, target.id, role)
     const members = db.prepare(`SELECT u.id, u.email, u.name, m.role, m.created_at AS joinedAt
       FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.workspace_id=?`).all(workspace.id)
@@ -371,6 +378,7 @@ export function registerMiscRoutes(router, { version }) {
   /** Purges everything past the retention window right now. */
   router.post('/api/v1/trash/sweep', async (ctx) => {
     const user = userFromRequest(ctx.req, ctx.url)
+    requireWorkspaceOwner(user, ctx.fail)
     const summary = await sweepExpiredTrash()
     sendJson(ctx.res, 200, {
       swept: summary.roots,

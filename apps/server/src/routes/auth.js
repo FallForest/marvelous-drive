@@ -4,6 +4,7 @@ import {
 import { fail, sendJson } from '../http.js'
 import { recordAudit } from '../ops/audit.js'
 import { assertLoginAllowed, recordLoginFailure, resetLoginFailures } from '../ops/rate-limit.js'
+import { config } from '../config.js'
 
 /**
  * Registration, login, and the session identity check.
@@ -13,7 +14,13 @@ import { assertLoginAllowed, recordLoginFailure, resetLoginFailures } from '../o
  * locked out.
  */
 
-const clientIp = (req) => String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket.remoteAddress || 'unknown'
+const clientIp = (req) => {
+  if (config.trustProxy) {
+    const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim()
+    if (forwarded) return forwarded
+  }
+  return req.socket.remoteAddress || 'unknown'
+}
 
 export function registerAuthRoutes(router) {
   router.get('/api/v1/auth/config', async (ctx) => {
@@ -69,13 +76,21 @@ export function registerAuthRoutes(router) {
 
   router.post('/api/v1/me/password', async (ctx) => {
     const user = userFromRequest(ctx.req, ctx.url)
+    const key = 'pw:' + user.id
+    assertLoginAllowed(key, fail)
     const input = await ctx.json()
-    const result = await changePassword(user.id, {
-      currentPassword: input.currentPassword,
-      newPassword: input.newPassword,
-    })
-    recordAudit(user.id, 'password-change', { detail: user.email, ip: ctx.ip })
-    sendJson(ctx.res, 200, result)
+    try {
+      const result = await changePassword(user.id, {
+        currentPassword: input.currentPassword,
+        newPassword: input.newPassword,
+      })
+      resetLoginFailures(key)
+      recordAudit(user.id, 'password-change', { detail: user.email, ip: ctx.ip })
+      sendJson(ctx.res, 200, result)
+    } catch (error) {
+      if (error && error.status === 401) recordLoginFailure(key)
+      throw error
+    }
   })
 
   router.post('/api/v1/me/sessions/revoke', async (ctx) => {

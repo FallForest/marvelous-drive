@@ -211,7 +211,7 @@ function readDictionary(text, start) {
 /** Inflates a stream body, tolerating both zlib and raw-deflate spellings. */
 function inflateStream(body) {
   for (const inflate of [inflateSync, inflateRawSync]) {
-    try { return inflate(body) } catch { /* try the next spelling */ }
+    try { return inflate(body, { maxOutputLength: PDF_LIMITS.maxStreamBytes }) } catch { /* try the next spelling */ }
   }
   return null
 }

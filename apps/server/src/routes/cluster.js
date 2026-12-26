@@ -142,6 +142,14 @@ export function registerClusterRoutes(router) {
     if (input.endpoint !== undefined && !/^https?:\/\/[^\s]+$/.test(String(input.endpoint))) {
       ctx.fail(400, 'INVALID_INPUT', 'endpoint must be an http(s) URL.')
     }
+    if (input.priority !== undefined) {
+      const p = Number(input.priority)
+      if (!Number.isFinite(p) || !Number.isInteger(p)) ctx.fail(400, 'INVALID_INPUT', 'priority must be an integer.')
+    }
+    if (input.capacityBytes !== undefined) {
+      const c = Number(input.capacityBytes)
+      if (!Number.isFinite(c) || c < 0) ctx.fail(400, 'INVALID_INPUT', 'capacityBytes must be a non-negative number.')
+    }
     db.prepare(`UPDATE storage_nodes SET
         name=COALESCE(?,name), endpoint=COALESCE(?,endpoint), state=COALESCE(?,state),
         priority=COALESCE(?,priority), capacity_bytes=COALESCE(?,capacity_bytes)
@@ -150,7 +158,7 @@ export function registerClusterRoutes(router) {
       input.endpoint === undefined ? null : String(input.endpoint).replace(/\/+$/, ''),
       input.state ?? null,
       input.priority === undefined ? null : Number(input.priority),
-      input.capacityBytes === undefined ? null : Math.max(0, Number(input.capacityBytes)),
+      input.capacityBytes === undefined ? null : Math.floor(Number(input.capacityBytes)),
       row.id,
     )
     sendJson(ctx.res, 200, { node: nodeJson(backend.node(row.id)) })
@@ -255,12 +263,12 @@ export function registerClusterRoutes(router) {
 
     // Prove the token against the node itself, not against a stored hash: the node
     // is the only party that can say whether this secret is its own.
-    const previous = openSecret(row.token_sealed)
+    const previousSealed = row.token_sealed
     db.prepare('UPDATE storage_nodes SET token_sealed=? WHERE id=?').run(sealSecret(token), row.id)
     const health = await backend.refreshUsage(backend.node(row.id))
     if (!health) {
       // Put the old value back: a wrong token must not lock out a working node.
-      if (previous) db.prepare('UPDATE storage_nodes SET token_sealed=? WHERE id=?').run(sealSecret(previous), row.id)
+      db.prepare('UPDATE storage_nodes SET token_sealed=? WHERE id=?').run(previousSealed, row.id)
       ctx.fail(401, 'INVALID_CREDENTIALS', 'The node rejected that token; nothing was changed.')
       return
     }

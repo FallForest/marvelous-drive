@@ -50,26 +50,30 @@ registerDownloadTicketRoutes(router)
 // an administrator action, so the routes resolve the caller themselves.
 registerUpdateRoutes(router, deps, { userFromRequest })
 
-function context(req, res, params) {
-  const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`)
+function context(req, res, params, url) {
   return {
     req,
     res,
     url,
     params,
     json: (limit) => readJson(req, limit),
-    ip: String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket.remoteAddress || null,
+    ip: (config.trustProxy && String(req.headers['x-forwarded-for'] || '').split(',')[0].trim()) || req.socket.remoteAddress || null,
     fail: (status, code, message) => { throw fail(status, code, message) },
   }
 }
 
 const server = createServer(async (req, res) => {
   const startedAt = Date.now()
-  const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`)
+  let url = null
   res.setHeader('x-content-type-options', 'nosniff')
   res.setHeader('referrer-policy', 'no-referrer')
   res.setHeader('x-frame-options', 'SAMEORIGIN')
   try {
+    try {
+      url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`)
+    } catch {
+      throw fail(400, 'INVALID_INPUT', 'Malformed request URL or Host header.')
+    }
     const method = req.method || 'GET'
     if (method === 'OPTIONS') {
       res.writeHead(204, {
@@ -84,7 +88,7 @@ const server = createServer(async (req, res) => {
     }
     const matched = router.match(method, url.pathname)
     if (matched?.handler) {
-      await matched.handler(context(req, res, matched.params))
+      await matched.handler(context(req, res, matched.params, url))
     } else if (matched && matched.handler === null) {
       throw fail(405, 'INVALID_INPUT', `${method} is not allowed on ${url.pathname}.`)
     } else if (url.pathname.startsWith('/api/')) {
@@ -95,27 +99,31 @@ const server = createServer(async (req, res) => {
       await serveStatic(req, res, config.webDir, url.pathname === '/' ? '/index.html' : url.pathname)
     }
   } catch (error) {
-    if (res.writableEnded) return
+    if (res.writableEnded || res.headersSent) {
+      if (!res.destroyed) res.destroy()
+      return
+    }
     if (error instanceof HttpError) {
       const headers = error.retryAfter ? { 'retry-after': String(error.retryAfter) } : {}
       sendJson(res, error.status, { error: { code: error.code, message: error.message } }, headers)
       return
     }
-    console.error(`[drive] ${req.method} ${url.pathname} failed:`, error)
+    console.error(`[drive] ${req.method} ${url ? url.pathname : req.url} failed:`, error)
     sendJson(res, 500, { error: { code: 'INTERNAL_ERROR', message: 'An unexpected server error occurred.' } })
   } finally {
     if (process.env.DRIVE_LOG !== '0') {
       const status = res.statusCode
-      if (!url.pathname.startsWith('/assets/')) {
-        console.log(`${req.method} ${url.pathname} ${status} ${Date.now() - startedAt}ms`)
+      const path = url ? url.pathname : String(req.url || '')
+      if (!path.startsWith('/assets/')) {
+        console.log(`${req.method} ${path} ${status} ${Date.now() - startedAt}ms`)
       }
     }
   }
 })
 
 server.requestTimeout = 0
-server.keepAliveTimeout = 65000
-server.headersTimeout = 120000
+server.keepAliveTimeout = 120000
+server.headersTimeout = 125000
 
 // Retention runs on boot so a long-idle instance catches up after downtime, then
 // once an hour. Failures are logged, never fatal: a housekeeping problem must not

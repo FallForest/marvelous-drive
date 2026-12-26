@@ -1,8 +1,10 @@
-import { createReadStream } from 'node:fs'
+import { createReadStream, createWriteStream } from 'node:fs'
 import { createHash, timingSafeEqual } from 'node:crypto'
-import { mkdir, readdir, stat, unlink, writeFile, rename } from 'node:fs/promises'
+import { mkdir, readdir, stat, unlink, rename } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { createServer } from 'node:http'
+import { Transform } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
 
 /**
  * A storage node: one machine that hands its disk to a Drive coordinator.
@@ -84,21 +86,32 @@ async function measure(root) {
 }
 
 /** Streams a request body to disk while hashing it, so a 40 GB PUT never buffers. */
-async function spoolAndHash(req, destination) {
+async function spoolAndHash(req, destination, expectedHash) {
   const hash = createHash('sha256')
-  const chunks = []
-  for await (const chunk of req) {
-    hash.update(chunk)
-    chunks.push(chunk)
-  }
-  const buffer = Buffer.concat(chunks)
+  let size = 0
   await mkdir(dirname(destination), { recursive: true })
-  const temporary = destination + '.' + process.pid + '.part'
-  await writeFile(temporary, buffer)
-  // Rename only after the bytes are on disk: a reader must never see a partial file
-  // under the final name.
-  await rename(temporary, destination)
-  return { digest: hash.digest('hex'), size: buffer.length }
+  const temporary = destination + '.' + process.pid + '.' + Date.now() + '.part'
+  const hasher = new Transform({
+    transform(chunk, _encoding, callback) {
+      hash.update(chunk)
+      size += chunk.length
+      callback(null, chunk)
+    },
+  })
+  try {
+    await pipeline(req, hasher, createWriteStream(temporary))
+    const digest = hash.digest('hex')
+    if (expectedHash && digest !== expectedHash) {
+      await unlink(temporary).catch(() => {})
+      return { ok: false, digest, size }
+    }
+    // Rename only after the bytes and digest are verified on disk.
+    await rename(temporary, destination)
+    return { ok: true, digest, size }
+  } catch (error) {
+    await unlink(temporary).catch(() => {})
+    throw error
+  }
 }
 
 function sendJson(res, status, payload) {
@@ -150,6 +163,10 @@ export function createNodeServer({ rootDir, token, name = 'storage-node', capaci
       // /health is the only route that answers before the token check: a probe must
       // be able to say "I am alive but misconfigured" instead of a bare 401.
       if (path === '/node/v1/health' && req.method === 'GET') {
+        if (requireToken && req.headers.authorization !== undefined && !tokenMatches(token, bearerOf(req))) {
+          sendJson(res, 401, { error: { code: 'UNAUTHENTICATED', message: 'A node token is required.' } })
+          return
+        }
         const measured = await measure(rootDir)
         sendJson(res, 200, {
           ok: true,
@@ -184,19 +201,16 @@ export function createNodeServer({ rootDir, token, name = 'storage-node', capaci
       const target = blobPath(rootDir, hash)
 
       if (req.method === 'PUT') {
-        const { digest, size } = await spoolAndHash(req, target)
-        if (digest !== hash) {
-          // The bytes were written under the wrong name; drop them rather than
-          // leaving a lie on disk.
-          await unlink(target).catch(() => {})
+        const result = await spoolAndHash(req, target, hash)
+        if (!result.ok) {
           sendJson(res, 409, {
             error: { code: 'CHECKSUM_MISMATCH', message: 'The body does not hash to the key it was sent under.' },
             expected: hash,
-            actual: digest,
+            actual: result.digest,
           })
           return
         }
-        sendJson(res, 201, { ok: true, sha256: hash, size })
+        sendJson(res, 201, { ok: true, sha256: hash, size: result.size })
         return
       }
 
@@ -227,7 +241,7 @@ export function createNodeServer({ rootDir, token, name = 'storage-node', capaci
             'content-range': 'bytes ' + range.start + '-' + range.end + '/' + info.size,
           })
           if (req.method === 'HEAD') { res.end(); return }
-          createReadStream(target, { start: range.start, end: range.end }).pipe(res)
+          await pipeline(createReadStream(target, { start: range.start, end: range.end }), res).catch(() => {})
           return
         }
         res.writeHead(200, {
@@ -235,7 +249,7 @@ export function createNodeServer({ rootDir, token, name = 'storage-node', capaci
           'accept-ranges': 'bytes',
           'content-length': info.size,
         })
-        createReadStream(target).pipe(res)
+        await pipeline(createReadStream(target), res).catch(() => {})
         return
       }
 

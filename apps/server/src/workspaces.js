@@ -43,6 +43,13 @@ export function requireWorkspaceMember(userId, workspaceId) {
   return row
 }
 
+/** Verifies that `userId` has write access (`admin` or `member`, not `viewer`) in `workspaceId`. */
+export function requireWorkspaceWriter(userId, workspaceId) {
+  const row = requireWorkspaceMember(userId, workspaceId)
+  if (row.role === 'viewer') throw fail(403, 'FORBIDDEN', 'Viewers have read-only access to this workspace.')
+  return row
+}
+
 /** Returns `{ id, name, ownerId, role }` for `workspaceId` if `userId` is a member, else null. */
 export function workspaceById(userId, workspaceId) {
   if (!workspaceId) return null

@@ -1,15 +1,24 @@
+import { config } from './config.js'
+import { db } from './db.js'
 import { fail } from './http.js'
 
 /**
- * Drive is personal: every account owns its workspace, so "owner" is the only
- * role that exists. The check is kept as a function (not inlined) so a future
- * multi-user workspace can change the rule in one place.
+ * Instance administration check.
+ *
+ * When DRIVE_ADMIN_EMAILS is configured, only those accounts are instance admins.
+ * Otherwise, the earliest registered account owns instance-level operations
+ * (maintenance, cluster nodes, updates, global trash sweep).
  */
 function isWorkspaceOwner(user) {
-  return Boolean(user) && user.role === 'owner'
+  if (!user || !user.id) return false
+  if (config.adminEmails.size > 0) {
+    return config.adminEmails.has(String(user.email || '').toLowerCase())
+  }
+  const first = db.prepare('SELECT id FROM users ORDER BY created_at ASC, rowid ASC LIMIT 1').get()
+  return Boolean(first && first.id === user.id)
 }
 
 export function requireWorkspaceOwner(user, failWith = fail) {
   if (isWorkspaceOwner(user)) return true
-  throw failWith(403, 'FORBIDDEN', 'This operation requires the workspace owner.')
+  throw failWith(403, 'FORBIDDEN', 'This operation requires the instance administrator.')
 }

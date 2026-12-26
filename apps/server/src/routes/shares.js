@@ -5,7 +5,7 @@ import { passwordHash, passwordMatches, randomId, randomToken } from '../securit
 import { assertShareUnlockAllowed, recordShareUnlockFailure, resetShareUnlockFailures } from '../ops/rate-limit.js'
 import { backend } from '../storage/backend.js'
 import { releaseBlob } from '../storage/blobs.js'
-import { requireNode } from '../nodes.js'
+import { requireNode, requireWritableNode } from '../nodes.js'
 import { resolveMime } from '../mime.js'
 import { officePreview } from './office.js'
 
@@ -429,18 +429,29 @@ function readSharePatch(input) {
 export function registerShareRoutes(router) {
   router.post('/api/v1/nodes/:id/share', async (ctx) => {
     const user = userFromRequest(ctx.req, ctx.url)
-    const row = requireShareNode(user.id, ctx.params.id)
+    const row = requireWritableNode(user.id, ctx.params.id)
+    if (row.deleted_at) ctx.fail(404, 'NOT_FOUND', 'File or folder was not found.')
     const input = await ctx.json().catch(() => ({}))
     const permission = input.permission === 'downloader' ? 'downloader' : 'viewer'
     const expiresInDays = input.expiresInDays === undefined || input.expiresInDays === null ? null : Number(input.expiresInDays)
-    if (expiresInDays !== null && (!Number.isFinite(expiresInDays) || expiresInDays <= 0 || expiresInDays > 365)) {
-      ctx.fail(400, 'INVALID_INPUT', 'expiresInDays must be between 1 and 365.')
+    if (expiresInDays !== null && (!Number.isInteger(expiresInDays) || expiresInDays < 1 || expiresInDays > 365)) {
+      ctx.fail(400, 'INVALID_INPUT', 'expiresInDays must be an integer between 1 and 365.')
     }
     const maxDownloads = input.maxDownloads === undefined || input.maxDownloads === null ? null : Number(input.maxDownloads)
     if (maxDownloads !== null && (!Number.isInteger(maxDownloads) || maxDownloads < 1)) {
       ctx.fail(400, 'INVALID_INPUT', 'maxDownloads must be a positive integer.')
     }
-    const password = input.password ? String(input.password) : ''
+    let password = ''
+    if (input.password !== undefined && input.password !== null && input.password !== '') {
+      if (typeof input.password !== 'string') ctx.fail(400, 'INVALID_INPUT', 'password must be a string.')
+      if (input.password.length > SHARE_PASSWORD_MAX) {
+        ctx.fail(400, 'INVALID_INPUT', `password is limited to ${SHARE_PASSWORD_MAX} characters.`)
+      }
+      if (input.password.startsWith('scrypt:')) {
+        ctx.fail(400, 'INVALID_INPUT', 'password cannot start with "scrypt:".')
+      }
+      password = input.password
+    }
     const id = randomId()
     const token = randomToken(24)
     const expiresAt = expiresInDays ? new Date(Date.now() + expiresInDays * 86400000).toISOString() : null

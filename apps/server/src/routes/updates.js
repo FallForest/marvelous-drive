@@ -1,6 +1,6 @@
 import { sendJson } from '../http.js'
 import { config } from '../config.js'
-import { workspaceFor } from '../workspaces.js'
+import { requireWorkspaceOwner } from '../admin.js'
 import { parseManifest, isNewerVersion } from '../release.js'
 
 /**
@@ -22,13 +22,9 @@ import { parseManifest, isNewerVersion } from '../release.js'
 const MANIFEST_TIMEOUT_MS = 3000
 const AGENT_TIMEOUT_MS = 5000
 
-/** Workspace owners only: an update restarts the whole instance. */
+/** Instance admins only: an update restarts the whole instance. */
 function requireAdmin(user, ctx) {
-  const workspace = workspaceFor(user.id)
-  if (!workspace || workspace.role !== 'admin') {
-    ctx.fail(403, 'ADMIN_REQUIRED', 'Only a workspace admin can update this instance.')
-  }
-  return workspace
+  requireWorkspaceOwner(user, ctx.fail)
 }
 
 /**

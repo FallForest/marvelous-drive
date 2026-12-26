@@ -59,7 +59,9 @@ const shortVersion = (value) => String(value || '').replace(/^v/i, '');
  */
 export function openUpdatePanel(info) {
   let state = info || cached;
+  let loadFailed = false;
   let polling = null;
+  let closed = false;
 
   const host = h('div', { class: 'update-panel' });
   let paint = () => {};
@@ -67,6 +69,7 @@ export function openUpdatePanel(info) {
   const start = async () => {
     try {
       const result = await api.post('/system/update');
+      if (closed) return;
       if (result && result.started === false) {
         toast(result.message || '已经是最新版本。', { type: 'info' });
         return;
@@ -76,6 +79,7 @@ export function openUpdatePanel(info) {
       toast('更新已开始，正在备份并重启服务。', { type: 'info' });
       poll();
     } catch (error) {
+      if (closed) return;
       state = Object.assign({}, state || {}, { status: 'failed', error: error.message });
       paint();
     }
@@ -84,14 +88,16 @@ export function openUpdatePanel(info) {
   const poll = () => {
     let attempts = 0;
     const tick = async () => {
+      if (closed) return;
       attempts += 1;
       try {
         const result = await api.get('/system/update-status');
+        if (closed) return;
         state = Object.assign({}, state || {}, result.update || {});
         paint();
         if (state.status === 'completed') {
           toast('更新完成，正在重新加载…', { type: 'success' });
-          window.setTimeout(() => window.location.reload(), 1800);
+          window.setTimeout(() => { if (!closed) window.location.reload(); }, 1800);
           return;
         }
         if (state.status === 'failed') return;
@@ -99,7 +105,7 @@ export function openUpdatePanel(info) {
         // The instance is restarting under us: keep polling until the API
         // answers again or the budget runs out.
       }
-      if (attempts < POLL_LIMIT) polling = window.setTimeout(tick, POLL_INTERVAL_MS);
+      if (!closed && attempts < POLL_LIMIT) polling = window.setTimeout(tick, POLL_INTERVAL_MS);
     };
     polling = window.setTimeout(tick, POLL_INTERVAL_MS);
   };
@@ -116,7 +122,7 @@ export function openUpdatePanel(info) {
 
   const renderPanel = () => {
     if (!state) {
-      return h('p', { class: 'dialog-note', text: '正在读取版本信息…' });
+      return h('p', { class: 'dialog-note', text: loadFailed ? '无法读取版本信息，请稍后重试。' : '正在读取版本信息…' });
     }
     const latest = state.latestVersion;
     const available = Boolean(state.updateAvailable);
@@ -169,15 +175,21 @@ export function openUpdatePanel(info) {
   // Opened from the menu without a payload: fetch once, then paint again.
   if (!state) {
     checkForUpdate({ silent: true }).then((result) => {
-      if (result) { state = result; paint(); }
+      if (closed) return;
+      if (result) state = result;
+      else loadFailed = true;
+      paint();
     });
   }
 
   return drawer({
     title: '软件更新',
-    subtitle: '检查并安装新版本',
-    width: 460,
+    sub: '检查并安装新版本',
+    width: '460px',
     body: host,
-    onClose: () => { if (polling) window.clearTimeout(polling); },
+    onClose: () => {
+      closed = true;
+      if (polling) { window.clearTimeout(polling); polling = null; }
+    },
   });
 }

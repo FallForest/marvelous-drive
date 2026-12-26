@@ -85,7 +85,7 @@ export const versionDownloadCommand = {
     }
     const client = ctx.api();
     const node = await resolveFileNode(client, target);
-    const { writeFile, access } = await import('node:fs/promises');
+    const { access, stat } = await import('node:fs/promises');
     if (!ctx.flags.bool('force')) {
       try {
         await access(output);
@@ -94,13 +94,13 @@ export const versionDownloadCommand = {
         if (error instanceof CliError) throw error;
       }
     }
-    const response = await client.download(
+    await client.download(
       FILES + '/' + encodeURIComponent(node.id) + '/versions/' + encodeURIComponent(versionId) + '/content?download=1',
-      { destination: '-' }
+      { destination: output }
     );
-    await writeFile(output, response.data);
-    if (ctx.out.data({ ok: true, command: 'version', path: output, bytes: response.data.length })) return 0;
-    ctx.out.success('Wrote ' + response.data.length + ' bytes to ' + output + '.');
+    const info = await stat(output);
+    if (ctx.out.data({ ok: true, command: 'version', path: output, bytes: info.size })) return 0;
+    ctx.out.success('Wrote ' + info.size + ' bytes to ' + output + '.');
     return 0;
   }
 };

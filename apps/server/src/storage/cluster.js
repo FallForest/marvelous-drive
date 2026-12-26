@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { createReadStream, createWriteStream } from 'node:fs'
-import { mkdir, stat, unlink } from 'node:fs/promises'
+import { mkdir, rename, stat, unlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
@@ -312,12 +312,17 @@ export class ClusterBackend {
       for (const placement of placements) {
         const node = self.node(placement.node_id)
         if (!node) continue
+        let sent = 0
         try {
           const response = await self.#request(node, 'GET', '/node/v1/blobs/' + key)
           const body = response.body ? Readable.fromWeb(response.body) : Readable.from([])
-          for await (const chunk of body) yield chunk
+          for await (const chunk of body) {
+            sent += chunk.length
+            yield chunk
+          }
           return
         } catch (error) {
+          if (sent > 0) throw error
           lastError = error
           // Try the next replica: one dead node must not make a file unreadable.
         }
@@ -334,6 +339,7 @@ export class ClusterBackend {
       if (!node) continue
       try {
         const response = await this.#request(node, 'HEAD', '/node/v1/blobs/' + key)
+        await response.body?.cancel().catch(() => {})
         const length = Number(response.headers.get('content-length'))
         if (Number.isFinite(length)) return { size: length }
       } catch (error) {
@@ -352,7 +358,8 @@ export class ClusterBackend {
       const node = this.node(placement.node_id)
       if (node) {
         try {
-          await this.#request(node, 'DELETE', '/node/v1/blobs/' + key)
+          const response = await this.#request(node, 'DELETE', '/node/v1/blobs/' + key)
+          await response.body?.cancel().catch(() => {})
         } catch { /* a node that is down will be reconciled by scrub */ }
       }
       db.prepare('DELETE FROM blob_placements WHERE hash=? AND node_id=?').run(key, placement.node_id)
@@ -367,11 +374,11 @@ export class ClusterBackend {
    * Office extraction need a path; every user-facing download streams instead.
    */
   async link(key, targetPath) {
-    await mkdir(dirname(targetPath), { recursive: true })
-    const staging = join(tmpdir(), 'cluster-link-' + randomUUID() + '.part')
+    const dir = dirname(targetPath)
+    await mkdir(dir, { recursive: true })
+    const staging = join(dir, '.cluster-link-' + randomUUID() + '.part')
     try {
       await pipeline(this.get(key), createWriteStream(staging))
-      const { rename } = await import('node:fs/promises')
       await rename(staging, targetPath)
       return targetPath
     } finally {
@@ -409,6 +416,7 @@ export class ClusterBackend {
 
     // Stage once, then push to every target: reading the source repeatedly would
     // multiply the load on a node that may already be the only healthy one.
+    await mkdir(this.spoolDir, { recursive: true })
     const staging = join(this.spoolDir, 'replicate-' + randomUUID() + '.part')
     let copied = 0
     try {

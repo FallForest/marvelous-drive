@@ -419,4 +419,18 @@ describe('upload task hash progress', () => {
     assert.ok(passes[0] < BIG, 'the second pass starts low again')
     assert.deepEqual(passes, passes.slice().sort((a, b) => a - b))
   })
+
+  it('falls back to main-thread sha256Stream when a ready worker stalls silently', async () => {
+    const fake = installFakeWorker({ silent: true })
+    try {
+      const client = await fake.client()
+      const blob = new Blob([bytesOf(2048, 7)])
+      const hash = await client.sha256Background(blob, { startTimeout: 5000, stallTimeout: 30 })
+      assert.equal(hash, await digestOf(blob))
+      assert.equal(fake.created.length, 1)
+      assert.equal(fake.created[0].terminated, true)
+    } finally {
+      fake.restore()
+    }
+  })
 })
