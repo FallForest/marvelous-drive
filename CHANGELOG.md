@@ -6,6 +6,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.33.3] - 2026-12-26
+
+### Fixed
+
+- **iOS/iPadOS `fetch()` chunk transport, 512 KiB chunks, and HTTP/1.1 `?fresh=1` socket reset** (`apps/web/lib/api.js`, `apps/web/lib/upload.js`, `apps/web/lib/upload-stats.js`, `apps/server/src/routes/uploads.js`, `apps/web/test/upload-stall.test.js`, `apps/server/test/upload-chunk-reliability.test.js`).
+  Switched iOS/iPadOS raw uploads in `putRaw()` from `XMLHttpRequest` to `fetch()` with `ArrayBuffer` payloads, `512 KiB` chunk/simple thresholds, and automatic XHR → `fetch()` + `?fresh=1` fallback after any stall on desktop; closed HTTP/1.1 chunk responses with `Connection: close` when `?fresh=1` is requested; surfaced `"自动重连中"` in queue status while auto-retrying.
+
 ## [0.33.2] - 2026-12-26
 
 ### Fixed

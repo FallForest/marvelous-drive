@@ -146,6 +146,9 @@ export function registerUploadRoutes(router) {
     const expectedLength = index === session.total_chunks - 1
       ? session.size - index * session.chunk_size
       : session.chunk_size
+    const freshHeaders = ctx.req.httpVersionMajor === 1 && ctx.url.searchParams.get('fresh') === '1'
+      ? { connection: 'close' }
+      : {}
     const target = join(sessionDir(session.id), String(index).padStart(6, '0'))
     const info = await stat(target).catch(() => null)
     if (info && info.size === expectedLength) {
@@ -170,7 +173,7 @@ export function registerUploadRoutes(router) {
         if (drainTimer) clearTimeout(drainTimer)
       }
       markChunkReceived(session.id, index)
-      sendJson(ctx.res, 200, { upload: uploadJson(requireSession(user.id, session.id)) })
+      sendJson(ctx.res, 200, { upload: uploadJson(requireSession(user.id, session.id)) }, freshHeaders)
       return
     }
     const tmpTarget = `${target}.${randomId()}.part`
@@ -223,7 +226,7 @@ export function registerUploadRoutes(router) {
     // them, and complete answered 409 UPLOAD_INCOMPLETE forever.
     // The connection is one synchronous SQLite handle, so this merge is atomic.
     markChunkReceived(session.id, index)
-    sendJson(ctx.res, 200, { upload: uploadJson(requireSession(user.id, session.id)) })
+    sendJson(ctx.res, 200, { upload: uploadJson(requireSession(user.id, session.id)) }, freshHeaders)
   })
 
   /**

@@ -103,4 +103,20 @@ describe('chunked upload reliability', () => {
     const tmpFiles = await readdir(join(app.dataDir, 'tmp')).catch(() => [])
     assert.equal(tmpFiles.some((name) => name.endsWith('.part')), false, 'no leftover .part files after abort')
   })
+
+  it('sets Connection: close on HTTP/1.1 chunk upload when ?fresh=1 is requested', async () => {
+    const chunk = Buffer.alloc(64 * 1024, 9)
+    const created = await api('POST', '/api/v1/uploads/sessions', auth({
+      body: { name: 'fresh-conn.bin', size: chunk.length, chunkSize: 64 * 1024 },
+    }))
+    assert.equal(created.status, 201, created.text)
+    const res = await fetch(`http://127.0.0.1:${app.port}/api/v1/uploads/sessions/${created.json.upload.id}/chunks/0?fresh=1`, {
+      method: 'PUT',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/octet-stream' },
+      body: chunk,
+    })
+    assert.equal(res.status, 200)
+    assert.equal(res.headers.get('connection'), 'close')
+    await res.arrayBuffer()
+  })
 })

@@ -216,6 +216,7 @@ export function taskRowStatus(task) {
     const rest = Math.max(0, size - uploaded);
     const eta = etaSeconds(rest, speed);
     const parts = [sent];
+    if (t.retrying === true) parts.push('自动重连中');
     const rate = formatSpeed(speed);
     if (rate) parts.push(rate);
     if (eta !== null && eta > 0) parts.push(formatEta(eta));

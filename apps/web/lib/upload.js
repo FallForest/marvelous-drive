@@ -23,8 +23,8 @@ export const SIMPLE_LIMIT = 8 * 1024 * 1024; // 8 MiB
 /** Above this a local Blob is hashed on the shared background worker. */
 const BACKGROUND_HASH_LIMIT = 64 * 1024 * 1024; // 64 MiB
 const CHUNK_SIZE = 2 * 1024 * 1024;   // 2 MiB chunks: faster stall recovery & less socket buffer blocking
-const IOS_SIMPLE_LIMIT = 1024 * 1024; // 1 MiB on iOS/iPadOS Safari
-const IOS_CHUNK_SIZE = 1024 * 1024;   // 1 MiB chunks on iOS/iPadOS Safari
+const IOS_SIMPLE_LIMIT = 512 * 1024; // 512 KiB on iOS/iPadOS Safari
+const IOS_CHUNK_SIZE = 512 * 1024;   // 512 KiB chunks on iOS/iPadOS Safari
 const IOS_PREHASH_LIMIT = 32 * 1024 * 1024; // 32 MiB pre-hash ceiling on iOS/iPadOS Safari
 const IOS_SUBTLE_LIMIT = 4 * 1024 * 1024;   // 4 MiB WebCrypto ceiling on iOS/iPadOS Safari
 export const INSTANT_LIMIT = 1024 * 1024;    // only files above 1 MiB probe for a dedup hit
@@ -370,7 +370,7 @@ export function createUploadTask(options) {
   // Injected in tests so the backoff does not make the suite wait 13 seconds.
   const backoff = Array.isArray(opts.retryBackoff) && opts.retryBackoff.length ? opts.retryBackoff : RETRY_BACKOFF;
   const maxAttempts = Math.max(1, Number(opts.maxAttempts) || MAX_ATTEMPTS);
-  const estimatedChunks = Math.max(1, Math.ceil((Number(file?.size) || 0) / CHUNK_SIZE));
+  const estimatedChunks = Math.max(1, Math.ceil((Number(file?.size) || 0) / (isIOSOrIPadOS() ? IOS_CHUNK_SIZE : CHUNK_SIZE)));
   const maxProgressRetries = Math.max(maxAttempts * 8, 32, estimatedChunks * 2);
   const explicitChunkParallel = opts.chunkParallel !== undefined && opts.chunkParallel !== null
     ? Math.max(1, Number(opts.chunkParallel) || CHUNK_PARALLEL)
@@ -385,6 +385,7 @@ export function createUploadTask(options) {
   let runTries = 0;
   let pauseRequested = false;
   let degradedToSingleLane = false;
+  let degradedToFetch = false;
   let completeAttempted = false;
   let speedSamples = [];
   // Set once the owning uploader is retired: this row may never start again.
@@ -417,6 +418,7 @@ export function createUploadTask(options) {
     attempts: 0,
     startedAt: 0,
     speed: 0,
+    retrying: false,
     on: emitter.on,
   };
 
@@ -623,6 +625,7 @@ export function createUploadTask(options) {
     task.speed = 0;
     if (!task.sessionId) task.deduplicated = false;
     const ios = isIOSOrIPadOS();
+    task.retrying = false;
     setState('hashing');
     try {
       // Hash once per task, not once per attempt: a 2 GiB file costs a full read.
@@ -681,7 +684,7 @@ export function createUploadTask(options) {
             headers: hash ? { 'X-Checksum-Sha256': hash } : undefined,
             signal,
             onProgress: setProgress,
-            ...(ios ? { stallTimeoutMs: 8000, connectTimeoutMs: 10000, responseTimeoutMs: 15000 } : {}),
+            ...(ios || degradedToFetch ? { transport: 'fetch', freshConnection: true, responseTimeoutMs: 25_000, connectTimeoutMs: 12_000 } : {}),
           },
         );
         task.node = node && node.node ? node.node : node;
@@ -692,6 +695,8 @@ export function createUploadTask(options) {
           parallel,
           chunkSize: ios ? IOS_CHUNK_SIZE : CHUNK_SIZE,
           ios,
+          useFetch: ios || degradedToFetch,
+          freshConnection: ios || degradedToFetch,
           wasCompleting: completeAttempted,
           onCompleting: () => { completeAttempted = true; },
           onChunkSettled: (bytes) => { settledBytesThisRun += bytes; },
@@ -715,6 +720,8 @@ export function createUploadTask(options) {
       // to the row.
       if (isRetryable(error) && runFailures < maxAttempts && runTries < maxProgressRetries && !isPaused() && !isStopped()) {
         degradedToSingleLane = true;
+        degradedToFetch = true;
+        task.retrying = true;
         task.speed = 0;
         speedSamples = [];
         emitter.emit('progress', { task, loaded: task.uploaded, total: task.size, progress: task.progress, speed: 0 });
@@ -722,6 +729,7 @@ export function createUploadTask(options) {
           ? 300
           : backoff[Math.min(runFailures - 1, backoff.length - 1)];
         await waitForRetry(delay, signal);
+        task.retrying = false;
         // Stopped during the backoff (retired, signed out, or the owning
         // scheduler was closed): never issue the next request.
         if (isStopped()) throw retiredError || interruptedError();
@@ -933,7 +941,9 @@ async function resumableUpload(task, file, options) {
             {
               contentType: 'application/octet-stream',
               signal: laneSignal.signal,
-              ...(options.ios ? { stallTimeoutMs: 8000, connectTimeoutMs: 10000, responseTimeoutMs: 12000 } : {}),
+              ...(options.useFetch
+                ? { transport: 'fetch', freshConnection: Boolean(options.freshConnection), responseTimeoutMs: 25_000, connectTimeoutMs: 12_000 }
+                : (options.ios ? { stallTimeoutMs: 8000, connectTimeoutMs: 10000, responseTimeoutMs: 25_000, freshConnection: true } : {})),
               onProgress: (loaded) => {
                 if (loaded > lastChunkLoaded) {
                   lastChunkLoaded = loaded;

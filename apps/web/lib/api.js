@@ -851,6 +851,164 @@ export function putRaw(path, blob, options) {
     : (opts.stallTimeoutMs !== undefined ? stallMs : defaultResponseMs);
 
   const ios = isIOSOrIPadOS();
+  const useFetch = opts.transport === 'fetch' || (ios && typeof fetch === 'function' && opts.transport !== 'xhr');
+  const requestUrl = (() => {
+    const base = apiUrl(path);
+    if (!opts.freshConnection) return base;
+    return base + (base.includes('?') ? '&' : '?') + 'fresh=1';
+  })();
+
+  if (useFetch) {
+    return (async () => {
+      if (opts.signal && opts.signal.aborted) throw makeAbortError();
+      let payload = blob;
+      if (blob instanceof Blob && blob.size > 0 && blob.size <= 4 * 1024 * 1024) {
+        try {
+          payload = await readBlobBuffer(blob, { signal: opts.signal, timeoutMs: connectMs || 12_000 });
+        } catch (error) {
+          if (error && (error.name === 'AbortError' || error.status === 408 || error.code === 'UPLOAD_TIMEOUT')) {
+            throw error;
+          }
+          throw new ApiError('读取本地文件失败，请重试。', { code: 'NETWORK_ERROR' });
+        }
+      }
+      if (opts.signal && opts.signal.aborted) throw makeAbortError();
+
+      const fetchTimeoutMs = opts.responseTimeoutMs !== undefined
+        ? responseMs
+        : (opts.stallTimeoutMs !== undefined ? stallMs : Math.max(connectMs, responseMs, 20_000));
+      const ctrl = new AbortController();
+      let timedOut = false;
+      let timer = null;
+      let heartbeat = null;
+      let startedAt = Date.now();
+      let hiddenAt = 0;
+      let onAbort = null;
+      let onOnline = null;
+      let onVisibility = null;
+      let onResumeWake = null;
+
+      const triggerTimeout = () => {
+        if (timedOut) return;
+        timedOut = true;
+        ctrl.abort();
+      };
+      const checkStale = () => {
+        if (!timedOut && fetchTimeoutMs > 0 && (Date.now() - startedAt >= fetchTimeoutMs)) {
+          triggerTimeout();
+        }
+      };
+
+      if (opts.signal && typeof opts.signal.addEventListener === 'function') {
+        onAbort = () => ctrl.abort();
+        opts.signal.addEventListener('abort', onAbort, { once: true });
+      }
+      if (fetchTimeoutMs > 0) {
+        timer = setTimeout(triggerTimeout, fetchTimeoutMs);
+        if (timer && typeof timer.unref === 'function') timer.unref();
+        heartbeat = setInterval(checkStale, 2000);
+        if (heartbeat && typeof heartbeat.unref === 'function') heartbeat.unref();
+      }
+      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        onOnline = () => {
+          if (!timedOut && Date.now() - startedAt >= 2000) triggerTimeout();
+        };
+        window.addEventListener('online', onOnline);
+        onResumeWake = () => checkStale();
+        window.addEventListener('pageshow', onResumeWake);
+        window.addEventListener('focus', onResumeWake);
+      }
+      if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+        onVisibility = () => {
+          if (document.visibilityState === 'hidden') {
+            hiddenAt = Date.now();
+            return;
+          }
+          if (document.visibilityState === 'visible') {
+            const hiddenMs = hiddenAt ? (Date.now() - hiddenAt) : 0;
+            hiddenAt = 0;
+            if (!timedOut && hiddenMs >= 3000 && (Date.now() - startedAt >= 2000)) {
+              triggerTimeout();
+              return;
+            }
+            checkStale();
+          }
+        };
+        document.addEventListener('visibilitychange', onVisibility);
+      }
+
+      const headers = new Headers();
+      if (token) headers.set('Authorization', 'Bearer ' + token);
+      if (opts.contentType) headers.set('Content-Type', opts.contentType);
+      if (opts.headers) {
+        for (const key of Object.keys(opts.headers)) {
+          if (opts.headers[key] !== undefined && opts.headers[key] !== null) {
+            headers.set(key, String(opts.headers[key]));
+          }
+        }
+      }
+
+      try {
+        let response;
+        try {
+          response = await fetch(requestUrl, {
+            method: 'PUT',
+            headers,
+            body: payload,
+            signal: ctrl.signal,
+            credentials: 'same-origin',
+            cache: 'no-store',
+          });
+        } catch (error) {
+          if (opts.signal && opts.signal.aborted) throw makeAbortError();
+          if (timedOut) throw new ApiError('上传连接超时，请重试。', { status: 408, code: 'UPLOAD_TIMEOUT' });
+          if (error && error.name === 'AbortError') throw makeAbortError();
+          throw new ApiError('上传中断，请重试。', { code: 'NETWORK_ERROR' });
+        }
+
+        let text = '';
+        try {
+          text = await response.text();
+        } catch (error) {
+          if (opts.signal && opts.signal.aborted) throw makeAbortError();
+          if (timedOut) throw new ApiError('上传连接超时，请重试。', { status: 408, code: 'UPLOAD_TIMEOUT' });
+          if (error && error.name === 'AbortError') throw makeAbortError();
+          throw new ApiError('上传中断，请重试。', { code: 'NETWORK_ERROR' });
+        }
+
+        let parsed = null;
+        try { parsed = text ? JSON.parse(text) : null; } catch { parsed = null; }
+        if (!response.ok) {
+          const envelope = parsed && parsed.error;
+          const error = new ApiError(
+            (envelope && envelope.message) || FALLBACK_MESSAGE[response.status] || '上传失败（' + response.status + '）',
+            { status: response.status, code: (envelope && envelope.code) || 'HTTP_' + response.status, payload: parsed },
+          );
+          if (response.status === 401 && token) { clearToken(); fireUnauthorized(); }
+          throw error;
+        }
+        const totalBytes = payload && typeof payload.byteLength === 'number' ? payload.byteLength : blobBytes;
+        if (opts.onProgress) opts.onProgress(totalBytes, totalBytes);
+        return parsed;
+      } finally {
+        if (timer) { clearTimeout(timer); timer = null; }
+        if (heartbeat) { clearInterval(heartbeat); heartbeat = null; }
+        if (onAbort && opts.signal && typeof opts.signal.removeEventListener === 'function') {
+          opts.signal.removeEventListener('abort', onAbort);
+        }
+        if (onOnline && typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+          window.removeEventListener('online', onOnline);
+        }
+        if (onResumeWake && typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+          window.removeEventListener('pageshow', onResumeWake);
+          window.removeEventListener('focus', onResumeWake);
+        }
+        if (onVisibility && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+          document.removeEventListener('visibilitychange', onVisibility);
+        }
+      }
+    })();
+  }
 
   return new Promise((resolve, reject) => {
     if (opts.signal && opts.signal.aborted) {
@@ -959,7 +1117,7 @@ export function putRaw(path, blob, options) {
         document.addEventListener('visibilitychange', onVisibility);
       }
 
-      xhr.open('PUT', apiUrl(path), true);
+      xhr.open('PUT', requestUrl, true);
       if (connectMs > 0 || responseMs > 0) {
         try { xhr.timeout = Math.max(60_000, connectMs + responseMs * 2); } catch { /* ignore */ }
       }
