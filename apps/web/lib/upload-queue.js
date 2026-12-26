@@ -553,7 +553,7 @@ export function createUploader(options) {
     if (typeof client.request !== 'function') return { claimed: 0 };
     let payload;
     try {
-      payload = await client.request('/uploads/sessions', { signal: lifetime.signal });
+      payload = await client.request('/uploads/sessions', { signal: lifetime.signal, timeoutMs: 20_000 });
     } catch {
       return { claimed: 0 }; // an old server, an offline tab: nothing to claim
     }

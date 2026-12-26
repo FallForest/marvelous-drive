@@ -16,13 +16,17 @@
  * sent as X-Checksum-Sha256 / session sha256 so the server can reject corruption.
  */
 
-import { putRaw, request } from './api.js';
-import { sha256Stream, sha256Background } from './sha256.js';
+import { isIOSOrIPadOS, putRaw, request } from './api.js';
+import { readBlobBuffer, sha256Stream, sha256Background } from './sha256.js';
 
 export const SIMPLE_LIMIT = 8 * 1024 * 1024; // 8 MiB
 /** Above this a local Blob is hashed on the shared background worker. */
 const BACKGROUND_HASH_LIMIT = 64 * 1024 * 1024; // 64 MiB
 const CHUNK_SIZE = 2 * 1024 * 1024;   // 2 MiB chunks: faster stall recovery & less socket buffer blocking
+const IOS_SIMPLE_LIMIT = 1024 * 1024; // 1 MiB on iOS/iPadOS Safari
+const IOS_CHUNK_SIZE = 1024 * 1024;   // 1 MiB chunks on iOS/iPadOS Safari
+const IOS_PREHASH_LIMIT = 32 * 1024 * 1024; // 32 MiB pre-hash ceiling on iOS/iPadOS Safari
+const IOS_SUBTLE_LIMIT = 4 * 1024 * 1024;   // 4 MiB WebCrypto ceiling on iOS/iPadOS Safari
 export const INSTANT_LIMIT = 1024 * 1024;    // only files above 1 MiB probe for a dedup hit
 export const UPLOAD_CONCURRENCY = 3;         // transfers in flight at once
 const CHUNK_PARALLEL = 2;             // chunks of one file in flight at once
@@ -40,6 +44,7 @@ export const RETRY_BACKOFF = [1000, 3000, 9000];
 export function isRetryable(error) {
   if (!error) return false;
   if (error.name === 'AbortError') return false;
+  if (error.code === 'UPLOAD_FINALIZING') return true;
   const status = Number(error.status) || 0;
   if (status === 0) return error.code === 'NETWORK_ERROR' || /network|offline|中断/i.test(String(error.message || ''));
   return status === 408 || status === 429 || status >= 500;
@@ -52,13 +57,19 @@ function waitForRetry(ms, signal) {
   return new Promise((resolve) => {
     let settled = false;
     let timer = null;
+    let offlineTimer = null;
     let waitOnline = false;
 
     const cleanup = () => {
       if (timer) { clearTimeout(timer); timer = null; }
+      if (offlineTimer) { clearTimeout(offlineTimer); offlineTimer = null; }
       signal.removeEventListener('abort', onAbort);
       if (waitOnline && typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
         window.removeEventListener('online', onOnline);
+        window.removeEventListener('focus', onWake);
+      }
+      if (waitOnline && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onWake);
       }
     };
     const finish = () => {
@@ -71,17 +82,28 @@ function waitForRetry(ms, signal) {
     const onOnline = () => {
       if (!timer) finish();
     };
+    const onWake = () => {
+      if (!timer && (typeof navigator === 'undefined' || navigator.onLine !== false)) finish();
+    };
 
     signal.addEventListener('abort', onAbort, { once: true });
     if (typeof navigator !== 'undefined' && navigator.onLine === false
       && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       waitOnline = true;
       window.addEventListener('online', onOnline, { once: true });
+      window.addEventListener('focus', onWake);
+      if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+        document.addEventListener('visibilitychange', onWake);
+      }
     }
 
     timer = setTimeout(() => {
       timer = null;
-      if (waitOnline && typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      if (waitOnline && typeof navigator !== 'undefined' && navigator.onLine === false) {
+        offlineTimer = setTimeout(finish, 10_000);
+        if (offlineTimer && typeof offlineTimer.unref === 'function') offlineTimer.unref();
+        return;
+      }
       finish();
     }, ms);
     if (timer && typeof timer.unref === 'function') timer.unref();
@@ -173,6 +195,9 @@ function supportsSubtle() {
 export async function sha256(blob, { signal, onProgress } = {}) {
   if (signal && signal.aborted) throw abortError();
   const report = typeof onProgress === 'function' ? onProgress : null;
+  if (blob instanceof Blob && isIOSOrIPadOS() && blob.size > IOS_SUBTLE_LIMIT) {
+    return sha256Stream(blob, { signal, onProgress: report, chunkSize: 1024 * 1024 });
+  }
   if (blob instanceof Blob && blob.size > BACKGROUND_HASH_LIMIT) {
     return sha256Background(blob, { signal, onProgress: report });
   }
@@ -180,7 +205,7 @@ export async function sha256(blob, { signal, onProgress } = {}) {
     return sha256Stream(blob, { signal, onProgress: report }); // HTTP fallback, same contract
   }
   let buffer;
-  if (blob instanceof Blob) buffer = await blob.arrayBuffer();
+  if (blob instanceof Blob) buffer = await readBlobBuffer(blob, { signal, timeoutMs: 20_000 });
   else buffer = blob;
   if (signal && signal.aborted) throw abortError();
   const digest = await crypto.subtle.digest('SHA-256', buffer);
@@ -597,13 +622,14 @@ export function createUploadTask(options) {
     }
     task.speed = 0;
     if (!task.sessionId) task.deduplicated = false;
+    const ios = isIOSOrIPadOS();
     setState('hashing');
     try {
       // Hash once per task, not once per attempt: a 2 GiB file costs a full read.
       // The signal makes hashing itself cancellable; an abort must propagate
       // instead of degrading to an unhashed upload.
       let hash = task.hash;
-      if (!hash) {
+      if (!hash && !(ios && file.size > IOS_PREHASH_LIMIT)) {
         // Hashing is a stage with its own byte count, and it resets at the start
         // of every real hashing pass. It is reported only on `hash-progress`:
         // `progress` means network bytes, so a hashing tick there (0 network
@@ -645,7 +671,8 @@ export function createUploadTask(options) {
       if (signal.aborted) throw abortError();
 
       setState('uploading');
-      if (file.size <= SIMPLE_LIMIT) {
+      const effectiveSimpleLimit = ios ? IOS_SIMPLE_LIMIT : SIMPLE_LIMIT;
+      if (file.size <= effectiveSimpleLimit) {
         const node = await (client.putRaw || putRaw)(
           '/uploads' + encodeQuery({ parentId, workspaceId: !parentId && workspaceId ? workspaceId : undefined, name: file.name, onConflict, ...conditions }),
           file,
@@ -654,14 +681,17 @@ export function createUploadTask(options) {
             headers: hash ? { 'X-Checksum-Sha256': hash } : undefined,
             signal,
             onProgress: setProgress,
+            ...(ios ? { stallTimeoutMs: 8000, connectTimeoutMs: 10000, responseTimeoutMs: 15000 } : {}),
           },
         );
         task.node = node && node.node ? node.node : node;
       } else {
-        const parallel = explicitChunkParallel ?? (degradedToSingleLane || (owner && owner.activeCount > 1) ? 1 : CHUNK_PARALLEL);
+        const parallel = explicitChunkParallel ?? (ios || degradedToSingleLane || (owner && owner.activeCount > 1) ? 1 : CHUNK_PARALLEL);
         task.node = await resumableUpload(task, file, {
           parentId, workspaceId, hash, client, signal, onConflict, ...conditions, setState, setProgress,
           parallel,
+          chunkSize: ios ? IOS_CHUNK_SIZE : CHUNK_SIZE,
+          ios,
           wasCompleting: completeAttempted,
           onCompleting: () => { completeAttempted = true; },
           onChunkSettled: (bytes) => { settledBytesThisRun += bytes; },
@@ -796,7 +826,7 @@ async function resumableUpload(task, file, options) {
   // chunk count therefore has to be derived *after* the session is known —
   // deriving it here first (as this used to) silently mislabels every boundary
   // of a resumed upload whose chunkSize differs from CHUNK_SIZE.
-  const requestedChunkSize = Math.min(Math.max(CHUNK_SIZE, 64 * 1024), 64 * 1024 * 1024);
+  const requestedChunkSize = Math.min(Math.max(Number(options.chunkSize) || CHUNK_SIZE, 64 * 1024), 64 * 1024 * 1024);
 
   let session = null;
   if (task.sessionId) {
@@ -810,6 +840,7 @@ async function resumableUpload(task, file, options) {
       // A retired/aborted attempt must not fall back to opening a new session:
       // that would be a request after sign-out, under the wrong account.
       if (error && error.name === 'AbortError') throw error;
+      if (isRetryable(error)) throw error;
       if (error && error.status === 404 && options.wasCompleting && options.hash) {
         const recovered = await tryInstantUpload(task, file, {
           hash: options.hash,
@@ -902,6 +933,7 @@ async function resumableUpload(task, file, options) {
             {
               contentType: 'application/octet-stream',
               signal: laneSignal.signal,
+              ...(options.ios ? { stallTimeoutMs: 8000, connectTimeoutMs: 10000, responseTimeoutMs: 12000 } : {}),
               onProgress: (loaded) => {
                 if (loaded > lastChunkLoaded) {
                   lastChunkLoaded = loaded;

@@ -9,6 +9,8 @@
  *  - one archive POST that can follow a text/event-stream progress body.
  */
 
+import { readBlobBuffer } from './sha256.js';
+
 const TOKEN_KEY = 'mdrive-token';
 const API_BASE = '/api/v1';
 
@@ -250,6 +252,7 @@ export async function request(path, options) {
       body: body === undefined ? undefined : body,
       signal: fetchSignal,
       credentials: 'same-origin',
+      cache: 'no-store',
     });
   } catch (error) {
     clearTimeoutGuard();
@@ -847,129 +850,185 @@ export function putRaw(path, blob, options) {
     ? Math.max(0, Number(opts.responseTimeoutMs) || 0)
     : (opts.stallTimeoutMs !== undefined ? stallMs : defaultResponseMs);
 
+  const ios = isIOSOrIPadOS();
+
   return new Promise((resolve, reject) => {
     if (opts.signal && opts.signal.aborted) {
       reject(makeAbortError());
       return;
     }
-    const xhr = new XMLHttpRequest();
-    let settled = false;
-    let timer = null;
-    let lastLoaded = -1;
-    let uploadCompleted = false;
-    let lastActivityAt = Date.now();
-    let activeTimeoutMs = 0;
-    let onAbort = null;
-    let onOnline = null;
-    let onVisibility = null;
 
-    const cleanup = () => {
-      if (timer) { clearTimeout(timer); timer = null; }
-      if (onAbort && opts.signal && typeof opts.signal.removeEventListener === 'function') {
-        opts.signal.removeEventListener('abort', onAbort);
-        onAbort = null;
+    const sendWithXhr = (payload) => {
+      if (opts.signal && opts.signal.aborted) {
+        reject(makeAbortError());
+        return;
       }
-      if (onOnline && typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
-        window.removeEventListener('online', onOnline);
-        onOnline = null;
-      }
-      if (onVisibility && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
-        document.removeEventListener('visibilitychange', onVisibility);
-        onVisibility = null;
-      }
-    };
-    const settleResolve = (value) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve(value);
-    };
-    const settleReject = (error) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(error);
-    };
-    const abortTimeout = () => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      try { xhr.abort(); } catch { /* ignore */ }
-      reject(new ApiError('上传连接超时，请重试。', { status: 408, code: 'UPLOAD_TIMEOUT' }));
-    };
-    const armTimer = (ms) => {
-      if (timer) { clearTimeout(timer); timer = null; }
-      lastActivityAt = Date.now();
-      activeTimeoutMs = ms > 0 ? ms : 0;
-      if (!(ms > 0) || settled) return;
-      timer = setTimeout(abortTimeout, ms);
-      if (timer && typeof timer.unref === 'function') timer.unref();
-    };
-    const checkStale = () => {
-      if (!settled && activeTimeoutMs > 0 && (Date.now() - lastActivityAt >= activeTimeoutMs)) {
-        abortTimeout();
-      }
-    };
+      const xhr = new XMLHttpRequest();
+      let settled = false;
+      let timer = null;
+      let heartbeat = null;
+      let lastLoaded = -1;
+      let uploadCompleted = false;
+      let lastActivityAt = Date.now();
+      let activeTimeoutMs = 0;
+      let hiddenAt = 0;
+      let onAbort = null;
+      let onOnline = null;
+      let onVisibility = null;
+      let onResumeWake = null;
 
-    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-      onOnline = () => {
-        if (!settled && Date.now() - lastActivityAt >= 2000) abortTimeout();
-      };
-      window.addEventListener('online', onOnline);
-    }
-    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
-      onVisibility = () => {
-        if (document.visibilityState === 'visible') checkStale();
-      };
-      document.addEventListener('visibilitychange', onVisibility);
-    }
-
-    xhr.open('PUT', apiUrl(path), true);
-    if (token) xhr.setRequestHeader('Authorization', 'Bearer ' + token);
-    if (opts.contentType) xhr.setRequestHeader('Content-Type', opts.contentType);
-    if (opts.headers) {
-      for (const key of Object.keys(opts.headers)) {
-        if (opts.headers[key] !== undefined && opts.headers[key] !== null) xhr.setRequestHeader(key, String(opts.headers[key]));
-      }
-    }
-    xhr.upload.addEventListener('progress', (event) => {
-      if (event.lengthComputable) {
-        if (event.loaded > lastLoaded) {
-          lastLoaded = event.loaded;
-          if (!uploadCompleted) armTimer(stallMs);
+      const cleanup = () => {
+        if (timer) { clearTimeout(timer); timer = null; }
+        if (heartbeat) { clearInterval(heartbeat); heartbeat = null; }
+        if (onAbort && opts.signal && typeof opts.signal.removeEventListener === 'function') {
+          opts.signal.removeEventListener('abort', onAbort);
+          onAbort = null;
         }
-        if (opts.onProgress) opts.onProgress(event.loaded, event.total);
-      } else if (!uploadCompleted) {
-        armTimer(stallMs);
-      }
-    });
-    xhr.upload.addEventListener('load', () => {
-      uploadCompleted = true;
-      armTimer(responseMs);
-    });
-    xhr.addEventListener('load', () => {
-      let payload = null;
-      try { payload = xhr.responseText ? JSON.parse(xhr.responseText) : null; } catch { payload = null; }
-      if (xhr.status >= 200 && xhr.status < 300) { settleResolve(payload); return; }
-      const envelope = payload && payload.error;
-      const error = new ApiError(
-        (envelope && envelope.message) || FALLBACK_MESSAGE[xhr.status] || '上传失败（' + xhr.status + '）',
-        { status: xhr.status, code: (envelope && envelope.code) || 'HTTP_' + xhr.status, payload },
-      );
-      if (xhr.status === 401 && token) { clearToken(); fireUnauthorized(); }
-      settleReject(error);
-    });
-    xhr.addEventListener('error', () => settleReject(new ApiError('上传中断，请重试。', { code: 'NETWORK_ERROR' })));
-    xhr.addEventListener('timeout', () => settleReject(new ApiError('上传连接超时，请重试。', { status: 408, code: 'UPLOAD_TIMEOUT' })));
-    xhr.addEventListener('abort', () => settleReject(makeAbortError()));
-    if (opts.signal && typeof opts.signal.addEventListener === 'function') {
-      onAbort = () => {
-        try { xhr.abort(); } catch { /* ignore */ }
-        if (!settled) settleReject(makeAbortError());
+        if (onOnline && typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+          window.removeEventListener('online', onOnline);
+          onOnline = null;
+        }
+        if (onResumeWake && typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+          window.removeEventListener('pageshow', onResumeWake);
+          window.removeEventListener('focus', onResumeWake);
+          onResumeWake = null;
+        }
+        if (onVisibility && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+          document.removeEventListener('visibilitychange', onVisibility);
+          onVisibility = null;
+        }
       };
-      opts.signal.addEventListener('abort', onAbort, { once: true });
+      const settleResolve = (value) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(value);
+      };
+      const settleReject = (error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(error);
+      };
+      const abortTimeout = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        try { xhr.abort(); } catch { /* ignore */ }
+        reject(new ApiError('上传连接超时，请重试。', { status: 408, code: 'UPLOAD_TIMEOUT' }));
+      };
+      const armTimer = (ms) => {
+        if (timer) { clearTimeout(timer); timer = null; }
+        lastActivityAt = Date.now();
+        activeTimeoutMs = ms > 0 ? ms : 0;
+        if (!(ms > 0) || settled) return;
+        timer = setTimeout(abortTimeout, ms);
+        if (timer && typeof timer.unref === 'function') timer.unref();
+      };
+      const checkStale = () => {
+        if (!settled && activeTimeoutMs > 0 && (Date.now() - lastActivityAt >= activeTimeoutMs)) {
+          abortTimeout();
+        }
+      };
+
+      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        onOnline = () => {
+          if (!settled && Date.now() - lastActivityAt >= 2000) abortTimeout();
+        };
+        window.addEventListener('online', onOnline);
+        onResumeWake = () => checkStale();
+        window.addEventListener('pageshow', onResumeWake);
+        window.addEventListener('focus', onResumeWake);
+      }
+      if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+        onVisibility = () => {
+          if (document.visibilityState === 'hidden') {
+            hiddenAt = Date.now();
+            return;
+          }
+          if (document.visibilityState === 'visible') {
+            const hiddenMs = hiddenAt ? (Date.now() - hiddenAt) : 0;
+            hiddenAt = 0;
+            if (!settled && hiddenMs >= 3000 && (Date.now() - lastActivityAt >= 2000)) {
+              abortTimeout();
+              return;
+            }
+            checkStale();
+          }
+        };
+        document.addEventListener('visibilitychange', onVisibility);
+      }
+
+      xhr.open('PUT', apiUrl(path), true);
+      if (connectMs > 0 || responseMs > 0) {
+        try { xhr.timeout = Math.max(60_000, connectMs + responseMs * 2); } catch { /* ignore */ }
+      }
+      if (token) xhr.setRequestHeader('Authorization', 'Bearer ' + token);
+      if (opts.contentType) xhr.setRequestHeader('Content-Type', opts.contentType);
+      if (opts.headers) {
+        for (const key of Object.keys(opts.headers)) {
+          if (opts.headers[key] !== undefined && opts.headers[key] !== null) xhr.setRequestHeader(key, String(opts.headers[key]));
+        }
+      }
+      xhr.upload.addEventListener('progress', (event) => {
+        if (event.lengthComputable) {
+          if (event.loaded > lastLoaded) {
+            lastLoaded = event.loaded;
+            if (!uploadCompleted) armTimer(stallMs);
+          }
+          if (opts.onProgress) opts.onProgress(event.loaded, event.total);
+        } else if (!uploadCompleted) {
+          armTimer(stallMs);
+        }
+      });
+      xhr.upload.addEventListener('load', () => {
+        uploadCompleted = true;
+        armTimer(responseMs);
+      });
+      xhr.addEventListener('load', () => {
+        let parsed = null;
+        try { parsed = xhr.responseText ? JSON.parse(xhr.responseText) : null; } catch { parsed = null; }
+        if (xhr.status >= 200 && xhr.status < 300) { settleResolve(parsed); return; }
+        const envelope = parsed && parsed.error;
+        const error = new ApiError(
+          (envelope && envelope.message) || FALLBACK_MESSAGE[xhr.status] || '上传失败（' + xhr.status + '）',
+          { status: xhr.status, code: (envelope && envelope.code) || 'HTTP_' + xhr.status, payload: parsed },
+        );
+        if (xhr.status === 401 && token) { clearToken(); fireUnauthorized(); }
+        settleReject(error);
+      });
+      xhr.addEventListener('error', () => settleReject(new ApiError('上传中断，请重试。', { code: 'NETWORK_ERROR' })));
+      xhr.addEventListener('timeout', () => settleReject(new ApiError('上传连接超时，请重试。', { status: 408, code: 'UPLOAD_TIMEOUT' })));
+      xhr.addEventListener('abort', () => settleReject(makeAbortError()));
+      if (opts.signal && typeof opts.signal.addEventListener === 'function') {
+        onAbort = () => {
+          try { xhr.abort(); } catch { /* ignore */ }
+          if (!settled) settleReject(makeAbortError());
+        };
+        opts.signal.addEventListener('abort', onAbort, { once: true });
+      }
+      if (connectMs > 0 || stallMs > 0 || responseMs > 0) {
+        heartbeat = setInterval(checkStale, 2000);
+        if (heartbeat && typeof heartbeat.unref === 'function') heartbeat.unref();
+      }
+      armTimer(connectMs);
+      xhr.send(payload);
+    };
+
+    if (ios && blob instanceof Blob && blob.size > 0 && blob.size <= 4 * 1024 * 1024) {
+      readBlobBuffer(blob, { signal: opts.signal, timeoutMs: connectMs || 12_000 }).then(
+        (buffer) => sendWithXhr(buffer),
+        (error) => {
+          if (error && (error.name === 'AbortError' || error.status === 408 || error.code === 'UPLOAD_TIMEOUT')) {
+            reject(error);
+            return;
+          }
+          reject(new ApiError('读取本地文件失败，请重试。', { code: 'NETWORK_ERROR' }));
+        },
+      );
+      return;
     }
-    armTimer(connectMs);
-    xhr.send(blob);
+
+    sendWithXhr(blob);
   });
 }

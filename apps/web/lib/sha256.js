@@ -20,12 +20,68 @@ function abortError() {
 }
 
 /**
+ * Reads a Blob's bytes into an ArrayBuffer with abort and timeout guards.
+ *
+ * Prevents a stalled iOS/iPadOS FileProvider read from hanging indefinitely or
+ * ignoring pause/cancel.
+ */
+export function readBlobBuffer(blob, { signal, timeoutMs = 15_000 } = {}) {
+  if (aborted(signal)) return Promise.reject(abortError());
+  if (!(blob instanceof Blob)) return Promise.resolve(blob);
+  const readPromise = Promise.resolve().then(() => blob.arrayBuffer());
+  readPromise.catch(() => {});
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer = null;
+    let onAbort = null;
+
+    const cleanup = () => {
+      if (timer) { clearTimeout(timer); timer = null; }
+      if (onAbort && signal && typeof signal.removeEventListener === 'function') {
+        signal.removeEventListener('abort', onAbort);
+        onAbort = null;
+      }
+    };
+    const settleResolve = (value) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(value);
+    };
+    const settleReject = (error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(error);
+    };
+
+    if (signal && typeof signal.addEventListener === 'function') {
+      onAbort = () => settleReject(abortError());
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    const ms = Number(timeoutMs);
+    if (Number.isFinite(ms) && ms > 0) {
+      timer = setTimeout(() => {
+        const err = new Error('读取本地文件超时，请重试。');
+        err.status = 408;
+        err.code = 'UPLOAD_TIMEOUT';
+        settleReject(err);
+      }, ms);
+      if (timer && typeof timer.unref === 'function') timer.unref();
+    }
+
+    readPromise.then(settleResolve, settleReject);
+  });
+}
+
+/**
  * Incremental SHA-256 over a blob, with optional cancellation and progress.
  *
  * onProgress(loadedBytes) receives the cumulative number of bytes hashed so far,
- * once per 4 MiB slice, and finally exactly blob.size.
+ * once per slice, and finally exactly blob.size.
  */
-export async function sha256Stream(source, { signal, onProgress } = {}) {
+export async function sha256Stream(source, { signal, onProgress, chunkSize: requestedChunkSize } = {}) {
   const blob = source instanceof Blob ? source : new Blob([source]);
   const report = typeof onProgress === 'function' ? onProgress : null;
   if (aborted(signal)) throw abortError();
@@ -53,13 +109,16 @@ export async function sha256Stream(source, { signal, onProgress } = {}) {
     state[0] += a; state[1] += b; state[2] += c; state[3] += d;
     state[4] += e; state[5] += f; state[6] += g; state[7] += h;
   }
-  const chunkSize = 4 * 1024 * 1024; // multiple of a SHA-256 block
+  const rawSize = Number(requestedChunkSize);
+  const chunkSize = Number.isFinite(rawSize) && rawSize >= 64
+    ? Math.max(64, Math.floor(rawSize / 64) * 64)
+    : 4 * 1024 * 1024; // multiple of a SHA-256 block
   const fullSize = blob.size - (blob.size % 64);
   let reported = -1;
   for (let start = 0; start < fullSize; start += chunkSize) {
     if (aborted(signal)) throw abortError();
     const end = Math.min(start + chunkSize, fullSize);
-    const bytes = new Uint8Array(await blob.slice(start, end).arrayBuffer());
+    const bytes = new Uint8Array(await readBlobBuffer(blob.slice(start, end), { signal, timeoutMs: 15_000 }));
     for (let offset = 0; offset < bytes.length; offset += 64) block(bytes, offset);
     reported = end;
     if (report) report(reported);
@@ -69,7 +128,7 @@ export async function sha256Stream(source, { signal, onProgress } = {}) {
   }
   if (aborted(signal)) throw abortError();
   const tail = new Uint8Array((blob.size % 64) < 56 ? 64 : 128);
-  tail.set(new Uint8Array(await blob.slice(fullSize).arrayBuffer()));
+  tail.set(new Uint8Array(await readBlobBuffer(blob.slice(fullSize), { signal, timeoutMs: 15_000 })));
   tail[blob.size % 64] = 0x80;
   const view = new DataView(tail.buffer);
   view.setUint32(tail.length - 8, Math.floor(blob.size / 0x20000000), false);
@@ -127,7 +186,7 @@ function failWorker(state, reason) {
   // broken module, a script that cannot load). Staying on the main thread from
   // here on is the honest answer: retrying it per file would be a loop of
   // failed starts, and telling the user a hash failed would be a lie.
-  if (!state.responded) workerDisabled = true;
+  if (!state.responded || reason === 'worker stalled') workerDisabled = true;
   const jobs = Array.from(state.jobs.values());
   state.jobs.clear();
   for (const job of jobs) {

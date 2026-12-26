@@ -6,6 +6,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.33.2] - 2026-12-26
+
+### Fixed
+
+- **iPadOS / iOS Safari upload stall elimination** (`apps/web/lib/api.js`, `apps/web/lib/sha256.js`, `apps/web/lib/upload.js`, `apps/web/lib/transfer-settings.js`, `apps/web/lib/uploads.js`, `apps/web/lib/upload-queue.js`, `apps/web/test/upload-stall.test.js`).
+  Materialized `<= 4 MiB` upload chunks to `ArrayBuffer` via abort/timeout-guarded `readBlobBuffer()` on iOS/iPadOS to avoid WebKit Blob/FileProvider IPC hangs; enabled an iOS/iPadOS transfer profile (`1 MiB` simple-upload threshold, `1 MiB` chunks, single-lane sequential chunks, default concurrency `1`, skipping pre-hash above `32 MiB`); added `2s` XHR heartbeat checks, background-resume instant recovery (`visibilitychange` / `pageshow` / `focus`), native `xhr.timeout`, `cache: 'no-store'` on API `fetch`, and preflight `timeoutMs`; preserved existing upload sessions across transient `GET /uploads/sessions/:id` errors, treated `409 UPLOAD_FINALIZING` as retryable, and bounded offline retry waits.
+
 ## [0.33.1] - 2026-12-26
 
 ### Added

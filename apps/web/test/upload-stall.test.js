@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { describe, it, beforeEach, afterEach } from 'node:test'
 import { putRaw, request } from '../lib/api.js'
-import { createUploadTask } from '../lib/upload.js'
+import { readBlobBuffer } from '../lib/sha256.js'
+import { createUploadTask, isRetryable } from '../lib/upload.js'
 import { createUploader } from '../lib/upload-queue.js'
 
 const MiB = 1024 * 1024
@@ -525,5 +526,226 @@ describe('adaptive single-lane step-down, sibling stall abort, and lost-complete
     await task.start()
     assert.equal(task.state, 'done')
     assert.equal(task.node.id, 'node-recovered')
+  })
+})
+
+describe('iPadOS Safari upload hardening', () => {
+  const withIPadNavigator = async (fn) => {
+    const origNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15',
+        platform: 'MacIntel',
+        maxTouchPoints: 5,
+        onLine: true,
+      },
+    })
+    try {
+      return await fn()
+    } finally {
+      if (origNavDesc) Object.defineProperty(globalThis, 'navigator', origNavDesc)
+      else delete globalThis.navigator
+    }
+  }
+
+  it('readBlobBuffer rejects immediately on AbortSignal abort even if arrayBuffer() hangs', async () => {
+    const controller = new AbortController()
+    const hungBlob = new Blob([new Uint8Array(16)])
+    hungBlob.arrayBuffer = () => new Promise(() => {})
+    const promise = readBlobBuffer(hungBlob, { signal: controller.signal, timeoutMs: 5000 })
+    controller.abort()
+    await assert.rejects(promise, (err) => err && err.name === 'AbortError')
+  })
+
+  it('materializes Blob into ArrayBuffer on iPadOS putRaw and aborts stale XHR on visibility resume', async () => {
+    const origXhr = globalThis.XMLHttpRequest
+    const origDoc = globalThis.document
+    const docListeners = new Map()
+    let visibilityState = 'visible'
+    globalThis.document = {
+      get visibilityState() { return visibilityState },
+      addEventListener(type, fn) {
+        if (!docListeners.has(type)) docListeners.set(type, new Set())
+        docListeners.get(type).add(fn)
+      },
+      removeEventListener(type, fn) {
+        docListeners.get(type)?.delete(fn)
+      },
+    }
+    const sentBodies = []
+    let latestXhr = null
+    class IPadFakeXHR extends FakeTarget {
+      constructor() { super(); this.upload = new FakeTarget(); this.aborted = false; latestXhr = this }
+      open() {}
+      setRequestHeader() {}
+      send(body) { sentBodies.push(body); this.sent = true }
+      abort() { this.aborted = true; if (this.sent) this.emit('abort') }
+    }
+    globalThis.XMLHttpRequest = IPadFakeXHR
+
+    const origNow = Date.now
+    let fakeNow = origNow()
+    Date.now = () => fakeNow
+    try {
+      await withIPadNavigator(async () => {
+        const p1 = putRaw('/uploads?name=ipad.bin', new Blob([new Uint8Array(128)]), { stallTimeoutMs: 10000 })
+        while (!latestXhr || !latestXhr.sent) await new Promise((r) => setTimeout(r, 5))
+        assert.ok(sentBodies[0] instanceof ArrayBuffer, 'iPadOS chunk must be materialized to ArrayBuffer')
+        latestXhr.status = 201
+        latestXhr.responseText = JSON.stringify({ node: { id: 'ipad-1' } })
+        latestXhr.emit('load')
+        await p1
+
+        latestXhr = null
+        const p2 = putRaw('/uploads?name=ipad-vis.bin', new Blob([new Uint8Array(128)]), { stallTimeoutMs: 10000 })
+        while (!latestXhr || !latestXhr.sent) await new Promise((r) => setTimeout(r, 5))
+        visibilityState = 'hidden'
+        for (const fn of docListeners.get('visibilitychange') || []) fn()
+        fakeNow += 3500
+        visibilityState = 'visible'
+        for (const fn of docListeners.get('visibilitychange') || []) fn()
+        await assert.rejects(p2, (err) => err && err.status === 408 && err.code === 'UPLOAD_TIMEOUT')
+      })
+    } finally {
+      Date.now = origNow
+      globalThis.XMLHttpRequest = origXhr
+      if (origDoc === undefined) delete globalThis.document
+      else globalThis.document = origDoc
+    }
+  })
+
+  it('uses 1 MiB chunks, single lane, and skips pre-hash >32 MiB on iPadOS', async () => {
+    await withIPadNavigator(async () => {
+      let createdBody = null
+      let maxInFlight = 0
+      let inFlight = 0
+      const received = new Set()
+      const client = {
+        request: async (path, options) => {
+          const method = (options && options.method) || 'GET'
+          if (path === '/uploads/sessions' && method === 'POST') {
+            createdBody = options.body
+            const totalChunks = Math.ceil(options.body.size / options.body.chunkSize)
+            return { upload: { id: 'sess-ipad', chunkSize: options.body.chunkSize, totalChunks, receivedChunks: [] } }
+          }
+          if (path === '/uploads/sessions/sess-ipad/complete') {
+            return { node: { id: 'node-ipad', size: createdBody.size } }
+          }
+          throw new Error('unexpected ' + method + ' ' + path)
+        },
+        putRaw: async (path, blob, options) => {
+          inFlight += 1
+          maxInFlight = Math.max(maxInFlight, inFlight)
+          await new Promise((r) => setTimeout(r, 5))
+          const index = Number(path.slice(path.lastIndexOf('/') + 1))
+          received.add(index)
+          inFlight -= 1
+          options?.onProgress?.(blob.size, blob.size)
+          return { ok: true }
+        },
+      }
+
+      // 33 MiB fake File (size > IOS_PREHASH_LIMIT) -> skips hashing, uses 1 MiB chunks, parallel 1
+      const bigSize = 33 * MiB
+      const fakeBigFile = { name: 'ipad-video.mov', size: bigSize, type: 'video/quicktime', slice: (s, e) => new Blob([new Uint8Array(e - s)]) }
+      const task = createUploadTask({ file: fakeBigFile, api: client })
+      await task.start()
+      assert.equal(task.state, 'done')
+      assert.equal(createdBody.chunkSize, 1 * MiB)
+      assert.equal(createdBody.sha256, undefined)
+      assert.equal(maxInFlight, 1)
+      assert.equal(received.size, 33)
+    })
+  })
+
+  it('preserves existing session and uploaded chunks when GET /uploads/sessions/:id fails transiently', async () => {
+    const size = 9 * MiB
+    const chunkSize = 2 * MiB
+    let sessionCreateCalls = 0
+    let sessionGetCalls = 0
+    let putCalls = 0
+    const received = new Set()
+    const client = {
+      request: async (path, options) => {
+        const method = (options && options.method) || 'GET'
+        if (path.startsWith('/blobs/')) { const e = new Error('404'); e.status = 404; throw e }
+        if (path === '/uploads/sessions' && method === 'POST') {
+          sessionCreateCalls += 1
+          return { upload: { id: 'sess-keep', chunkSize, totalChunks: 5, receivedChunks: [...received] } }
+        }
+        if (path === '/uploads/sessions/sess-keep') {
+          sessionGetCalls += 1
+          if (sessionGetCalls === 1) {
+            const err = new Error('Bad Gateway'); err.status = 502; throw err
+          }
+          return { upload: { id: 'sess-keep', chunkSize, totalChunks: 5, receivedChunks: [...received] } }
+        }
+        if (path === '/uploads/sessions/sess-keep/complete') {
+          return { node: { id: 'node-keep', size } }
+        }
+        throw new Error('unexpected ' + method + ' ' + path)
+      },
+      putRaw: async (path, blob, options) => {
+        putCalls += 1
+        const index = Number(path.slice(path.lastIndexOf('/') + 1))
+        if (putCalls === 2) {
+          const err = new Error('timeout'); err.status = 408; err.code = 'UPLOAD_TIMEOUT'; throw err
+        }
+        received.add(index)
+        options?.onProgress?.(blob.size, blob.size)
+        return { ok: true }
+      },
+    }
+    const task = createUploadTask({
+      file: new File([new Uint8Array(size)], 'keep-session.bin', { type: 'application/octet-stream' }),
+      api: client,
+      chunkParallel: 1,
+      maxAttempts: 4,
+      retryBackoff: [0],
+    })
+    await task.start()
+    assert.equal(task.state, 'done')
+    assert.equal(sessionCreateCalls, 1, 'must NOT open a second session after transient 502 on resume')
+    assert.equal(sessionGetCalls, 2)
+  })
+
+  it('treats 409 UPLOAD_FINALIZING as retryable and completes cleanly', async () => {
+    const finErr = new Error('This upload session is already being finalized.')
+    finErr.status = 409
+    finErr.code = 'UPLOAD_FINALIZING'
+    assert.equal(isRetryable(finErr), true)
+
+    const size = 9 * MiB
+    const chunkSize = 5 * MiB
+    let completeCalls = 0
+    const client = {
+      request: async (path, options) => {
+        const method = (options && options.method) || 'GET'
+        if (path.startsWith('/blobs/')) { const e = new Error('404'); e.status = 404; throw e }
+        if (path === '/uploads/sessions' && method === 'POST') {
+          return { upload: { id: 'sess-fin', chunkSize, totalChunks: 2, receivedChunks: [0, 1] } }
+        }
+        if (path === '/uploads/sessions/sess-fin') {
+          return { upload: { id: 'sess-fin', chunkSize, totalChunks: 2, receivedChunks: [0, 1] } }
+        }
+        if (path === '/uploads/sessions/sess-fin/complete') {
+          completeCalls += 1
+          if (completeCalls === 1) throw finErr
+          return { node: { id: 'node-fin', size } }
+        }
+        throw new Error('unexpected ' + method + ' ' + path)
+      },
+      putRaw: async () => ({ ok: true }),
+    }
+    const task = createUploadTask({
+      file: new File([new Uint8Array(size)], 'finalizing.bin', { type: 'application/octet-stream' }),
+      api: client,
+      maxAttempts: 3,
+      retryBackoff: [0],
+    })
+    await task.start()
+    assert.equal(task.state, 'done')
+    assert.equal(completeCalls, 2)
   })
 })

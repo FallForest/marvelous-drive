@@ -427,7 +427,7 @@ const LOOKUP_BATCH = 256;
  */
 async function readMergeManifest(root, signal) {
   if (!root || root.kind !== 'folder' || !root.id) return null;
-  const payload = await request('/nodes/' + encodeURIComponent(root.id) + '/merge-manifest', { signal });
+  const payload = await request('/nodes/' + encodeURIComponent(root.id) + '/merge-manifest', { signal, timeoutMs: 20_000 });
   if (!payload || payload.complete !== true || !Array.isArray(payload.nodes)) return null;
   return payload.nodes.filter((node) => node && node.id && node.kind);
 }
@@ -648,7 +648,7 @@ async function mergeFolderPlan(uploader, planOrFactory, parentId) {
     let bucket = directories.get(key);
     if (fresh || !bucket) {
       const wsQuery = wsId && key === 'root' ? '&workspace=' + encodeURIComponent(wsId) : '';
-      const live = await request('/nodes?parentId=' + encodeURIComponent(key) + wsQuery, { signal: prep.signal });
+      const live = await request('/nodes?parentId=' + encodeURIComponent(key) + wsQuery, { signal: prep.signal, timeoutMs: 20_000 });
       if (isRetired(uploader) || prep.aborted) throw abortError();
       bucket = Array.isArray(live.nodes) ? live.nodes : [];
       directories.set(key, bucket);
@@ -757,6 +757,7 @@ async function mergeFolderPlan(uploader, planOrFactory, parentId) {
           method: 'POST',
           body,
           signal: prep.signal,
+          timeoutMs: 20_000,
         });
       } catch (error) {
         // Abort is never a fallback: it must not read or mutate anything else.
@@ -896,6 +897,7 @@ async function mergeFolderPlan(uploader, planOrFactory, parentId) {
               ...(!targetParent && activeSharedWorkspaceId() ? { workspaceId: activeSharedWorkspaceId() } : {}),
             },
             signal: prep.signal,
+            timeoutMs: 20_000,
           });
           const created = payload && payload.node;
           if (isRetired(uploader) || prep.aborted) throw abortError();

@@ -21,6 +21,7 @@
 
 import { h } from './dom.js';
 import { toast, dialog } from './ui.js';
+import { isIOSOrIPadOS } from './api.js';
 
 const PREFIX = 'mdrive-transfer:';
 
@@ -37,9 +38,13 @@ const TRANSFER_RANGES = Object.freeze({
   download: Object.freeze({ min: DOWNLOAD_MIN, max: DOWNLOAD_MAX, fallback: DOWNLOAD_DEFAULT }),
 });
 
+function defaultUploadLimit() {
+  return isIOSOrIPadOS() ? 1 : UPLOAD_DEFAULT;
+}
+
 /** The defaults, as a fresh object every time so callers cannot mutate them. */
 function defaultTransferSettings() {
-  return { upload: UPLOAD_DEFAULT, download: DOWNLOAD_DEFAULT };
+  return { upload: defaultUploadLimit(), download: DOWNLOAD_DEFAULT };
 }
 
 /** Clamp one field: a non-numeric value falls back, a number is rounded in range. */
@@ -59,7 +64,7 @@ function clampField(value, range) {
 function sanitizeTransferSettings(raw) {
   const source = raw && typeof raw === 'object' ? raw : {};
   return {
-    upload: clampField(source.upload, TRANSFER_RANGES.upload),
+    upload: clampField(source.upload, { ...TRANSFER_RANGES.upload, fallback: defaultUploadLimit() }),
     download: clampField(source.download, TRANSFER_RANGES.download),
   };
 }
