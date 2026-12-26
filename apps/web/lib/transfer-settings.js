@@ -244,7 +244,7 @@ export function openTransferSettings(options) {
     h('div', { class: 'field' },
       h('label', { attrs: { for: 'transfer-upload-limit' }, text: '同时上传' }),
       uploadInput,
-      h('p', { class: 'muted', attrs: { id: 'transfer-upload-hint' }, text: '1–' + UPLOAD_MAX + '，默认 ' + UPLOAD_DEFAULT + '。文件夹上传会按这个数量排队。' }),
+      h('p', { class: 'muted', attrs: { id: 'transfer-upload-hint' }, text: '1–' + UPLOAD_MAX + '，默认 ' + defaultUploadLimit() + '。文件夹上传会按这个数量排队。' }),
     ),
     h('div', { class: 'field' },
       h('label', { attrs: { for: 'transfer-download-limit' }, text: '同时下载' }),
@@ -306,11 +306,12 @@ export function openTransferSettings(options) {
         // A draft action: the fields change, the running page does not.
         on: {
           click: () => {
-            uploadInput.value = String(UPLOAD_DEFAULT);
+            const uploadDef = defaultUploadLimit();
+            uploadInput.value = String(uploadDef);
             downloadInput.value = String(DOWNLOAD_DEFAULT);
             // The boxes now show these values, so a field cleared right after
             // must fall back to them rather than to what the dialog opened with.
-            uploadFallback = UPLOAD_DEFAULT;
+            uploadFallback = uploadDef;
             downloadFallback = DOWNLOAD_DEFAULT;
           },
         },

@@ -118,7 +118,7 @@ export async function sha256Stream(source, { signal, onProgress, chunkSize: requ
   for (let start = 0; start < fullSize; start += chunkSize) {
     if (aborted(signal)) throw abortError();
     const end = Math.min(start + chunkSize, fullSize);
-    const bytes = new Uint8Array(await readBlobBuffer(blob.slice(start, end), { signal, timeoutMs: 15_000 }));
+    const bytes = new Uint8Array(await readBlobBuffer(blob.slice(start, end), { signal, timeoutMs: 30_000 }));
     for (let offset = 0; offset < bytes.length; offset += 64) block(bytes, offset);
     reported = end;
     if (report) report(reported);
@@ -128,7 +128,7 @@ export async function sha256Stream(source, { signal, onProgress, chunkSize: requ
   }
   if (aborted(signal)) throw abortError();
   const tail = new Uint8Array((blob.size % 64) < 56 ? 64 : 128);
-  tail.set(new Uint8Array(await readBlobBuffer(blob.slice(fullSize), { signal, timeoutMs: 15_000 })));
+  tail.set(new Uint8Array(await readBlobBuffer(blob.slice(fullSize), { signal, timeoutMs: 30_000 })));
   tail[blob.size % 64] = 0x80;
   const view = new DataView(tail.buffer);
   view.setUint32(tail.length - 8, Math.floor(blob.size / 0x20000000), false);

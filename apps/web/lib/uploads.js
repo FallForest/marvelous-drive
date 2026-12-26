@@ -1473,9 +1473,16 @@ function pickResumeFile(signal) {
     });
     let settled = false;
     let detachAbort = null;
+    let focusTimer = null;
+    let onFocus = null;
     const finish = (value) => {
       if (settled) return;
       settled = true;
+      if (focusTimer) { clearTimeout(focusTimer); focusTimer = null; }
+      if (onFocus && typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('focus', onFocus);
+        onFocus = null;
+      }
       if (detachAbort) { detachAbort(); detachAbort = null; }
       input.remove();
       resolve(value);
@@ -1491,6 +1498,17 @@ function pickResumeFile(signal) {
       finish(file);
     });
     input.addEventListener('cancel', () => finish(null));
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      onFocus = () => {
+        if (settled || focusTimer) return;
+        focusTimer = setTimeout(() => {
+          focusTimer = null;
+          if (!settled) finish(null);
+        }, 600);
+        if (focusTimer && typeof focusTimer.unref === 'function') focusTimer.unref();
+      };
+      window.addEventListener('focus', onFocus);
+    }
     // Guard before opening too: a picker must not appear for a retired account,
     // and its input must not be left behind in the next account's document.
     if (signal && signal.aborted) { finish(null); return; }

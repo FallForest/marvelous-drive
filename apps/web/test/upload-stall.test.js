@@ -628,20 +628,26 @@ describe('iPadOS Safari upload hardening', () => {
     }
   })
 
-  it('uses 512 KiB chunks, single lane, fetch+freshConnection, and skips pre-hash >32 MiB on iPadOS', async () => {
+  it('uses 2 MiB chunks, 2 parallel fetch lanes, sha256 checksum, and degrades to 1 lane + freshConnection on error on iPadOS', async () => {
     await withIPadNavigator(async () => {
       let createdBody = null
-      let maxInFlight = 0
+      let maxInFlightFirstRun = 0
+      let maxInFlightSecondRun = 0
       let inFlight = 0
+      let firstRun = true
       const received = new Set()
       const seenOpts = []
       const client = {
         request: async (path, options) => {
           const method = (options && options.method) || 'GET'
+          if (path.startsWith('/blobs/')) { const e = new Error('404'); e.status = 404; throw e }
           if (path === '/uploads/sessions' && method === 'POST') {
             createdBody = options.body
             const totalChunks = Math.ceil(options.body.size / options.body.chunkSize)
-            return { upload: { id: 'sess-ipad', chunkSize: options.body.chunkSize, totalChunks, receivedChunks: [] } }
+            return { upload: { id: 'sess-ipad', chunkSize: options.body.chunkSize, totalChunks, receivedChunks: [...received] } }
+          }
+          if (path === '/uploads/sessions/sess-ipad') {
+            return { upload: { id: 'sess-ipad', chunkSize: createdBody.chunkSize, totalChunks: 5, receivedChunks: [...received] } }
           }
           if (path === '/uploads/sessions/sess-ipad/complete') {
             return { node: { id: 'node-ipad', size: createdBody.size } }
@@ -649,11 +655,17 @@ describe('iPadOS Safari upload hardening', () => {
           throw new Error('unexpected ' + method + ' ' + path)
         },
         putRaw: async (path, blob, options) => {
-          seenOpts.push(options)
+          seenOpts.push({ freshConnection: options?.freshConnection, transport: options?.transport })
           inFlight += 1
-          maxInFlight = Math.max(maxInFlight, inFlight)
-          await new Promise((r) => setTimeout(r, 2))
+          if (firstRun) maxInFlightFirstRun = Math.max(maxInFlightFirstRun, inFlight)
+          else maxInFlightSecondRun = Math.max(maxInFlightSecondRun, inFlight)
+          await new Promise((r) => setTimeout(r, 10))
           const index = Number(path.slice(path.lastIndexOf('/') + 1))
+          if (firstRun && index === 1) {
+            firstRun = false
+            inFlight -= 1
+            const err = new Error('timeout'); err.status = 408; err.code = 'UPLOAD_TIMEOUT'; throw err
+          }
           received.add(index)
           inFlight -= 1
           options?.onProgress?.(blob.size, blob.size)
@@ -661,18 +673,18 @@ describe('iPadOS Safari upload hardening', () => {
         },
       }
 
-      // 33 MiB fake File (size > IOS_PREHASH_LIMIT) -> skips hashing, uses 512 KiB chunks, parallel 1
-      const bigSize = 33 * MiB
-      const fakeBigFile = { name: 'ipad-video.mov', size: bigSize, type: 'video/quicktime', slice: (s, e) => new Blob([new Uint8Array(e - s)]) }
-      const task = createUploadTask({ file: fakeBigFile, api: client })
+      const file = new File([new Uint8Array(9 * MiB)], 'ipad-photo.heic', { type: 'image/heic' })
+      const task = createUploadTask({ file, api: client, maxAttempts: 3, retryBackoff: [0] })
       await task.start()
       assert.equal(task.state, 'done')
-      assert.equal(createdBody.chunkSize, 512 * 1024)
-      assert.equal(createdBody.sha256, undefined)
-      assert.equal(maxInFlight, 1)
-      assert.equal(received.size, 66)
+      assert.equal(createdBody.chunkSize, 2 * MiB)
+      assert.match(createdBody.sha256 || '', /^[a-f0-9]{64}$/)
+      assert.equal(maxInFlightFirstRun, 2)
+      assert.equal(maxInFlightSecondRun, 1)
+      assert.equal(received.size, 5)
       assert.equal(seenOpts[0].transport, 'fetch')
-      assert.equal(seenOpts[0].freshConnection, true)
+      assert.equal(seenOpts[0].freshConnection, false)
+      assert.ok(seenOpts.some((o) => o.transport === 'fetch' && o.freshConnection === true))
     })
   })
 
@@ -809,5 +821,50 @@ describe('iPadOS Safari upload hardening', () => {
     await task.start()
     assert.equal(task.state, 'done')
     assert.equal(completeCalls, 2)
+  })
+
+  it('scales fetch responseTimeoutMs for 8 MiB chunks and does not inflate resumed speed', async () => {
+    await withIPadNavigator(async () => {
+      const size = 28 * MiB
+      const chunkSize = 8 * MiB
+      const seenTimeouts = []
+      const seenSpeeds = []
+      const client = {
+        request: async (path, options) => {
+          const method = (options && options.method) || 'GET'
+          if (path === '/uploads/sessions/sess-speed') {
+            return { upload: { id: 'sess-speed', chunkSize, totalChunks: 4, receivedChunks: [0, 1, 2] } }
+          }
+          if (path === '/uploads/sessions/sess-speed/complete') {
+            return { node: { id: 'node-speed', size } }
+          }
+          throw new Error('unexpected ' + method + ' ' + path)
+        },
+        putRaw: async (_path, blob, options) => {
+          seenTimeouts.push(options?.responseTimeoutMs)
+          await new Promise((r) => setTimeout(r, 40))
+          options?.onProgress?.(blob.size, blob.size)
+          return { ok: true }
+        },
+      }
+      const fakeFile = {
+        name: 'resumed-big.bin',
+        size,
+        type: 'application/octet-stream',
+        slice: (s, e) => new Blob([new Uint8Array(e - s)]),
+      }
+      const task = createUploadTask({
+        file: fakeFile,
+        api: client,
+        sessionId: 'sess-speed',
+        hash: 'b'.repeat(64),
+      })
+      task.on('progress', (ev) => seenSpeeds.push(ev.speed))
+      await task.start()
+      assert.equal(task.state, 'done')
+      assert.ok(seenTimeouts[0] >= 60_000, '4 MiB+ chunk should scale fetch responseTimeoutMs above 25s')
+      // Initial resume report must have speed 0 (not 24 MiB / elapsed)
+      assert.equal(seenSpeeds[0], 0)
+    })
   })
 })

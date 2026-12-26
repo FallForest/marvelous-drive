@@ -1,6 +1,6 @@
 {
-  "version": "0.33.3",
-  "image": "ghcr.io/fallforest/marvelous-drive:0.33.3",
-  "releaseUrl": "https://github.com/FallForest/marvelous-drive/releases/tag/v0.33.3",
+  "version": "0.33.4",
+  "image": "ghcr.io/fallforest/marvelous-drive:0.33.4",
+  "releaseUrl": "https://github.com/FallForest/marvelous-drive/releases/tag/v0.33.4",
   "notesUrl": "https://github.com/FallForest/marvelous-drive/releases"
 }

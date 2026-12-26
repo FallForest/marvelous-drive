@@ -23,10 +23,9 @@ export const SIMPLE_LIMIT = 8 * 1024 * 1024; // 8 MiB
 /** Above this a local Blob is hashed on the shared background worker. */
 const BACKGROUND_HASH_LIMIT = 64 * 1024 * 1024; // 64 MiB
 const CHUNK_SIZE = 2 * 1024 * 1024;   // 2 MiB chunks: faster stall recovery & less socket buffer blocking
-const IOS_SIMPLE_LIMIT = 512 * 1024; // 512 KiB on iOS/iPadOS Safari
-const IOS_CHUNK_SIZE = 512 * 1024;   // 512 KiB chunks on iOS/iPadOS Safari
-const IOS_PREHASH_LIMIT = 32 * 1024 * 1024; // 32 MiB pre-hash ceiling on iOS/iPadOS Safari
-const IOS_SUBTLE_LIMIT = 4 * 1024 * 1024;   // 4 MiB WebCrypto ceiling on iOS/iPadOS Safari
+const IOS_SIMPLE_LIMIT = 2 * 1024 * 1024; // 2 MiB on iOS/iPadOS Safari
+const IOS_CHUNK_SIZE = 2 * 1024 * 1024;   // 2 MiB chunks on iOS/iPadOS Safari
+const IOS_SUBTLE_LIMIT = 16 * 1024 * 1024; // 16 MiB WebCrypto ceiling on iOS/iPadOS Safari
 export const INSTANT_LIMIT = 1024 * 1024;    // only files above 1 MiB probe for a dedup hit
 export const UPLOAD_CONCURRENCY = 3;         // transfers in flight at once
 const CHUNK_PARALLEL = 2;             // chunks of one file in flight at once
@@ -192,11 +191,15 @@ function supportsSubtle() {
  * CSP that blocks worker-src, a broken module) the same stream takes over, so
  * correctness never depends on the worker.
  */
+function fetchTimeoutFor(bytes) {
+  return Math.max(25_000, Math.min(120_000, Math.ceil(Math.max(0, Number(bytes) || 0) / (64 * 1024)) * 1000));
+}
+
 export async function sha256(blob, { signal, onProgress } = {}) {
   if (signal && signal.aborted) throw abortError();
   const report = typeof onProgress === 'function' ? onProgress : null;
   if (blob instanceof Blob && isIOSOrIPadOS() && blob.size > IOS_SUBTLE_LIMIT) {
-    return sha256Stream(blob, { signal, onProgress: report, chunkSize: 1024 * 1024 });
+    return sha256Stream(blob, { signal, onProgress: report, chunkSize: 2 * 1024 * 1024 });
   }
   if (blob instanceof Blob && blob.size > BACKGROUND_HASH_LIMIT) {
     return sha256Background(blob, { signal, onProgress: report });
@@ -205,7 +208,7 @@ export async function sha256(blob, { signal, onProgress } = {}) {
     return sha256Stream(blob, { signal, onProgress: report }); // HTTP fallback, same contract
   }
   let buffer;
-  if (blob instanceof Blob) buffer = await readBlobBuffer(blob, { signal, timeoutMs: 20_000 });
+  if (blob instanceof Blob) buffer = await readBlobBuffer(blob, { signal, timeoutMs: 30_000 });
   else buffer = blob;
   if (signal && signal.aborted) throw abortError();
   const digest = await crypto.subtle.digest('SHA-256', buffer);
@@ -388,6 +391,8 @@ export function createUploadTask(options) {
   let degradedToFetch = false;
   let completeAttempted = false;
   let speedSamples = [];
+  let transferStartedAt = 0;
+  let transferBaseBytes = 0;
   // Set once the owning uploader is retired: this row may never start again.
   let retired = false;
   let retiredError = null;
@@ -426,7 +431,7 @@ export function createUploadTask(options) {
     task.state = state;
     emitter.emit('state', { task, state, ...(extra || {}) });
   }
-  function setProgress(loaded, total) {
+  function setProgress(loaded, total, progressOpts) {
     // Never backwards: a chunk that restarts reports its own base again, and a
     // resumed session re-reports bytes the server already holds. The bar may
     // pause, it may not retreat.
@@ -434,6 +439,14 @@ export function createUploadTask(options) {
     task.uploaded = Math.max(task.uploaded, next);
     task.progress = total > 0 ? Math.min(1, task.uploaded / total) : 0;
     const now = Date.now();
+    if (progressOpts && progressOpts.resetBaseline) {
+      transferStartedAt = now;
+      transferBaseBytes = task.uploaded;
+      speedSamples = [{ at: now, bytes: task.uploaded }];
+      task.speed = 0;
+      emitter.emit('progress', { task, loaded, total, progress: task.progress, speed: task.speed });
+      return;
+    }
     speedSamples.push({ at: now, bytes: task.uploaded });
     while (speedSamples.length > 2 && now - speedSamples[0].at > 2500) {
       speedSamples.shift();
@@ -441,11 +454,12 @@ export function createUploadTask(options) {
     const oldest = speedSamples[0];
     const windowMs = oldest ? now - oldest.at : 0;
     const windowBytes = oldest ? task.uploaded - oldest.bytes : 0;
-    const elapsed = now - task.startedAt;
+    const elapsed = now - (transferStartedAt || task.startedAt);
+    const moved = Math.max(0, task.uploaded - transferBaseBytes);
     if (windowMs >= 200 && windowBytes > 0) {
       task.speed = windowBytes / (windowMs / 1000);
     } else {
-      task.speed = elapsed > 400 ? loaded / (elapsed / 1000) : 0;
+      task.speed = elapsed > 400 && moved > 0 ? moved / (elapsed / 1000) : 0;
     }
     emitter.emit('progress', { task, loaded, total, progress: task.progress, speed: task.speed });
   }
@@ -632,7 +646,7 @@ export function createUploadTask(options) {
       // The signal makes hashing itself cancellable; an abort must propagate
       // instead of degrading to an unhashed upload.
       let hash = task.hash;
-      if (!hash && !(ios && file.size > IOS_PREHASH_LIMIT)) {
+      if (!hash) {
         // Hashing is a stage with its own byte count, and it resets at the start
         // of every real hashing pass. It is reported only on `hash-progress`:
         // `progress` means network bytes, so a hashing tick there (0 network
@@ -673,6 +687,9 @@ export function createUploadTask(options) {
       }
       if (signal.aborted) throw abortError();
 
+      transferStartedAt = Date.now();
+      transferBaseBytes = task.uploaded;
+      speedSamples = [{ at: transferStartedAt, bytes: task.uploaded }];
       setState('uploading');
       const effectiveSimpleLimit = ios ? IOS_SIMPLE_LIMIT : SIMPLE_LIMIT;
       if (file.size <= effectiveSimpleLimit) {
@@ -684,19 +701,19 @@ export function createUploadTask(options) {
             headers: hash ? { 'X-Checksum-Sha256': hash } : undefined,
             signal,
             onProgress: setProgress,
-            ...(ios || degradedToFetch ? { transport: 'fetch', freshConnection: true, responseTimeoutMs: 25_000, connectTimeoutMs: 12_000 } : {}),
+            ...(ios || degradedToFetch ? { transport: 'fetch', freshConnection: degradedToFetch, responseTimeoutMs: fetchTimeoutFor(file.size), connectTimeoutMs: 12_000 } : {}),
           },
         );
         task.node = node && node.node ? node.node : node;
       } else {
-        const parallel = explicitChunkParallel ?? (ios || degradedToSingleLane || (owner && owner.activeCount > 1) ? 1 : CHUNK_PARALLEL);
+        const parallel = explicitChunkParallel ?? (degradedToSingleLane || (owner && owner.activeCount > 1) ? 1 : CHUNK_PARALLEL);
         task.node = await resumableUpload(task, file, {
           parentId, workspaceId, hash, client, signal, onConflict, ...conditions, setState, setProgress,
           parallel,
           chunkSize: ios ? IOS_CHUNK_SIZE : CHUNK_SIZE,
           ios,
           useFetch: ios || degradedToFetch,
-          freshConnection: ios || degradedToFetch,
+          freshConnection: degradedToFetch,
           wasCompleting: completeAttempted,
           onCompleting: () => { completeAttempted = true; },
           onChunkSettled: (bytes) => { settledBytesThisRun += bytes; },
@@ -908,7 +925,7 @@ async function resumableUpload(task, file, options) {
     for (const loaded of inFlight.values()) partial += loaded;
     options.setProgress(Math.min(settled + partial, file.size), file.size);
   };
-  options.setProgress(Math.min(settled, file.size), file.size);
+  options.setProgress(Math.min(settled, file.size), file.size, { resetBaseline: true });
 
   const missing = [];
   for (let index = 0; index < totalChunks; index += 1) if (!received.has(index)) missing.push(index);
@@ -942,8 +959,8 @@ async function resumableUpload(task, file, options) {
               contentType: 'application/octet-stream',
               signal: laneSignal.signal,
               ...(options.useFetch
-                ? { transport: 'fetch', freshConnection: Boolean(options.freshConnection), responseTimeoutMs: 25_000, connectTimeoutMs: 12_000 }
-                : (options.ios ? { stallTimeoutMs: 8000, connectTimeoutMs: 10000, responseTimeoutMs: 25_000, freshConnection: true } : {})),
+                ? { transport: 'fetch', freshConnection: Boolean(options.freshConnection), responseTimeoutMs: fetchTimeoutFor(length), connectTimeoutMs: 12_000 }
+                : (options.ios ? { stallTimeoutMs: 8000, connectTimeoutMs: 10000, responseTimeoutMs: fetchTimeoutFor(length), freshConnection: true } : {})),
               onProgress: (loaded) => {
                 if (loaded > lastChunkLoaded) {
                   lastChunkLoaded = loaded;

@@ -6,6 +6,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.33.4] - 2026-12-26
+
+### Fixed
+- Restored iPadOS upload throughput by using 2 MiB chunks, 2 parallel `fetch()` lanes, and HTTP keep-alive on the happy path while stepping down to 1 lane and `freshConnection` on error.
+- Pre-computed `sha256` for all resumable upload sessions (using `crypto.subtle` up to 16 MiB and 2 MiB-slice `sha256Stream` with a 30s `readBlobBuffer` timeout above 16 MiB) so resuming never fails with missing checksum errors.
+- Scaled per-chunk `fetch` timeouts (`fetchTimeoutFor(bytes)`, 25s–120s), fixed resumed transfer speed baselines (`transferStartedAt` / `transferBaseBytes`), aligned Transfer Settings default hints/reset with `defaultUploadLimit()`, and added a `window` `focus` 600ms cancel fallback in `pickResumeFile()`.
+
 ## [0.33.3] - 2026-12-26
 
 ### Fixed
