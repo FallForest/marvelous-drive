@@ -43,9 +43,9 @@ const MAX_CHROME_LOG_BYTES = 16 * 1024
  * Per-step bounds for DevTools bootstrap. A port that is published but never
  * answers must fail the check quickly instead of hanging it until the CI timeout.
  */
-const DEVTOOLS_TIMEOUT_MS = 2000
+const DEVTOOLS_TIMEOUT_MS = 10000
 const DEVTOOLS_POLL_MS = 100
-const DEVTOOLS_STARTUP_MS = 16000
+const DEVTOOLS_STARTUP_MS = 30000
 
 /**
  * Chromium candidates, in order of preference.
